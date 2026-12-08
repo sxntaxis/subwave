@@ -1,0 +1,3 @@
+# Public snapshot sanitization
+
+The private expected manifest was verified locally against all 901 files copied from the deployed G6 image before sanitization: all SHA-256 digests matched and the path set was exact. The private manifest is not published. The public `controller/` contains the same 901 functional files, with only privacy-sensitive hostnames and user-specific absolute data paths replaced by neutral placeholders in a small number of files. No functional file was omitted. `SOURCE_MANIFEST.sha256` verifies the public snapshot bytes. Exact original digests are retained in local-only recovery evidence.

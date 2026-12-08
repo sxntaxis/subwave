@@ -1,0 +1,331 @@
+// Pins the on-demand jingle path — POST /jingles/:filename/play →
+// queue.playJingle → jingle-now.txt → Liquidsoap's priority queue and its own
+// marker hook (NOT on_meta, which never sees that source).
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const STATE = mkdtempSync(join(tmpdir(), 'subwave-jingle-play-'));
+process.env.STATE_DIR = STATE;
+
+const { config } = await import('../src/config.js');
+const { jingleUri } = await import('../src/broadcast/jingles.js');
+const { bedUri } = await import('../src/broadcast/beds.js');
+const { queue } = await import('../src/broadcast/queue.js');
+const { setJingleRotateOwner } = await import('../src/broadcast/jingle-rotate.js');
+
+const here = dirname(fileURLToPath(import.meta.url));
+const RADIO_LIQ = join(here, '..', '..', 'liquidsoap', 'radio.liq');
+
+const URI = jingleUri('/var/sub-wave/jingles/jingle_a1b2c3d4.wav');
+assert.equal(URI, 'annotate:subwave_kind="jingle":/var/sub-wave/jingles/jingle_a1b2c3d4.wav');
+assert.ok(URI.endsWith(':/var/sub-wave/jingles/jingle_a1b2c3d4.wav'));
+assert.ok(!URI.includes('liq_cue_out'), 'a jingle is never cut short');
+assert.ok(!URI.includes('liq_cross_duration'), 'a jingle takes the station crossfade');
+assert.ok(bedUri('/x.mp3', { bedSec: 30, crossSec: 6 }).includes('liq_cue_out'), 'a bed still is');
+assert.notEqual(
+  URI.match(/subwave_kind="([^"]+)"/)?.[1],
+  bedUri('/x.mp3', { bedSec: 30, crossSec: 6 }).match(/subwave_kind="([^"]+)"/)?.[1],
+);
+
+const filename = 'jingle_a1b2c3d4.wav';
+const other = 'jingle_deadbeef.wav';
+const jingleDir = join(STATE, 'jingles');
+mkdirSync(jingleDir, { recursive: true });
+writeFileSync(join(jingleDir, filename), 'audio');
+writeFileSync(join(jingleDir, other), 'audio');
+writeFileSync(join(STATE, 'jingles.json'), JSON.stringify({
+  items: {
+    [filename]: { text: 'Event announcement' },
+    [other]: { text: 'Sponsor spot' },
+  },
+}));
+
+// Liquidsoap consumed the handoff, and the clip has aired — which is what
+// retires the pending press so the same jingle can be fired again.
+async function markAired(name: string) {
+  rmSync(join(STATE, 'jingle-now.txt'), { force: true });
+  writeFileSync(join(STATE, 'jingle-playing.json'), JSON.stringify({
+    filename: join(jingleDir, name),
+    durationSec: 4,
+    startedAt: Date.now() / 1000,
+  }));
+  await new Promise(resolve => setTimeout(resolve, 150));
+}
+
+test('manual jingle uses a priority handoff without touching the FIFO track handoff', async () => {
+  writeFileSync(config.liquidsoap.queueFile, 'existing-track');
+
+  await queue.playJingle(filename);
+
+  assert.equal(readFileSync(config.liquidsoap.queueFile, 'utf8'), 'existing-track');
+  assert.equal(
+    readFileSync(join(STATE, 'jingle-now.txt'), 'utf8'),
+    `annotate:subwave_kind="jingle":${join(jingleDir, filename)}`,
+  );
+  // Also settles the per-file release chain before the next test writes.
+  await markAired(filename);
+});
+
+// The priority queue is a FIFO with no remove path, and the fallback keeps
+// selecting it while it is non-empty — so a retried tool call or a
+// double-clicked button would air the same announcement twice with no way back
+// short of /restart-mixer.
+test('a repeat press of an un-aired jingle is refused, not stacked', async () => {
+  assert.deepEqual(await queue.playJingle(other), { ok: true });
+  assert.ok(existsSync(join(STATE, 'jingle-now.txt')), 'the first press was handed over');
+  rmSync(join(STATE, 'jingle-now.txt'));
+
+  assert.deepEqual(await queue.playJingle(other), { ok: false, reason: 'already-queued' });
+  assert.ok(!existsSync(join(STATE, 'jingle-now.txt')), 'the repeat wrote no second handoff');
+
+  // Once it has been heard, the same jingle can be fired again.
+  await markAired(other);
+  assert.deepEqual(await queue.playJingle(other), { ok: true });
+  await markAired(other);
+});
+
+test('manual jingle rejects when its priority handoff cannot be written', async () => {
+  const livePath = config.liquidsoap.jingleFile;
+  config.liquidsoap.jingleFile = join(STATE, 'missing-parent', 'jingle-now.txt');
+  try {
+    await assert.rejects(queue.playJingle(filename));
+  } finally {
+    config.liquidsoap.jingleFile = livePath;
+  }
+  // A press that never reached the handoff leaves nothing pending behind it.
+  assert.deepEqual(await queue.playJingle(filename), { ok: true });
+  await markAired(filename);
+});
+
+const liq = readFileSync(RADIO_LIQ, 'utf8');
+const titleGate = liq.indexOf('elsif title != "" or artist != "" then');
+const bedBranch = liq.indexOf('if m["subwave_kind"] == "bed" then');
+
+assert.ok(bedBranch > 0, 'on_meta still has its bed branch');
+assert.ok(titleGate > 0, 'on_meta still has its title/artist gate');
+assert.ok(bedBranch < titleGate, 'bed branch remains above the title gate');
+
+const markerHook = liq.indexOf('jingle_now_queue.on_metadata(synchronous=false');
+const markerHookEnd = liq.indexOf('\n  )', markerHook);
+assert.ok(markerHook > 0, 'the priority queue marks its own clips at feed time');
+const branchBody = liq.slice(markerHook, markerHookEnd);
+assert.ok(
+  branchBody.includes('fun (m) -> begin'),
+  'a multi-expression Liquidsoap callback must use a begin/end block',
+);
+assert.ok(branchBody.includes('jingle-playing.json'), 'writes the collision-guard marker');
+assert.ok(branchBody.includes('jingle_now_tmp_dir'), 'own temp dir — one per writer, #1240');
+assert.ok(!branchBody.includes('temp_dir=jingle_tmp_dir'), 'never shares the rotate writer staging dir');
+assert.ok(!branchBody.includes('now-playing.json'), 'an announcement is not a song');
+assert.ok(!branchBody.includes('insert_metadata'), 'and never touches the ICY title');
+
+// A dedicated source is the only way to get ahead of an already-populated
+// FIFO dj_queue. Its availability gate preserves a manual press while deferring
+// it past active speech or a bed/track pair.
+const priorityQueue = liq.indexOf('jingle_now_queue = request.queue(id="jingle_now_queue")');
+const priorityGate = liq.indexOf('jingle_now = source.available(jingle_now_queue');
+const priorityFallback = liq.indexOf('[jingle_now, music]');
+assert.ok(priorityQueue > 0, 'on-demand jingles have a dedicated request queue');
+assert.ok(priorityGate > priorityQueue, 'the dedicated queue is wrapped in an availability gate');
+assert.ok(priorityFallback > priorityGate, 'the dedicated queue wins the next safe boundary');
+// Anchored at the gate itself, NOT at the queue declaration ~770 lines above:
+// the automatic rotate's gate carries both of these strings, so a window that
+// started any earlier passed even with this gate deleted outright.
+const gateWindow = liq.slice(priorityGate, priorityFallback);
+assert.ok(gateWindow.includes('not bed_on_air()'), 'a jingle cannot split a bed from its track');
+assert.ok(gateWindow.includes('time() > voice_until()'), 'a jingle cannot start over active speech');
+assert.ok(priorityFallback > liq.indexOf('rotate(weights=[1, jingle_ratio()]'),
+  'manual priority wraps the automatic rotate so an automatic jingle cannot win first');
+
+// The rotate must also stand down while a manual jingle is on air, or it stacks
+// a stinger on top of the announcement.
+const rotateGate = liq.slice(
+  liq.indexOf('jingles = source.available(jingles, {'),
+  liq.indexOf('rotate(weights=[1, jingle_ratio()]'),
+);
+assert.ok(rotateGate.includes('not jingle_now_on_air()'),
+  'the rotate defers to a manual jingle already on air');
+// ...and the flag has to be cleared by every on_meta branch, or it latches true
+// and starves the rotate permanently (the bed_on_air failure, repeated).
+const onMetaBody = liq.slice(liq.indexOf('def on_meta(m) ='), liq.indexOf('music_meta.on_metadata('));
+assert.equal(
+  onMetaBody.split('jingle_now_on_air := false').length - 1, 3,
+  'every on_meta branch clears jingle_now_on_air',
+);
+
+// Clip length rides in the marker: the controller can only parse RIFF, and an
+// import on a host without ffmpeg keeps its original container.
+assert.ok(branchBody.includes('durationSec = jingle_duration(fname)'),
+  'the marker carries a measured duration, not just a filename');
+assert.ok(liq.includes('null.get(default=0., request.duration(fname))'),
+  'jingle_duration measures via request.duration and degrades to 0 (unmeasured)');
+
+// ---------------------------------------------------------------------------
+// THE AUTOMATIC ROTATE, CONTROLLER-OWNED (#1619)
+//
+// broadcast/jingle-rotate.ts's own test covers the pure decisions — who owns
+// the rotate, when it is due, which clip to draw, how the row arbitrates. What
+// only reachable here is the QUEUE half: the handoff itself, the boundary count
+// that makes it due, and the rule the whole design turns on — a rotate that
+// fires and cannot draw SPENDS the offer rather than banking it.
+// ---------------------------------------------------------------------------
+
+// A track boundary normally hands a "track started" event to the session DJ
+// agent, which reaches a real model over the network. That is not what these
+// tests are about, and leaving it on makes them slow and dependent on whatever
+// LLM the developer's settings happen to point at — so switch the auto-DJ off
+// for the rest of the file, the same knob an idle-paused station uses.
+queue.autoPick = false;
+queue.autoLink = false;
+
+// Seed the queue's in-memory state through the snapshot it actually restores
+// from, rather than by poking privates: this is also the NB-3 half of the
+// contract (the count is absolute, so it has to survive a controller rebuild).
+function recoverWith(snapshot: Record<string, unknown>) {
+  writeFileSync(config.queue.file, JSON.stringify({
+    upcoming: [], current: null, history: [], ...snapshot,
+  }));
+  queue.recover();
+}
+
+test('the boundary count survives a controller restart, and repairs junk', () => {
+  recoverWith({ tracksSinceJingle: 12, lastRotateJingle: other });
+  assert.equal(queue.rotateJingleTracksSince(), 12,
+    'a rebuilt controller must not restart the count — that costs a whole ratio of tracks');
+
+  // The snapshot is on the operator's disk; a junk value here decides how long
+  // the station goes without a stinger.
+  for (const junk of [-4, 'twelve', null, undefined, NaN]) {
+    recoverWith({ tracksSinceJingle: junk });
+    assert.equal(queue.rotateJingleTracksSince(), 0, `junk count ${String(junk)} repairs to 0`);
+  }
+  // A snapshot written before #1619 has no such field at all — pre-existing
+  // behaviour, which is a fresh count.
+  recoverWith({});
+  assert.equal(queue.rotateJingleTracksSince(), 0);
+});
+
+test('a track boundary is what makes the rotate due', () => {
+  recoverWith({ tracksSinceJingle: 0 });
+  queue.onTrackStarted({ title: 'One', artist: 'A', subsonic_id: 'id-1' } as any);
+  queue.onTrackStarted({ title: 'Two', artist: 'B', subsonic_id: 'id-2' } as any);
+  assert.equal(queue.rotateJingleTracksSince(), 2, 'each music boundary counts once');
+
+  // The same metadata firing again is the watcher re-reading one boundary, not
+  // a second track — it must not advance the rotate towards due.
+  queue.onTrackStarted({ title: 'Two', artist: 'B', subsonic_id: 'id-2' } as any);
+  assert.equal(queue.rotateJingleTracksSince(), 2, 'a repeated marker is one boundary');
+
+  // A titleless marker is not a song (it is how a bed reaches this watcher).
+  queue.onTrackStarted({ title: '', artist: '' } as any);
+  queue.onTrackStarted(null);
+  assert.equal(queue.rotateJingleTracksSince(), 2, 'only real music boundaries count');
+});
+
+test('a drawn rotate hands over through the same single writer, and restarts the count', async () => {
+  recoverWith({ tracksSinceJingle: 30, lastRotateJingle: null });
+  rmSync(join(STATE, 'jingle-now.txt'), { force: true });
+
+  assert.equal(await queue.playRotateJingle(), true);
+  const handed = readFileSync(join(STATE, 'jingle-now.txt'), 'utf8');
+  assert.ok(handed.startsWith('annotate:subwave_kind="jingle":'),
+    'the rotate writes nothing of its own — playJingle is still the only writer');
+  assert.equal(queue.rotateJingleTracksSince(), 0,
+    'the count restarts at the HANDOFF, so "1 every N" stays a count of tracks');
+
+  await markAired(handed.split(':').pop()!.split('/').pop()!);
+});
+
+// The rule the design argues hardest for, and the one with no other home:
+// radio.liq's rotate was gated by `source.available`, so a jingle that came due
+// at a boundary where the gate was shut was SKIPPED, not banked. Banking it
+// would leave the row due on every subsequent minute, holding the seam against
+// the segment director until the library was filled.
+test('a rotate that cannot draw a clip SPENDS the offer rather than banking it', async () => {
+  const meta = readFileSync(join(STATE, 'jingles.json'), 'utf8');
+  recoverWith({ tracksSinceJingle: 30 });
+  rmSync(join(STATE, 'jingle-now.txt'), { force: true });
+  writeFileSync(join(STATE, 'jingles.json'), JSON.stringify({ items: {} }));
+  try {
+    assert.equal(await queue.playRotateJingle(), false, 'an empty library draws nothing');
+    assert.ok(!existsSync(join(STATE, 'jingle-now.txt')), 'and hands nothing over');
+    assert.equal(queue.rotateJingleTracksSince(), 0,
+      'the offer is spent — the next rotate is N tracks away, not this minute again');
+  } finally {
+    writeFileSync(join(STATE, 'jingles.json'), meta);
+  }
+});
+
+// NB-4. The operator's button must never be wedged shut by bookkeeping the
+// operator did not cause — controller/CLAUDE.md states that about a mixer
+// restart, and a shared budget reintroduces it from the other side.
+test('the rotate does not spend the operator press budget', async () => {
+  recoverWith({ tracksSinceJingle: 30, lastRotateJingle: null });
+  rmSync(join(STATE, 'jingle-now.txt'), { force: true });
+
+  assert.equal(await queue.playRotateJingle(), true);
+  // Liquidsoap drains the handoff within a poll; standing in for it here keeps
+  // the next write off writeHandoff's 5s wait-for-drain.
+  const rotated = readFileSync(join(STATE, 'jingle-now.txt'), 'utf8').split('/').pop()!;
+  rmSync(join(STATE, 'jingle-now.txt'));
+
+  // A second rotate is refused on its OWN cap of one — a second pending rotate
+  // can only mean the first never aired, and the FIFO has no remove path.
+  recoverWith({ tracksSinceJingle: 30, lastRotateJingle: null });
+  assert.equal(await queue.playRotateJingle(), false, 'one rotate in flight at a time');
+  assert.ok(!existsSync(join(STATE, 'jingle-now.txt')), 'and hands nothing over');
+
+  // ...and the operator still has their own slots, unspent. A DIFFERENT clip
+  // from the one the rotate is holding, so this is the budget answering and not
+  // the shared de-duplication.
+  const pressable = [filename, other].filter(f => f !== rotated);
+  assert.ok(pressable.length >= 1, 'at least one clip the rotate is not holding');
+  for (const f of pressable) {
+    assert.deepEqual(await queue.playJingle(f), { ok: true },
+      'a pending rotate must not answer queue-full to an operator');
+    rmSync(join(STATE, 'jingle-now.txt'), { force: true });
+  }
+
+  for (const f of [rotated, ...pressable]) await markAired(f);
+});
+
+// NB-5. The counter runs on every boundary regardless of owner — onTrackStarted
+// has no business branching on a setting — so without this a station that has
+// been up for hours fires a stinger on the very first tick after the toggle,
+// on top of a mixer that has not restarted yet.
+test('handing the rotate to the controller starts a clean N-track cycle', () => {
+  recoverWith({ tracksSinceJingle: 47 });
+  assert.equal(queue.rotateJingleTracksSince(), 47);
+
+  setJingleRotateOwner('controller');
+  assert.equal(queue.rotateJingleTracksSince(), 0, 'the switch restarts the count');
+
+  // Going back is not a symmetric event: the count nothing is reading is not
+  // the operator's to lose, and zeroing it would be a change they did not ask
+  // for. Nor does re-asserting the same owner reset anything.
+  recoverWith({ tracksSinceJingle: 9 });
+  setJingleRotateOwner('mixer');
+  assert.equal(queue.rotateJingleTracksSince(), 9, 'switching back leaves the count alone');
+  setJingleRotateOwner('mixer');
+  assert.equal(queue.rotateJingleTracksSince(), 9, 'a no-op save fires nothing');
+});
+
+test('the count reaches the snapshot, so the next boot can restore it', async () => {
+  recoverWith({ tracksSinceJingle: 0 });
+  queue.onTrackStarted({ title: 'Three', artist: 'C', subsonic_id: 'id-3' } as any);
+  queue.persist();
+  await new Promise(resolve => setTimeout(resolve, 700));  // persist() is debounced
+  const snap = JSON.parse(readFileSync(config.queue.file, 'utf8'));
+  assert.equal(snap.tracksSinceJingle, 1, 'the absolute count is written, not only derived');
+});
+
+test.after(() => {
+  if (existsSync(STATE)) rmSync(STATE, { recursive: true, force: true });
+});

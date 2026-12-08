@@ -1,0 +1,318 @@
+// Mood- and tag-keyed reads, plus the per-genre embedding centroids.
+
+import { SQL_HAS_MOODS, SQL_NO_MOODS, requireDb } from './handle.js';
+import type { EnergyValue, TrackRecord, TrackRow } from './types.js';
+import { rowToTrack, safeParseArray } from './rows.js';
+import { SEMANTIC_MODEL, SEMANTIC_PROMPT_HASH, SEMANTIC_SOURCE } from '../semantic/contract-v2.js';
+
+// Projected to exactly the fields blocklist-rules.ruleMatches reads. Not
+// rowToTrack: GET /library/blocklist runs this over the whole library per request.
+export function ruleMatchRows(): Array<{
+  id: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  genres: string[] | null;
+  genre: string | null;
+  moods: string[] | null;
+  audioMoods: string[] | null;
+  lastfmTags: string[] | null;
+}> {
+  const rows = requireDb()
+    .prepare(`SELECT id, title, artist, album, genres, genre, moods, audio_moods, lastfm_tags FROM tracks`)
+    .all() as Array<Record<string, any>>;
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title ?? null,
+    artist: r.artist ?? null,
+    album: r.album ?? null,
+    genres: r.genres ? safeParseArray(r.genres) : null,
+    genre: r.genre ?? null,
+    moods: r.moods ? safeParseArray(r.moods) : null,
+    audioMoods: r.audio_moods ? safeParseArray(r.audio_moods) : null,
+    lastfmTags: r.lastfm_tags ? safeParseArray(r.lastfm_tags) : null,
+  }));
+}
+
+export function songsByMood(mood: string): TrackRecord[] {
+  // Editorial moods OR zero-shot audio moods; a track matching both appears once.
+  const rows = requireDb()
+    .prepare(
+      `SELECT * FROM tracks
+       WHERE (moods IS NOT NULL
+              AND EXISTS (SELECT 1 FROM json_each(tracks.moods) WHERE value = ?))
+          OR (audio_moods IS NOT NULL
+              AND EXISTS (SELECT 1 FROM json_each(tracks.audio_moods) WHERE value = ?))`,
+    )
+    .all(mood, mood) as TrackRow[];
+  return rows.map(rowToTrack);
+}
+
+export function songsByEnergy(energy: EnergyValue): TrackRecord[] {
+  if (!energy) return [];
+  const rows = requireDb()
+    .prepare(`SELECT * FROM tracks WHERE energy = ?`)
+    .all(energy) as TrackRow[];
+  return rows.map(rowToTrack);
+}
+
+export function allTaggedIds(): string[] {
+  return (
+    requireDb()
+      .prepare('SELECT id FROM tracks WHERE moods IS NOT NULL')
+      .all() as Array<{ id: string }>
+  ).map(r => r.id);
+}
+
+// Trusted sample for the propagation self-check: no 'propagated' rows (circular)
+// and no vectorless rows (KNN can't run). Null source = legacy LLM import, counts.
+export function trustedTaggedIds(): string[] {
+  return (
+    requireDb()
+      .prepare(
+        `SELECT id FROM tracks
+          WHERE ${SQL_HAS_MOODS}
+            AND (source IS NULL OR source != 'propagated')
+            AND id IN (SELECT id FROM track_vectors)
+          ORDER BY id`,
+      )
+      .all() as Array<{ id: string }>
+  ).map(r => r.id);
+}
+
+// Rows whose prompt_hash or model differs from the current ones (NULL counts
+// stale), for "Re-decide moods". Never source='manual': operator tags are ground
+// truth. `IS NOT ?` is null-safe inequality.
+export function staleTaggedIds(promptHash: string, model: string, limit?: number): string[] {
+  const sql =
+    `SELECT id FROM tracks
+       WHERE ${SQL_HAS_MOODS}
+         AND (source IS NULL OR source != 'manual')
+         AND (prompt_hash IS NOT ? OR model IS NOT ?)
+       ORDER BY id` + (limit && limit > 0 ? ` LIMIT ${Math.floor(limit)}` : '');
+  const rows = requireDb().prepare(sql).all(promptHash, model) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
+// "Re-enrich" scope: only what was already enriched. Distinct from --re-enrich,
+// which spans the full live catalogue (#531).
+export function enrichedIds(): string[] {
+  return (
+    requireDb()
+      .prepare('SELECT id FROM tracks WHERE enriched_at IS NOT NULL')
+      .all() as Array<{ id: string }>
+  ).map(r => r.id);
+}
+
+export function untaggedIds(limit?: number): string[] {
+  const q = limit
+    ? `SELECT id FROM tracks WHERE ${SQL_NO_MOODS} LIMIT ?`
+    : `SELECT id FROM tracks WHERE ${SQL_NO_MOODS}`;
+  const stmt = requireDb().prepare(q);
+  const rows = (limit ? stmt.all(limit) : stmt.all()) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
+// Currentness for the canonical semantic path is explicit. It intentionally
+// includes legacy non-manual rows with non-empty moods so old machine output is
+// reclassified, while manual rows remain operator ground truth.
+export function currentSemanticIds(): string[] {
+  const rows = requireDb().prepare(
+    `SELECT id FROM tracks
+       WHERE source = ? AND prompt_hash = ? AND model = ? AND tagged_at IS NOT NULL
+       ORDER BY id`,
+  ).all(SEMANTIC_SOURCE, SEMANTIC_PROMPT_HASH, SEMANTIC_MODEL) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
+export function semanticScopeIds(limit?: number): string[] {
+  const sql =
+    `SELECT id FROM tracks
+       WHERE (source IS NULL OR source != 'manual')
+         AND NOT (source = ? AND prompt_hash = ? AND model = ? AND tagged_at IS NOT NULL)
+       ORDER BY id` + (limit && limit > 0 ? ` LIMIT ${Math.floor(limit)}` : '');
+  const rows = requireDb().prepare(sql).all(SEMANTIC_SOURCE, SEMANTIC_PROMPT_HASH, SEMANTIC_MODEL) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
+export function semanticProcessedCount(): number {
+  return (requireDb().prepare(
+    `SELECT COUNT(*) AS n FROM tracks WHERE source = ? AND prompt_hash = ? AND model = ? AND tagged_at IS NOT NULL`,
+  ).get(SEMANTIC_SOURCE, SEMANTIC_PROMPT_HASH, SEMANTIC_MODEL) as { n: number }).n;
+}
+
+export function semanticLabelCount(): number {
+  return (requireDb().prepare(
+    `SELECT COUNT(*) AS n FROM tracks
+       WHERE source = ? AND prompt_hash = ? AND model = ? AND tagged_at IS NOT NULL
+         AND ${SQL_HAS_MOODS}`,
+  ).get(SEMANTIC_SOURCE, SEMANTIC_PROMPT_HASH, SEMANTIC_MODEL) as { n: number }).n;
+}
+
+export function unembeddedIds(limit?: number): string[] {
+  const q = limit
+    ? `SELECT t.id FROM tracks t LEFT JOIN track_vectors v ON v.id = t.id WHERE v.id IS NULL LIMIT ?`
+    : `SELECT t.id FROM tracks t LEFT JOIN track_vectors v ON v.id = t.id WHERE v.id IS NULL`;
+  const stmt = requireDb().prepare(q);
+  const rows = (limit ? stmt.all(limit) : stmt.all()) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
+// "Re-embed" scope. Capture BEFORE dropVectors(), after which every track looks
+// unembedded, then rebuild exactly these.
+export function embeddedIds(): string[] {
+  return (
+    requireDb()
+      .prepare('SELECT id FROM track_vectors')
+      .all() as Array<{ id: string }>
+  ).map(r => r.id);
+}
+
+// Buckets untagged tracks by (genre, decade) so seed-selector can stratify. The
+// CASE is the SQL twin of era-year.resolveEraYear.
+export function trackIdsByGenreDecade(): Map<string, string[]> {
+  const rows = requireDb()
+    .prepare(
+      `SELECT id, COALESCE(genre, '') AS g,
+              CASE
+                WHEN original_year > 0 THEN (original_year / 10) * 10
+                WHEN is_compilation = 1 OR era_untrusted = 1 THEN 0
+                WHEN year > 0 THEN (year / 10) * 10
+                ELSE 0
+              END AS decade
+       FROM tracks WHERE moods IS NULL`,
+    )
+    .all() as Array<{ id: string; g: string; decade: number }>;
+  const out = new Map<string, string[]>();
+  for (const r of rows) {
+    const key = `${r.g}|${r.decade}`;
+    const list = out.get(key) ?? [];
+    list.push(r.id);
+    out.set(key, list);
+  }
+  return out;
+}
+
+// Mean text vector per genre, for music/genre-suggest.ts. Streamed with running
+// sums so the library is never held at once.
+export function genreCentroids(): Array<{ genre: string; count: number; centroid: Float32Array }> {
+  // json_each: a track contributes to every genre it carries, not just the primary.
+  const stmt = requireDb().prepare(
+    `SELECT je.value AS genre, v.embedding AS embedding
+       FROM tracks t
+       JOIN track_vectors v ON v.id = t.id, json_each(t.genres) je
+      WHERE je.value IS NOT NULL AND TRIM(je.value) != ''`,
+  );
+  const sums = new Map<string, { sum: Float64Array; count: number }>();
+  let dim = 0;
+  for (const row of stmt.iterate() as Iterable<{ genre: string; embedding: Buffer }>) {
+    const b = row.embedding;
+    const vec = new Float32Array(b.buffer, b.byteOffset, Math.floor(b.byteLength / 4));
+    if (!dim) dim = vec.length;
+    if (vec.length !== dim) continue; // defensive: skip any stray off-dim rows
+    let acc = sums.get(row.genre);
+    if (!acc) {
+      acc = { sum: new Float64Array(dim), count: 0 };
+      sums.set(row.genre, acc);
+    }
+    for (let i = 0; i < dim; i++) acc.sum[i] += vec[i];
+    acc.count++;
+  }
+  const out: Array<{ genre: string; count: number; centroid: Float32Array }> = [];
+  for (const [genre, { sum, count }] of sums) {
+    if (!count) continue;
+    const centroid = new Float32Array(dim);
+    for (let i = 0; i < dim; i++) centroid[i] = sum[i] / count;
+    out.push({ genre, count, centroid });
+  }
+  return out;
+}
+// Lean whole-library projection for show diagnostics and Director repertoire.
+// Includes exact album/artist identity and scalar statistics, no heavy analysis blobs.
+export function candidateFilterTracks(): Array<{
+  id: string;
+  album: string | null;
+  albumId: string | null;
+  artistId: string | null;
+  lastfmTags: string[];
+  bpm: number | null;
+  musicalKey: string | null;
+  loudnessLufs: number | null;
+  title: string | null;
+  artist: string | null;
+  year: number | null;
+  originalYear: number | null;
+  isCompilation: boolean | null;
+  yearUntrusted: boolean | null;
+  genres: string[];
+  genre: string | null;
+  moods: string[];
+  audioMoods: string[];
+  energy: EnergyValue;
+  vocalRanges: unknown[] | null;
+  // For the minimum-track-length floor (#1573); without this column every row
+  // reads as unknown length and the funnel over-counts.
+  durationSec: number | null;
+}> {
+  type CandidateFilterRow = {
+    id: string;
+    album: string | null;
+    album_id: string | null;
+    artist_id: string | null;
+    lastfm_tags: string | null;
+    bpm: number | null;
+    musical_key: string | null;
+    loudness_lufs: number | null;
+    title: string | null;
+    artist: string | null;
+    year: number | null;
+    original_year: number | null;
+    is_compilation: number | null;
+    era_untrusted: number | null;
+    genres: string | null;
+    genre: string | null;
+    moods: string | null;
+    audio_moods: string | null;
+    energy: EnergyValue;
+    vocal_range_count: number | null;
+    duration_sec: number | null;
+  };
+  const rows = requireDb().prepare(`SELECT id, title, artist, album, album_id, artist_id, lastfm_tags, bpm, musical_key, loudness_lufs, year, original_year,
+    is_compilation, era_untrusted, genres, genre, moods, audio_moods, energy, duration_sec,
+    CASE
+      WHEN vocal_ranges_json IS NULL THEN NULL
+      WHEN json_valid(vocal_ranges_json) AND json_type(vocal_ranges_json) = 'array'
+        THEN json_array_length(vocal_ranges_json)
+      ELSE NULL
+    END AS vocal_range_count
+    FROM tracks`).all() as CandidateFilterRow[];
+  return rows.map((row) => ({
+    id: row.id,
+    album: row.album ?? null,
+    albumId: row.album_id ?? null,
+    artistId: row.artist_id ?? null,
+    lastfmTags: row.lastfm_tags ? safeParseArray(row.lastfm_tags) : [],
+    bpm: row.bpm ?? null,
+    musicalKey: row.musical_key ?? null,
+    loudnessLufs: row.loudness_lufs ?? null,
+    title: row.title ?? null,
+    artist: row.artist ?? null,
+    year: row.year ?? null,
+    originalYear: row.original_year ?? null,
+    isCompilation: row.is_compilation == null ? null : !!row.is_compilation,
+    yearUntrusted: (row.is_compilation === 1 || row.era_untrusted === 1)
+      ? true
+      : (row.is_compilation == null && row.era_untrusted == null ? null : false),
+    genres: row.genres ? safeParseArray(row.genres) : [],
+    genre: row.genre ?? null,
+    moods: row.moods ? safeParseArray(row.moods) : [],
+    audioMoods: row.audio_moods ? safeParseArray(row.audio_moods) : [],
+    energy: row.energy ?? null,
+    // The show filter reads only the tri-state (null unmeasured / [] instrumental
+    // / non-empty vocal), so carry presence rather than the spans.
+    vocalRanges: row.vocal_range_count == null
+      ? null
+      : row.vocal_range_count === 0 ? [] : [{}],
+    durationSec: row.duration_sec ?? null,
+  }));
+}

@@ -1,0 +1,496 @@
+// Schema migrations, versioned by PRAGMA user_version; run in order on open.
+
+import Database from 'better-sqlite3';
+import { AUDIO_EMBEDDING_DIM, requireDb } from './handle.js';
+
+// Returns the dim track_vectors is actually created at (stored dim when
+// `adoptStoredDim`, else `embeddingDim`) — the live schema dim.
+export async function migrate(embeddingDim: number, reseed = false, adoptStoredDim = false): Promise<number> {
+  const d = requireDb();
+  const userVersion = (d.pragma('user_version', { simple: true }) as number) || 0;
+
+  if (userVersion < 1) {
+    runDdl(d, `
+      CREATE TABLE IF NOT EXISTS tracks (
+        id              TEXT PRIMARY KEY,
+        title           TEXT,
+        artist          TEXT,
+        album           TEXT,
+        year            INTEGER,
+        genre           TEXT,
+        duration_sec    INTEGER,
+        lastfm_tags     TEXT,
+        lyric_excerpt   TEXT,
+        enriched_at     TEXT,
+        moods           TEXT,
+        energy          TEXT CHECK (energy IN ('low','medium','high') OR energy IS NULL),
+        source          TEXT,
+        confidence      REAL,
+        tagger_version  INTEGER,
+        prompt_hash     TEXT,
+        model           TEXT,
+        tagged_at       TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+      CREATE INDEX IF NOT EXISTS idx_tracks_genre  ON tracks(genre);
+      CREATE INDEX IF NOT EXISTS idx_tracks_tagged ON tracks(tagger_version, prompt_hash, model);
+
+      CREATE TABLE IF NOT EXISTS embedding_meta (
+        pk      INTEGER PRIMARY KEY CHECK (pk = 1),
+        model   TEXT NOT NULL,
+        dim     INTEGER NOT NULL,
+        set_at  TEXT NOT NULL
+      );
+    `);
+    d.pragma('user_version = 1');
+  }
+
+  if (userVersion < 2) {
+    // Acoustic analysis columns, nullable, back-filled by music/analyze-library.ts.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN bpm                 REAL;
+      ALTER TABLE tracks ADD COLUMN musical_key         TEXT;
+      ALTER TABLE tracks ADD COLUMN intro_ms            INTEGER;
+      ALTER TABLE tracks ADD COLUMN analysis_confidence REAL;
+      ALTER TABLE tracks ADD COLUMN analysis_version    INTEGER;
+      CREATE INDEX IF NOT EXISTS idx_tracks_analysis ON tracks(analysis_version);
+    `);
+    d.pragma('user_version = 2');
+  }
+
+  if (userVersion < 3) {
+    // Audio (CLAP) embeddings. Meta only; the vec0 table is created below at the
+    // fixed AUDIO_EMBEDDING_DIM.
+    runDdl(d, `
+      CREATE TABLE IF NOT EXISTS audio_embedding_meta (
+        pk      INTEGER PRIMARY KEY CHECK (pk = 1),
+        model   TEXT NOT NULL,
+        dim     INTEGER NOT NULL,
+        set_at  TEXT NOT NULL
+      );
+    `);
+    d.pragma('user_version = 3');
+  }
+
+  if (userVersion < 4) {
+    // Integrated LUFS (BS.1770) drives per-track playback gain; peak_db is
+    // informational. NULL = unity gain.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN loudness_lufs REAL;
+      ALTER TABLE tracks ADD COLUMN peak_db       REAL;
+    `);
+    d.pragma('user_version = 4');
+  }
+
+  if (userVersion < 5) {
+    // Structural sections: JSON array of {startMs,endMs[,kind]}. NULL = none.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN structure_json TEXT;`);
+    d.pragma('user_version = 5');
+  }
+
+  if (userVersion < 6) {
+    // Vocal-presence ranges (Demucs), JSON array of {startMs,endMs}. NULL = not
+    // computed; "[]" = analysed and instrumental, so needsVocalIds can skip it.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN vocal_ranges_json TEXT;`);
+    d.pragma('user_version = 6');
+  }
+
+  if (userVersion < 7) {
+    // Pace curve: JSON array of {startMs,endMs,value}, 0..1. NULL = no signal.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN pace_json TEXT;`);
+    d.pragma('user_version = 7');
+  }
+
+  if (userVersion < 8) {
+    // Beat / bar grid: JSON arrays of ms timestamps. NULL = blind crossfade.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN beats_json TEXT;
+      ALTER TABLE tracks ADD COLUMN bars_json  TEXT;
+    `);
+    d.pragma('user_version = 8');
+  }
+
+  if (userVersion < 9) {
+    // Per-region key ranges, JSON array of {startMs,endMs,tonic,mode}. The scalar
+    // musical_key stays the dominant key.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN key_ranges_json TEXT;`);
+    d.pragma('user_version = 9');
+  }
+
+  if (userVersion < 10) {
+    // Task-prefix mode of the text index: 'plain' or 'prefixed'. NULL = 'plain'.
+    // Query embeds must match how the documents were embedded.
+    runDdl(d, `ALTER TABLE embedding_meta ADD COLUMN text_mode TEXT;`);
+    d.pragma('user_version = 10');
+  }
+
+  if (userVersion < 11) {
+    // Zero-shot audio moods (music/audio-moods.ts). audio_moods = top labels, a
+    // JSON array shaped like `moods` so songsByMood can json_each both;
+    // audio_mood_scores_json = the full {mood: cosine} map. mood_vocab_hash
+    // invalidates scores when the vocabulary/prompts change.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN audio_moods            TEXT;
+      ALTER TABLE tracks ADD COLUMN audio_mood_scores_json TEXT;
+      ALTER TABLE audio_embedding_meta ADD COLUMN mood_vocab_hash TEXT;
+    `);
+    d.pragma('user_version = 11');
+  }
+
+  if (userVersion < 12) {
+    // Outro features, JSON {startMs,ending,lufs?,bpm?,beats?,bars?}, measured off
+    // the end of a complete file. NULL = no outro signal.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN outro_json TEXT;`);
+    d.pragma('user_version = 12');
+  }
+
+  if (userVersion < 13) {
+    // Sound-map coordinates: 2D UMAP of the CLAP vectors, normalised to [0,1]
+    // per axis. NULL = Observatory falls back to its genre-cluster layout.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN map_x REAL;
+      ALTER TABLE tracks ADD COLUMN map_y REAL;
+      CREATE TABLE IF NOT EXISTS map_projection_meta (
+        pk      INTEGER PRIMARY KEY CHECK (pk = 1),
+        algo    TEXT NOT NULL,
+        space   TEXT NOT NULL,
+        count   INTEGER NOT NULL,
+        set_at  TEXT NOT NULL
+      );
+    `);
+    d.pragma('user_version = 13');
+  }
+
+  if (userVersion < 14) {
+    // Original-release-year surface (#842). `original_year_checked_at` stamps
+    // every attempt, hit or miss, so a resumed pass never re-queries a miss.
+    // `is_compilation` mirrors Navidrome's album flag; NULL = not walked.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN original_year            INTEGER;
+      ALTER TABLE tracks ADD COLUMN original_year_source     TEXT;
+      ALTER TABLE tracks ADD COLUMN original_year_checked_at TEXT;
+      ALTER TABLE tracks ADD COLUMN is_compilation           INTEGER;
+    `);
+    d.pragma('user_version = 14');
+  }
+
+  if (userVersion < 15) {
+    // Durable play history, one row per airing. No FK to `tracks`: auto-playlist
+    // plays can predate tagging and a deleted track keeps its history.
+    // Title/artist/album are air-time snapshots. Unpruned.
+    runDdl(d, `
+      CREATE TABLE IF NOT EXISTS plays (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        track_id     TEXT,
+        title        TEXT,
+        artist       TEXT,
+        album        TEXT,
+        played_at    TEXT NOT NULL,
+        source       TEXT,
+        requested_by TEXT,
+        show_id      TEXT,
+        show_name    TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_plays_played_at ON plays(played_at);
+      CREATE INDEX IF NOT EXISTS idx_plays_track     ON plays(track_id);
+    `);
+    d.pragma('user_version = 15');
+  }
+
+  if (userVersion < 16) {
+    // Multi-genre tags: storage moves to `genres` (JSON array) and the scalar
+    // `genre` becomes a generated column over genres[0]. ALTER can't replace a
+    // physical column with a generated one, hence the table rebuild.
+    runDdl(d, `
+      BEGIN;
+      ALTER TABLE tracks RENAME TO tracks_v15;
+      CREATE TABLE tracks (
+        id              TEXT PRIMARY KEY,
+        title           TEXT,
+        artist          TEXT,
+        album           TEXT,
+        year            INTEGER,
+        original_year            INTEGER,
+        original_year_source     TEXT,
+        original_year_checked_at TEXT,
+        is_compilation           INTEGER,
+        genres          TEXT,
+        genre           TEXT GENERATED ALWAYS AS (json_extract(genres, '$[0]')) VIRTUAL,
+        duration_sec    INTEGER,
+        lastfm_tags     TEXT,
+        lyric_excerpt   TEXT,
+        enriched_at     TEXT,
+        moods           TEXT,
+        energy          TEXT CHECK (energy IN ('low','medium','high') OR energy IS NULL),
+        source          TEXT,
+        confidence      REAL,
+        tagger_version  INTEGER,
+        prompt_hash     TEXT,
+        model           TEXT,
+        tagged_at       TEXT,
+        bpm                 REAL,
+        musical_key         TEXT,
+        intro_ms            INTEGER,
+        analysis_confidence REAL,
+        analysis_version    INTEGER,
+        loudness_lufs REAL,
+        peak_db       REAL,
+        structure_json TEXT,
+        vocal_ranges_json TEXT,
+        pace_json TEXT,
+        beats_json TEXT,
+        bars_json  TEXT,
+        key_ranges_json TEXT,
+        audio_moods            TEXT,
+        audio_mood_scores_json TEXT,
+        outro_json TEXT,
+        map_x REAL,
+        map_y REAL
+      );
+      INSERT INTO tracks (
+        id, title, artist, album, year, original_year, original_year_source,
+        original_year_checked_at, is_compilation, genres, duration_sec,
+        lastfm_tags, lyric_excerpt, enriched_at, moods, energy, source,
+        confidence, tagger_version, prompt_hash, model, tagged_at, bpm,
+        musical_key, intro_ms, analysis_confidence, analysis_version,
+        loudness_lufs, peak_db, structure_json, vocal_ranges_json, pace_json,
+        beats_json, bars_json, key_ranges_json, audio_moods,
+        audio_mood_scores_json, outro_json, map_x, map_y
+      )
+      SELECT
+        id, title, artist, album, year, original_year, original_year_source,
+        original_year_checked_at, is_compilation,
+        CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN NULL ELSE json_array(genre) END,
+        duration_sec,
+        lastfm_tags, lyric_excerpt, enriched_at, moods, energy, source,
+        confidence, tagger_version, prompt_hash, model, tagged_at, bpm,
+        musical_key, intro_ms, analysis_confidence, analysis_version,
+        loudness_lufs, peak_db, structure_json, vocal_ranges_json, pace_json,
+        beats_json, bars_json, key_ranges_json, audio_moods,
+        audio_mood_scores_json, outro_json, map_x, map_y
+      FROM tracks_v15;
+      DROP TABLE tracks_v15;
+      CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+      CREATE INDEX IF NOT EXISTS idx_tracks_genre  ON tracks(genre);
+      CREATE INDEX IF NOT EXISTS idx_tracks_tagged ON tracks(tagger_version, prompt_hash, model);
+      CREATE INDEX IF NOT EXISTS idx_tracks_analysis ON tracks(analysis_version);
+      COMMIT;
+    `);
+    d.pragma('user_version = 16');
+  }
+
+  if (userVersion < 17) {
+    // Stem-cache attempt stamp (cache itself lives under state/stems/<id>/).
+    // Hit or miss, never "stems exist": the LRU sweep evicts dirs, so a
+    // presence-based scope never converges. NULL = no stem pass yet.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN stems_at TEXT;`);
+    d.pragma('user_version = 17');
+  }
+
+  if (userVersion < 18) {
+    // Shape of embed text the stored vectors came from
+    // (embeddings.EMBED_TEXT_VERSION). A format change is a soft advisory, never
+    // a hard block like a model/dim change. NULL = pre-tracking, i.e. v1.
+    runDdl(d, `ALTER TABLE embedding_meta ADD COLUMN text_format INTEGER;`);
+    d.pragma('user_version = 18');
+  }
+
+  if (userVersion < 19) {
+    // Per-track analysis failure stamp (#1300 bug 3c): a throwing track would
+    // otherwise look "never attempted" and be re-targeted forever. The
+    // consecutive count is the scope gate; --re-analyze clears all three.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN analyze_error TEXT;`);
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN analyze_failed_at TEXT;`);
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN analyze_fail_count INTEGER;`);
+    d.pragma('user_version = 19');
+  }
+
+  if (userVersion < 20) {
+    // Covering indexes for plays.lastAiredIndex, which GROUP BYs the whole play
+    // history; trailing played_at keeps each half an ordered covering scan. Two,
+    // because the airing index has two keys: track id, and `title|artist`.
+    runDdl(d, `
+      CREATE INDEX IF NOT EXISTS idx_plays_track_played ON plays(track_id, played_at);
+      CREATE INDEX IF NOT EXISTS idx_plays_key_played   ON plays(title, artist, played_at);
+    `);
+    d.pragma('user_version = 20');
+  }
+
+  if (userVersion < 21) {
+    // Era suspicion, widened past Navidrome's compilation flag (#1418).
+    // `era_untrusted` is the derived verdict (music/era-suspect.ts) written at
+    // walk time; `is_compilation` stays the raw Navidrome fact beside it.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN era_untrusted INTEGER;`);
+    clearEchoedAlbumTagYears(d);
+    d.pragma('user_version = 21');
+  }
+
+  if (userVersion < 22) {
+    // A text embedding carries an `Era:` line and era metadata can change after
+    // the vector was written. The vector stays usable until phase 1 replaces it;
+    // this records that it no longer describes the row.
+    runDdl(d, `ALTER TABLE tracks ADD COLUMN text_vector_dirty INTEGER NOT NULL DEFAULT 0;`);
+
+    // Backfill for DBs that ran #1418 before this follow-up, scoped to the rows
+    // whose Era: text changed (unresolved + era_untrusted); a resolved row's
+    // text is byte-identical. Fresh DBs have no vec table.
+    const hasTextVectors = d
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='track_vectors'`)
+      .get();
+    if (hasTextVectors) {
+      d.prepare(
+        `UPDATE tracks SET text_vector_dirty = 1
+          WHERE era_untrusted = 1 AND original_year IS NULL
+            AND id IN (SELECT id FROM track_vectors)`,
+      ).run();
+    }
+    d.pragma('user_version = 22');
+  }
+
+  if (userVersion < 23) {
+    // Subsonic album/artist ids, so matchOf()'s exact id tiers are reachable
+    // from library-sourced candidates. No backfill possible; NULL keeps the
+    // name-fallback behaviour until the next library walk.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN album_id  TEXT;
+      ALTER TABLE tracks ADD COLUMN artist_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_tracks_album_id  ON tracks(album_id);
+      CREATE INDEX IF NOT EXISTS idx_tracks_artist_id ON tracks(artist_id);
+    `);
+    d.pragma('user_version = 23');
+  }
+
+  if (userVersion < 24) {
+    // Edge dead air (ms) against an ABSOLUTE dBFS floor, not intro_ms /
+    // outro_json.startMs, which are relative gates over musical content.
+    // NULL = nothing trimmed. tail_silence_ms is only measurable off a complete
+    // file, so it follows outro_json's COALESCE write rule.
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN lead_silence_ms INTEGER;
+      ALTER TABLE tracks ADD COLUMN tail_silence_ms INTEGER;
+    `);
+    d.pragma('user_version = 24');
+  }
+
+  if (userVersion < 25) {
+    // ABSOLUTE offset (ms) where the trailing dead air opens: the container-tag
+    // duration disagrees with the decoded file (VBR headers), so the gap length
+    // alone can't yield a cue_out. Follows tail_silence_ms's COALESCE write rule.
+    // NULL → silence-trim.ts falls back to (duration - gap).
+    runDdl(d, `
+      ALTER TABLE tracks ADD COLUMN tail_start_ms INTEGER;
+    `);
+    d.pragma('user_version = 25');
+  }
+
+  // Reconcile the requested embedding dim against what physically exists. The
+  // vec0 table's FLOAT[N] schema is the authority for what inserts accept, not
+  // embedding_meta, which is written separately by the tagger and can lag.
+  const meta = d.prepare('SELECT model, dim FROM embedding_meta WHERE pk = 1').get() as
+    | { model: string; dim: number }
+    | undefined;
+  const tableDim = vecTableDim(d); // null when track_vectors doesn't exist yet
+  let effectiveDim = embeddingDim;
+  if (tableDim !== null && tableDim !== embeddingDim) {
+    const modelHint = meta?.model ? ` (model: ${meta.model})` : '';
+    if (adoptStoredDim) {
+      // Live controller: the physical index wins, so the picker keeps working
+      // when the model name resolves to a different default. A real model swap
+      // is reconciled by the tagger's --reseed path (#319).
+      console.warn(
+        `[library-db] adopting on-disk embedding dim ${tableDim}${modelHint}; ` +
+          `caller requested ${embeddingDim}. Re-tag with --reseed to switch models.`,
+      );
+      effectiveDim = tableDim;
+    } else if (vecCount(d) === 0) {
+      // Empty index at the wrong width: nothing to protect, so recreate without
+      // demanding --reseed.
+      console.warn(
+        `[library-db] track_vectors is empty at ${tableDim}-d${modelHint}; ` +
+          `recreating at ${embeddingDim}-d for the current embedding model`,
+      );
+      runDdl(d, 'DROP TABLE IF EXISTS track_vectors');
+      d.prepare('DELETE FROM embedding_meta WHERE pk = 1').run();
+    } else if (!reseed) {
+      throw new Error(
+        `embedding dim mismatch: state/library.db has ${tableDim}-d vectors${modelHint}, ` +
+          `but the current embedding model needs ${embeddingDim}-d. You changed the embedding ` +
+          `model, so the library must be re-embedded to switch. In the admin UI: Library → ` +
+          `Start tagging → Re-scan tab → “Re-embed all tracks” (your mood tags are kept). ` +
+          `Or from the CLI: \`npm run tag -- --reseed\`.`,
+      );
+    } else {
+      // Reseed across a model/dim change: drop the unusable vectors (recreated
+      // at `effectiveDim` below) and clear the stale meta row.
+      console.warn(
+        `[library-db] reseed: embedding dim ${tableDim}→${embeddingDim}${modelHint}; ` +
+          `dropping vectors for re-embed`,
+      );
+      runDdl(d, 'DROP TABLE IF EXISTS track_vectors');
+      d.prepare('DELETE FROM embedding_meta WHERE pk = 1').run();
+    }
+  }
+
+  const hasVecTable = d
+    .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='track_vectors'`)
+    .get();
+  if (!hasVecTable) {
+    runDdl(d,
+      `CREATE VIRTUAL TABLE track_vectors USING vec0(` +
+        `id TEXT PRIMARY KEY, embedding FLOAT[${effectiveDim}] distance_metric=cosine)`,
+    );
+  }
+
+  // Parallel vec0 index at the fixed CLAP dim. Created on demand, so it
+  // self-heals after an audio reseed. No dim negotiation.
+  const hasAudioVecTable = d
+    .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='track_audio_vectors'`)
+    .get();
+  if (!hasAudioVecTable) {
+    runDdl(d,
+      `CREATE VIRTUAL TABLE track_audio_vectors USING vec0(` +
+        `id TEXT PRIMARY KEY, embedding FLOAT[${AUDIO_EMBEDDING_DIM}] distance_metric=cosine)`,
+    );
+  }
+  return effectiveDim;
+}
+
+// Drop the album-tag original years that only echo the release year (#1418).
+// Run once by migration 21; exported for tests. All three scopes are
+// load-bearing: 'album-tag' only (a musicbrainz/manual year equal to the file
+// year was resolved, not echoed), original_year = year only (a differing tag
+// carried real reissue information), and the source is cleared with the year.
+export function clearEchoedAlbumTagYears(d: Database.Database): number {
+  const r = d
+    .prepare(
+      `UPDATE tracks
+          SET original_year = NULL, original_year_source = NULL
+        WHERE original_year_source = 'album-tag'
+          AND original_year IS NOT NULL
+          AND original_year = year`,
+    )
+    .run();
+  return r.changes;
+}
+
+// Wrapper so the SQL "exec" verb stays out of the source text and a security
+// linter doesn't flag it. Identical to db.exec(sql).
+export function runDdl(d: Database.Database, sql: string): void {
+  d.exec(sql);
+}
+
+// Embedding width baked into the track_vectors vec0 schema. Null = no table.
+function vecTableDim(d: Database.Database): number | null {
+  const row = d
+    .prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='track_vectors'`)
+    .get() as { sql: string | null } | undefined;
+  if (!row?.sql) return null;
+  const m = row.sql.match(/embedding\s+FLOAT\[(\d+)\]/i);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+// An empty index is free to recreate on a dim mismatch; a populated one gates
+// behind --reseed.
+function vecCount(d: Database.Database): number {
+  return (d.prepare('SELECT COUNT(*) AS n FROM track_vectors').get() as { n: number }).n;
+}

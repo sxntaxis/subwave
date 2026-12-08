@@ -1,0 +1,5 @@
+# G6 deployment and rollback recipe (sanitized)
+
+G6 was deployed by promoting the prepared controller-only Compose override, then invoking the existing controller-only Compose procedure (no dependency recreation, build, pull, or unrelated service change). The override selects the exact candidate image ID in `SOURCE_PROVENANCE.md` and sets `SUBWAVE_DISCOGS400_CONTEXT=1`. Coyote was separately extended with a read-only `discogs400.read` IPC operation and a `genre_v2.read_context` adapter via an explicit service `PYTHONPATH` mapping. The runtime was verified before and after activation; this document intentionally omits private host paths and raw settings.
+
+Rollback: restore the pre-G6 controller override and run the controller-only Compose procedure; the pre-G6 controller image is the parent ID in `SOURCE_PROVENANCE.md`. Restore the original Coyote IPC handler, remove the added read adapter and its service drop-in, reload the user service manager, and restart only the Coyote IPC service if the original API regresses. The exact private backup paths/bytes and tested rollback script are retained in the operator-local release directory and are not published.

@@ -1,0 +1,158 @@
+// Sound-map projection: every stored CLAP audio vector to 2D with UMAP,
+// normalised to [0,1] per axis, persisted as tracks.map_x/map_y.
+// UMAP at library scale is minutes of synchronous CPU, so it NEVER runs on the
+// controller's event loop — runProjection() is the core the CLI child
+// (src/music/project-map.ts) runs; startProjection() spawns it. The child's final
+// transaction bumps data_version, so the observatory ETag invalidates itself.
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { UMAP } from 'umap-js';
+import * as db from './library-db.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { acousticMapSpace, publishAcousticMap } from './clap2-derived-evidence.js';
+
+const ALGO = 'umap-1';
+const MIN_VECTORS = 50; // below this a projection is noise
+const STALE_FRACTION = 0.05;
+const STALE_ABS = 50;
+
+export interface ProjectionResult {
+  count: number;
+  ms: number;
+}
+
+// Synchronous heavy lifting — ONLY call from the standalone CLI child.
+export async function runProjection(log: (line: string) => void = console.log): Promise<ProjectionResult> {
+  const t0 = Date.now();
+  const handle = db.requireDb();
+  const nonce = db.getDbNonce();
+  const generation = acousticGeneration(handle);
+  const all = db.allAudioVectors();
+  if (all.length < MIN_VECTORS) {
+    throw new Error(`only ${all.length} audio vectors (< ${MIN_VECTORS}) — not enough to project`);
+  }
+  log(`[map] projecting ${all.length} audio vectors (dim=${all[0]!.vector.length})…`);
+
+  const vecs = all.map((v) => Array.from(v.vector));
+  // CLAP vectors are stored unit-normalised, so the default euclidean ordering
+  // is identical to cosine.
+  const umap = new UMAP({ nComponents: 2, nNeighbors: 15, minDist: 0.1 });
+  const nEpochs = umap.initializeFit(vecs);
+  log(`[map] knn graph built in ${Math.round((Date.now() - t0) / 1000)}s · optimising ${nEpochs} epochs`);
+  for (let i = 0; i < nEpochs; i++) {
+    umap.step();
+    if (i > 0 && i % 50 === 0) {
+      log(`[map] epoch ${i}/${nEpochs}`);
+      // let the child's stdout flush / signals land between bursts
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+  const raw = umap.getEmbedding();
+
+  // Per-axis normalise to [0,1]: the 1st-99th percentile span maps to
+  // [PAD, 1-PAD], each tail spreading linearly into its PAD band. Clamping
+  // instead piles every outlier onto one coordinate.
+  const PAD = 0.02;
+  const norm = (axis: 0 | 1): ((v: number) => number) => {
+    const sorted = raw.map((p) => p[axis]!).sort((a, b) => a - b);
+    const min = sorted[0]!;
+    const max = sorted[sorted.length - 1]!;
+    const lo = sorted[Math.floor(sorted.length * 0.01)]!;
+    const hi = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))]!;
+    const span = hi - lo || 1;
+    return (v) => {
+      if (v < lo) return lo === min ? PAD : (PAD * (v - min)) / (lo - min);
+      if (v > hi) return hi === max ? 1 - PAD : 1 - PAD + (PAD * (v - hi)) / (max - hi);
+      return PAD + (1 - 2 * PAD) * ((v - lo) / span);
+    };
+  };
+  const nx = norm(0);
+  const ny = norm(1);
+  const coords = all.map((v, i) => ({ id: v.id, x: nx(raw[i]![0]!), y: ny(raw[i]![1]!) }));
+
+  if (db.getDb() !== handle || db.getDbNonce() !== nonce || !publishAcousticMap(handle,generation,ALGO,coords)) {
+    throw new Error('Acoustic generation changed during map projection');
+  }
+  const ms = Date.now() - t0;
+  log(`[map] projection stored: ${coords.length} tracks in ${Math.round(ms / 1000)}s`);
+  return { count: coords.length, ms };
+}
+
+export interface ProjectionStatus {
+  running: boolean;
+  startedAt: string | null;
+  lastLog: string[];
+  meta: { algo: string; space: string; count: number; setAt: string } | null;
+  audioVectors: number;
+  stale: boolean;
+}
+
+let child: ChildProcess | null = null;
+let startedAt: string | null = null;
+let lastLog: string[] = [];
+
+export function isStale(): boolean {
+  const vectors = db.audioVectorCount();
+  if (vectors < MIN_VECTORS) return false; // nothing worth projecting
+  const meta = db.getMapProjectionMeta();
+  if (!meta || meta.algo !== ALGO || meta.space !== acousticMapSpace(acousticGeneration(db.requireDb()).kind)) return true;
+  const drift = Math.abs(vectors - meta.count);
+  return drift >= STALE_ABS && drift / Math.max(1, vectors) >= STALE_FRACTION;
+}
+
+export function projectionStatus(): ProjectionStatus {
+  return {
+    running: child != null,
+    startedAt,
+    lastLog: lastLog.slice(-12),
+    meta: db.getMapProjectionMeta(),
+    audioVectors: db.audioVectorCount(),
+    stale: isStale(),
+  };
+}
+
+// False when one is already running. Safe to kill: the child writes coords in one
+// final transaction, so a dead child means "no new map yet", never a partial one.
+export function startProjection(): boolean {
+  if (child) return false;
+  const proc = spawn('npx', ['tsx', 'src/music/project-map.ts'], {
+    cwd: '/app',
+    env: process.env,
+  });
+  child = proc;
+  startedAt = new Date().toISOString();
+  lastLog = [];
+  const capture = (chunk: Buffer) => {
+    for (const raw of chunk.toString().split('\n')) {
+      const line = raw.trim();
+      if (!line) continue;
+      lastLog.push(line);
+      if (lastLog.length > 40) lastLog.shift();
+      console.log(`[map-projection] ${line}`);
+    }
+  };
+  proc.stdout?.on('data', capture);
+  proc.stderr?.on('data', capture);
+  proc.on('exit', (code) => {
+    console.log(`[map-projection] child exited (code=${code})`);
+    child = null;
+  });
+  proc.on('error', (err) => {
+    console.error('[map-projection] spawn failed:', err.message);
+    child = null;
+  });
+  return true;
+}
+
+// Delayed so it never competes with startup itself.
+export function maybeProjectOnBoot(delayMs = 30_000): void {
+  setTimeout(() => {
+    try {
+      if (!isStale()) return;
+      console.log('[map-projection] sound map stale — starting background projection');
+      startProjection();
+    } catch (err: any) {
+      console.error('[map-projection] boot check failed:', err.message);
+    }
+  }, delayMs).unref();
+}

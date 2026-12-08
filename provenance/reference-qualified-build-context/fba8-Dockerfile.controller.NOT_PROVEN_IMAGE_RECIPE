@@ -1,0 +1,163 @@
+FROM node:22-bookworm-slim
+
+# espeak-ng: Kokoro phonemization. ffmpeg: transcode + level-match imported
+# jingles/SFX (audio/audio-import.ts). iputils-ping: in-container debugging.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates wget tar iputils-ping \
+    python3 python3-venv \
+    espeak-ng libsndfile1 ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Retry policy for the model/binary pulls below — GitHub releases and HF's xet
+# bridge intermittently 429/5xx in CI, and one blip fails the release build.
+# ARG (not ENV) so it stays build-time only.
+ARG WGET_RETRY="--tries=5 --retry-connrefused --waitretry=10 --timeout=60 --retry-on-http-error=429,500,502,503,504"
+
+# --- Piper (default TTS, CPU-only, ~30ms/word) ------------------------------
+# TARGETARCH comes from buildx (empty on plain `docker build` → amd64).
+ARG PIPER_VERSION=2023.11.14-2
+ARG TARGETARCH
+RUN cd /tmp && \
+    case "${TARGETARCH}" in \
+      amd64|"") piper_arch=x86_64 ;; \
+      arm64)    piper_arch=aarch64 ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH} for Piper" >&2; exit 1 ;; \
+    esac && \
+    wget -q ${WGET_RETRY} https://github.com/rhasspy/piper/releases/download/${PIPER_VERSION}/piper_linux_${piper_arch}.tar.gz && \
+    tar -xzf piper_linux_${piper_arch}.tar.gz -C /opt && \
+    ln -s /opt/piper/piper /usr/local/bin/piper && \
+    rm piper_linux_${piper_arch}.tar.gz
+
+RUN mkdir -p /opt/piper/voices && \
+    wget -q ${WGET_RETRY} -O /opt/piper/voices/en_GB-alan-medium.onnx \
+      https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx && \
+    wget -q ${WGET_RETRY} -O /opt/piper/voices/en_GB-alan-medium.onnx.json \
+      https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json
+
+# --- Kokoro (optional second TTS — slower, more natural) --------------------
+# Isolated venv; the worker loads the model once and stays resident
+# (controller/scripts/kokoro_worker.py). pyopenjtalk-plus provides CPython 3.11
+# wheels for amd64 and arm64 with its dictionary bundled, so Japanese synthesis
+# needs neither a compiler nor a first-use download.
+RUN python3 -m venv /opt/kokoro/venv && \
+    /opt/kokoro/venv/bin/pip install --no-cache-dir --upgrade pip && \
+    /opt/kokoro/venv/bin/pip install --no-cache-dir \
+      kokoro-onnx==0.5.0 soundfile==0.12.1 misaki==0.9.4 \
+      pyopenjtalk-plus==0.4.1.post8 \
+      cn2an==0.5.24 jieba==0.42.1 ordered-set==4.1.0 pypinyin==0.55.0 pypinyin-dict==0.9.0 && \
+    /opt/kokoro/venv/bin/python -c \
+      "from misaki.ja import JAG2P; from misaki.zh import ZHG2P; assert JAG2P(version='pyopenjtalk')('生ビール')[0]; assert ZHG2P()('中文')[0]"
+
+RUN mkdir -p /opt/kokoro/models && \
+    wget -q ${WGET_RETRY} -O /opt/kokoro/models/kokoro-v1.0.onnx \
+      https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx && \
+    wget -q ${WGET_RETRY} -O /opt/kokoro/models/voices-v1.0.bin \
+      https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+
+ENV KOKORO_MODEL=/opt/kokoro/models/kokoro-v1.0.onnx \
+    KOKORO_VOICES=/opt/kokoro/models/voices-v1.0.bin \
+    KOKORO_PYTHON=/opt/kokoro/venv/bin/python
+
+# --- Chatterbox (opt-in, --build-arg WITH_CHATTERBOX=1) ---------------------
+# Resemble AI's Chatterbox Turbo: zero-shot voice cloning + paralinguistic tags.
+# PyTorch-only (~2-3GB + slow CPU inference), so deliberately NOT in the default
+# image — with the venv absent, chatterbox.isAvailable() reports false and the
+# dispatcher falls back to Piper. The from_pretrained call below doubles as a
+# build-time smoke test and pre-warms the HF cache.
+ENV HF_HOME=/opt/chatterbox/hf-cache
+ARG WITH_CHATTERBOX=0
+ARG CHATTERBOX_PIP_PKG=chatterbox-tts
+# GPU opt-in (mirrors docker/Dockerfile.tts-heavy): point the index at a cuXXX
+# wheel; RTX 50-series also needs CHATTERBOX_TORCH_SPEC to override the ==2.6.0
+# pin. The in-process route still needs a GPU reservation on the controller
+# service — see docs/gpu-tts.md.
+ARG CHATTERBOX_TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+ARG CHATTERBOX_TORCH_SPEC=
+# The default PyPI torch wheel is the CUDA build (~3.6GB of nvidia-* deps that
+# are dead weight on CPU). torch + torchaudio + chatterbox must be installed in
+# ONE resolve with the CPU wheel index primary: the `+cpu` local version tag
+# sorts above PyPI's, so pip prefers it, and the CPU wheel declares no nvidia-*
+# deps. Two separate installs do NOT work — the second resolve re-pulls CUDA
+# torch from PyPI.
+RUN if [ "$WITH_CHATTERBOX" = "1" ]; then \
+      echo "Bundling Chatterbox Turbo (PyTorch) — adds ~3-4GB to the image" && \
+      python3 -m venv /opt/chatterbox/venv && \
+      /opt/chatterbox/venv/bin/pip install --no-cache-dir --upgrade pip && \
+      /opt/chatterbox/venv/bin/pip install --no-cache-dir \
+        --index-url ${CHATTERBOX_TORCH_INDEX_URL} \
+        --extra-index-url https://pypi.org/simple \
+        torch torchaudio "${CHATTERBOX_PIP_PKG}" && \
+      if [ -n "${CHATTERBOX_TORCH_SPEC}" ]; then \
+        echo "Overriding chatterbox torch pin with: ${CHATTERBOX_TORCH_SPEC}" && \
+        /opt/chatterbox/venv/bin/pip install --no-cache-dir --force-reinstall \
+          --index-url ${CHATTERBOX_TORCH_INDEX_URL} \
+          --extra-index-url https://pypi.org/simple \
+          ${CHATTERBOX_TORCH_SPEC} ; \
+      fi && \
+      /opt/chatterbox/venv/bin/python -c \
+        "from chatterbox.tts_turbo import ChatterboxTurboTTS; ChatterboxTurboTTS.from_pretrained(device='cpu')" && \
+      find /opt/chatterbox/venv -depth -type d -name __pycache__ -exec rm -rf {} + && \
+      SP=/opt/chatterbox/venv/lib/python3.11/site-packages && \
+      rm -rf "$SP/torch/include" "$SP/torch/test" ; \
+    else \
+      echo "Chatterbox not bundled — build with --build-arg WITH_CHATTERBOX=1 to include it" ; \
+    fi
+
+# --- PocketTTS (opt-in, --build-arg WITH_POCKETTTS=1) -----------------------
+# kyutai-labs' PocketTTS: 100M-param CPU model between Piper (fast, robotic)
+# and Chatterbox (heavy, expressive). Still drags PyTorch in, so NOT in the
+# default image; same venv isolation, absence handling and preload-as-smoke-
+# test as Chatterbox above.
+# HF_TOKEN (optional) unlocks voice cloning (#238) — the cloning weights are
+# gated; without it the pre-warm loads the open weights and cloned .wav voices
+# revert to a built-in. Runtime env also works (lazy download); a build-arg
+# token lands in image history, so prefer runtime unless you control the image.
+ARG WITH_POCKETTTS=0
+ARG HF_TOKEN=""
+RUN if [ "$WITH_POCKETTTS" = "1" ]; then \
+      echo "Bundling PocketTTS (PyTorch, CPU-only) — adds ~1-2GB to the image" && \
+      python3 -m venv /opt/pocket-tts/venv && \
+      /opt/pocket-tts/venv/bin/pip install --no-cache-dir --upgrade pip && \
+      /opt/pocket-tts/venv/bin/pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url https://pypi.org/simple \
+        torch scipy pocket-tts && \
+      HF_TOKEN="$HF_TOKEN" HUGGING_FACE_HUB_TOKEN="$HF_TOKEN" \
+        /opt/pocket-tts/venv/bin/python -c \
+        "from pocket_tts import TTSModel; m = TTSModel.load_model(); print('voice_cloning=' + str(getattr(m, 'has_voice_cloning', None)))" && \
+      find /opt/pocket-tts/venv -depth -type d -name __pycache__ -exec rm -rf {} + && \
+      SP=/opt/pocket-tts/venv/lib/python3.11/site-packages && \
+      rm -rf "$SP/torch/include" "$SP/torch/test" ; \
+    else \
+      echo "PocketTTS not bundled — build with --build-arg WITH_POCKETTTS=1 to include it" ; \
+    fi
+ENV POCKET_TTS_PYTHON=/opt/pocket-tts/venv/bin/python \
+    POCKET_TTS_WORKER=/app/scripts/pocket_tts_worker.py
+
+# --- Controller app -------------------------------------------------------
+WORKDIR /app
+# .npmrc carries `legacy-peer-deps=true` (OpenRouter provider still declares a
+# stale `peer ai@^6`); it must land before install or npm hits ERESOLVE.
+COPY controller/package*.json controller/.npmrc ./
+RUN npm ci --omit=dev
+COPY controller/src ./src
+COPY controller/scripts ./scripts
+RUN /opt/kokoro/venv/bin/python -c \
+      "from scripts.kokoro_worker import build_g2p; from misaki import espeak, ja, zh; raw, _ = ja.JAG2P(version='pyopenjtalk')('生ビール'); phonemes, _ = build_g2p('ja', espeak, ja, zh)('生ビール'); assert phonemes == raw[:len(raw) // 2]"
+
+# Version reported by the controller (backup manifest). Set from `git describe`
+# by scripts/update.sh + CI; unset → controller/package.json (routes/backup.ts).
+ARG SUBWAVE_BUILD_VERSION
+ENV SUBWAVE_BUILD_VERSION=${SUBWAVE_BUILD_VERSION}
+
+# Repo-bundled audio (emergency loop + studio bed + sfx). Prod is image-only;
+# dev compose can bind-mount over the top.
+COPY sounds /sounds
+
+# State dir shared with Liquidsoap
+RUN mkdir -p /var/sub-wave/voice && chmod 777 /var/sub-wave
+
+EXPOSE 7701
+# tsx is in `dependencies` (not devDeps) so it survives --omit=dev; we run .ts
+# directly — no build step.
+CMD ["node_modules/.bin/tsx", "src/server.ts"]

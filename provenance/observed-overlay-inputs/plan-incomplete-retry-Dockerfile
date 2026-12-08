@@ -1,0 +1,11 @@
+FROM subwave-controller:mi-v3-request-budget-v2-a05e8eb5
+COPY chatgpt-plan-model.ts /app/src/llm/internal/provider/chatgpt-plan-model.ts
+LABEL io.subwave.overlay.kind="source-only" \
+      io.subwave.parent-image-id="sha256:0384084122404f44ef7642a4690b2e3efede575cfb503a76f46be2aaa036e296" \
+      io.subwave.qualified-source-head="fba8d794d2011f1f83dabe7bffba38102cb809fb" \
+      io.subwave.qualified-source-tree="dc8ba3c9c0b80ddc942f13ffcf2372796bd30f52" \
+      io.subwave.source.bundle.sha256="33d0b3801d6af1fc5eecde74bea09a8fb2c166889ad78a2e72485d729d24a02d" \
+      io.subwave.patch.sha256="7738ba13093d2c054d73eb8470c34d90d7206d6c709aac975db9e4752febeb6d" \
+      io.subwave.overlay-manifest-sha256="b323c9ad083350095af8df9adeb7aec0599ab6b5502bed3a884771440a72f997" \
+      io.subwave.release.profile="plan-incomplete-retry-fba8d794" \
+      io.subwave.overlay-file.sha256="445df3918ade90bc4a6c64d3c90a3ebd5c4c3f7f1c7dd6a1b89237d6d45814f6"

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlanSession, type PlanSessionRecord } from '../src/llm/internal/provider/chatgpt-plan-session.js';
@@ -108,7 +108,7 @@ test('a late unauthorized response cannot invalidate a newer session', async () 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('quota and admission refusals persist across restart until an explicit retry', async () => {
+test('quota refusal retries automatically with a durable backoff and resets after success', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'plan-session-'));
   try {
     const deps = { verifyIdentity: async () => 'fixture-subject' };
@@ -118,8 +118,29 @@ test('quota and admission refusals persist across restart until an explicit retr
     const restarted = new PlanSession(dir, deps);
     assert.deepEqual(await restarted.status(), { status: 'unavailable', error: 'subscription_sharing_usage_limit_exceeded' });
     await assert.rejects(restarted.getAuthorizedCredential(), { code: 'subscription_sharing_usage_limit_exceeded' });
+    const blocked = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8'));
+    assert.equal(blocked.quotaFailures, 1);
+    assert.ok(blocked.blockedUntil > Date.now());
+
+    // Simulate expiry without sleeping for the production cooldown.
+    blocked.blockedUntil = Date.now() - 1;
+    await writeFile(join(dir, 'session.json'), JSON.stringify(blocked), { mode: 0o600 });
+    assert.equal(await restarted.getAuthorizedCredential(), 'old-token');
+    const reopened = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8'));
+    assert.equal(reopened.blockedReason, undefined);
+    assert.equal(reopened.quotaFailures, 1);
+
+    await restarted.blockRequests('old-token', 'subscription_sharing_usage_limit_exceeded');
+    const backedOff = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8'));
+    assert.equal(backedOff.quotaFailures, 2);
+    assert.ok(backedOff.blockedUntil >= Date.now() + 29 * 60_000);
+    await assert.rejects(new PlanSession(dir, deps).getAuthorizedCredential(), { code: 'subscription_sharing_usage_limit_exceeded' });
+
     await restarted.retryRequests();
     assert.equal(await restarted.getAuthorizedCredential(), 'old-token');
     assert.equal((await restarted.status()).status, 'connected');
+    const manuallyRetried = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8'));
+    assert.equal(manuallyRetried.quotaFailures, undefined);
+    assert.equal(manuallyRetried.blockedUntil, undefined);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

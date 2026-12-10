@@ -1,5 +1,34 @@
 # Changelog
 
+## v49 - ECO recovery
+
+- Remove the v48 fullscreen foreground static-material WebGL plane and restore the proven v47 ECO Field/phosphor composition after bright-polarity contrast was washed out.
+- Keep only bounded shop-parity optics on the outer Frame; no fullscreen screen/multiply layer sits above resolved radio content.
+- Revision the two critical local font URLs and extend the startup font grace window so the recovery build refetches DiGrotesk + compact 3270 instead of immediately exposing cached/fallback typography.
+- Preserve v46 Nerd Font lazy fallback and v47 zero-continuous-render-loop ECO semantics.
+- Revision marker: `v49-eco-recovery`.
+
+## v48 - Phosphoria Static Material Parity
+
+- Move ECO phosphor material from behind the UI onto a foreground display-material plane so texture survives inside resolved Signal, matching the current `sxntax.shop` baseline.
+- Add one-shot, resize-only WebGL material using the shop's exact three-column mask and two static grain strengths; no time uniform or continuous render loop.
+- Add a no-WebGL CSS fallback, an explicit <=2 GiB/save-data CSS-only gate for potato clients, polarity-equivalent multiply/screen behavior, two-scale achromatic frame optics, and quieter content-derived Field illumination.
+- Preserve ECO Snap semantics, FULL temporal effects, and the v46 Nerd Font lazy-fallback contract.
+- Revision marker: `v48-phosphoria-static-material`.
+
+## v47 - Phosphoria Static ECO
+
+- Promote ECO from a faint fallback wash to the static form of Phosphoria: content-derived Field, polarity-aware foreground, frozen phosphor/noise, resting bloom, artwork/AIR optical framing, and clock halo all remain.
+- Keep ECO temporally strict: no Kawarp, no WebGL CRT, no continuous decorative render loop, no transitions/keyframes/smooth scrolling, and track identity changes remain atomic.
+- Preserve the v46 private-use-only full Nerd Font fallback contract.
+- Revision marker: `v47-phosphoria-static-eco`.
+
+## v46 - Lazy Nerd fallback
+
+- Restrict the full 3270 Nerd Font web fallback to Unicode private-use ranges so ordinary text misses cannot fetch the 1.14 MB full face.
+- Keep the compact SXNTAX 3270 subset as the only preloaded/critical Nerd Font.
+- Revision marker: `v46-lazy-nerd-fallback`.
+
 ## [1.13.0](https://github.com/perminder-klair/subwave/compare/v1.12.0...v1.13.0) (2026-09-06)
 
 

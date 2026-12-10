@@ -99,7 +99,7 @@ export interface PickerContext {
   seen: Map<string, any>;
   collect(list: any, cap?: number, opts?: { maxPerArtist?: number }): any[];
   emptyResult(matched: number, hint: string): { tracks: any[]; note: string; rule: string };
-  seedSimilarity(songId: string, primary: 'audio' | 'text'): { tracks: any[]; matched: number; fellBack: boolean };
+  seedSimilarity(songId: string, primary: 'audio' | 'text'): Promise<{ tracks: any[]; matched: number; fellBack: boolean }>;
   // Id-level union of the recency sets, pushed INTO KNN queries. The key-based
   // sets can't ride along (vec0 rows carry only ids); collect() catches those
   // post-hoc.
@@ -222,19 +222,19 @@ export function buildPickerContext(scope: PickerScope): PickerContext {
   // Gated on the primary returning NOTHING AT ALL (no vector for the seed). A
   // primary that matched but was filtered by recency keeps emptyResult, whose
   // note steers correctly and describes a different situation.
-  const seedSimilarity = (songId: string, primary: 'audio' | 'text') => {
+  const seedSimilarity = async (songId: string, primary: 'audio' | 'text') => {
     const K = 60;
     const audioFirst = primary === 'audio';
     const lookup = (which: 'audio' | 'text') =>
       which === 'audio'
-        ? library.tracksLikeThisAudio(songId, K, { excludeIds: knnExclude })
-        : library.tracksLikeThis(songId, K, { excludeIds: knnExclude });
-    const list = lookup(primary);
+        ? library.tracksLikeThisAudioAsync(songId, K, { excludeIds: knnExclude })
+        : library.tracksLikeThisAsync(songId, K, { excludeIds: knnExclude });
+    const list = await lookup(primary);
     if (list.length) return { tracks: collect(list), matched: list.length, fellBack: false };
     const other = audioFirst ? 'text' : 'audio';
     const otherIndexed = audioFirst ? hasTextEmbeddings : hasAudioEmbeddings;
     if (otherIndexed) {
-      const alt = lookup(other);
+      const alt = await lookup(other);
       if (alt.length) {
         const rescued = collect(alt);
         // Only report the rescue if something SURVIVED the recency/lock filters.

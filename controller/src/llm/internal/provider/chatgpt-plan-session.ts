@@ -14,6 +14,9 @@ const RESOURCE = 'https://api.openai.com/v1';
 const SHARING_SCOPE = 'chatgpt.tokens.use.direct';
 const TOKEN_URL = `${ISSUER}/api/accounts/oauth/token`;
 const keys = createRemoteJWKSet(new URL(`${ISSUER}/.well-known/jwks.json`));
+const QUOTA_RETRY_BASE_MS = 15 * 60_000;
+const QUOTA_RETRY_MAX_MS = 6 * 60 * 60_000;
+const QUOTA_FAILURES_MAX = 16;
 
 interface Credentials {
   accessToken: string;
@@ -32,6 +35,8 @@ export interface PlanSessionRecord {
   pendingReceivedAt?: number;
   reauthRequired?: boolean;
   blockedReason?: 'subscription_sharing_usage_limit_exceeded' | 'admission_denied';
+  blockedUntil?: number;
+  quotaFailures?: number;
 }
 type VerifyIdentity = (token: string, clientId: string, receivedAt?: number) => Promise<string>;
 
@@ -69,12 +74,18 @@ function parseRecord(value: unknown): PlanSessionRecord {
       v.pendingReceivedAt <= 0 || v.pendingReceivedAt > Date.now() + 5_000)) throw new PlanStreamError('invalid_session');
   if (v.reauthRequired !== undefined && typeof v.reauthRequired !== 'boolean') throw new PlanStreamError('invalid_session');
   if (v.blockedReason !== undefined && v.blockedReason !== 'subscription_sharing_usage_limit_exceeded' && v.blockedReason !== 'admission_denied') throw new PlanStreamError('invalid_session');
+  if (v.blockedUntil !== undefined && (!Number.isSafeInteger(v.blockedUntil) || v.blockedUntil <= 0 ||
+      v.blockedReason !== 'subscription_sharing_usage_limit_exceeded')) throw new PlanStreamError('invalid_session');
+  if (v.quotaFailures !== undefined && (!Number.isInteger(v.quotaFailures) ||
+      v.quotaFailures < 1 || v.quotaFailures > QUOTA_FAILURES_MAX)) throw new PlanStreamError('invalid_session');
   return {
     version: 1, clientId: v.clientId, subject: v.subject,
     credentials: credentials(v.credentials),
     ...(v.pending ? { pending: credentials(v.pending), pendingReceivedAt: v.pendingReceivedAt } : {}),
     ...(v.reauthRequired ? { reauthRequired: true } : {}),
     ...(v.blockedReason ? { blockedReason: v.blockedReason } : {}),
+    ...(v.blockedUntil !== undefined ? { blockedUntil: v.blockedUntil } : {}),
+    ...(v.quotaFailures !== undefined ? { quotaFailures: v.quotaFailures } : {}),
   };
 }
 
@@ -223,6 +234,15 @@ export class PlanSession {
     return this.#locked(async () => {
       const saved = await this.#read();
       if (saved.reauthRequired) throw new PlanStreamError('reauth_required');
+      if (saved.blockedReason === 'subscription_sharing_usage_limit_exceeded' &&
+          (saved.blockedUntil === undefined || Date.now() >= saved.blockedUntil)) {
+        // Quota windows eventually recover. Probe again only on real station
+        // demand, with a durable backoff; never require a human to clear a
+        // stale refusal and never poll OpenAI while the station is idle.
+        delete saved.blockedReason;
+        delete saved.blockedUntil;
+        await this.#write(saved);
+      }
       if (saved.blockedReason) throw new PlanStreamError(saved.blockedReason, saved.blockedReason === 'admission_denied' ? 403 : 429);
       if (saved.pending) await this.#finishRotation(saved);
       if (!saved.credentials.scopes.includes(SHARING_SCOPE)) throw new PlanStreamError('sharing_not_enabled');
@@ -251,6 +271,16 @@ export class PlanSession {
       const saved = await this.#read();
       if (saved.credentials.accessToken !== rejectedToken) return;
       saved.blockedReason = reason;
+      if (reason === 'subscription_sharing_usage_limit_exceeded') {
+        // Ignore duplicate responses from requests that were already in flight
+        // when the first quota refusal arrived.
+        if (saved.blockedUntil !== undefined && Date.now() < saved.blockedUntil) return;
+        const failures = Math.min((saved.quotaFailures ?? 0) + 1, QUOTA_FAILURES_MAX);
+        saved.quotaFailures = failures;
+        saved.blockedUntil = Date.now() + Math.min(QUOTA_RETRY_BASE_MS * 2 ** (failures - 1), QUOTA_RETRY_MAX_MS);
+      } else {
+        delete saved.blockedUntil;
+      }
       await this.#write(saved);
     });
   }
@@ -259,6 +289,19 @@ export class PlanSession {
     await this.#locked(async () => {
       const saved = await this.#read();
       delete saved.blockedReason;
+      delete saved.blockedUntil;
+      delete saved.quotaFailures;
+      await this.#write(saved);
+    });
+  }
+
+  async clearQuotaFailure(completedToken: string): Promise<void> {
+    await this.#locked(async () => {
+      const saved = await this.#read();
+      if (saved.credentials.accessToken !== completedToken) return;
+      if (saved.blockedReason === 'subscription_sharing_usage_limit_exceeded') delete saved.blockedReason;
+      delete saved.blockedUntil;
+      delete saved.quotaFailures;
       await this.#write(saved);
     });
   }

@@ -274,7 +274,7 @@ Then rebuild **only** the services from the mapping. Pass them all in one `up -d
 
 ```bash
 # Example: controller and web both changed in prod stack
-docker compose -f docker-compose.yml up -d --build controller web
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build controller web
 ```
 
 Do not use `docker compose restart` for code changes — it will appear to succeed and silently run the old code (see Fact #2).
@@ -283,16 +283,25 @@ If you only need to apply a config change (Caddyfile, compose YAML, env), prefer
 
 ```bash
 # Caddyfile edited - it's baked into the image, so rebuild + recreate
-docker compose -f docker-compose.yml up -d --build caddy
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build caddy
 
 # Compose YAML edited - let compose figure out what to recreate
-docker compose -f docker-compose.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d
 
 # Icecast template edited - it's baked into the broadcast image, rebuild
-docker compose -f docker-compose.yml up -d --build broadcast
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build broadcast
 ```
 
 ### Step 5 — Verify
+
+Use the full production stack for every check. `/health` is liveness only;
+`/ready` must return 200 before declaring the controller usable.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.override.yml ps
+curl -fsS http://localhost/api/health
+curl -fsS http://localhost/api/ready
+```
 
 Run the bundled health-check script — it batches the canonical probes:
 

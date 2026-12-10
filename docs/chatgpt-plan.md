@@ -73,16 +73,25 @@ provider and lists models when the session is connected.
 ## Failure and rollback
 
 The provider waits for `response.completed` before it exposes text or tools.
-Quota and authorization failures stop same-leg retries; subscription limits
-and admission refusals pause further plan requests until the operator clears
-the refusal. Automatic fallback from a
-plan primary is restricted to an explicitly configured local Ollama model:
-it never silently switches to a metered API. Existing non-LLM music recovery
-remains in place.
+Quota and authorization failures stop same-leg retries. Subscription usage
+limits use a persisted, restart-safe exponential cooldown: 15 minutes, 30
+minutes, 1 hour, 2 hours, 4 hours, then 6 hours maximum. Only the next real
+station request after a cooldown probes again; there is no background polling
+while idle. If the limit remains, that refusal starts the next backoff; one
+completed inference clears the accumulated backoff. Older persisted quota
+blocks without a deadline get one automatic probe on the next real request.
+Admission refusals remain blocked until explicitly retried because they
+indicate a permission/eligibility problem, not an expiring usage window.
+
+Automatic fallback from a plan primary is restricted to an explicitly
+configured local Ollama model: it never silently switches to a metered API.
+Existing non-LLM music recovery remains in place.
 
 `status` returns `connected`, `disconnected`, `reauth_required`, or
-`unavailable`, with a sanitized reason when requests are paused. After reviewing
-the limit or permission in ChatGPT, explicitly retry:
+`unavailable`, with a sanitized reason when requests are paused. A usage-limit
+refusal recovers automatically through the cooldown above. To force an
+immediate retry after confirming the limit has reset, or to clear an admission
+refusal after correcting its cause:
 
 ```sh
 docker exec sub-wave-controller node_modules/.bin/tsx scripts/chatgpt-plan-auth.ts retry /run/subwave-chatgpt-plan

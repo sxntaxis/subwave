@@ -13,7 +13,7 @@ import { getFullContext, geocodePlace } from '../context.js';
 import { queue } from '../broadcast/queue.js';
 import * as session from '../broadcast/session.js';
 import { getStreamStatus } from '../broadcast/listeners.js';
-import { isIdle } from '../broadcast/stream-idle.js';
+import { isIdle, playbackTiming } from '../broadcast/stream-idle.js';
 import { currentStarve } from '../broadcast/music-starve.js';
 import { getSetupStatusSync } from '../setup/firstRun.js';
 import { getStationTimezone } from '../time.js';
@@ -162,10 +162,11 @@ router.get('/persona-avatar/:id', async (req, res) => {
 // Current track + context snapshot.
 router.get('/now-playing', async (req, res) => {
   try {
-    const [nowPlaying, ctx] = await Promise.all([
-      queue.getNowPlaying(),
-      getFullContext(),
-    ]);
+    // Read track identity AFTER any asynchronous context work. A weather fetch
+    // may straddle a skip; capturing the song before that wait serves the old
+    // track even though the controller already knows the new one.
+    const ctx = await getFullContext();
+    const nowPlaying = await queue.getNowPlaying();
     // Enrich with library tag/analysis data; getNowPlaying() stays a pure reader
     // of now-playing.json. An untagged track yields null and fields are omitted.
     if (nowPlaying?.subsonic_id) {
@@ -433,6 +434,7 @@ router.get('/state', (req, res) => {
     needsSetup: getSetupStatusSync().needsSetup,
     // Programme paused by the idle gate (zero listeners), not broken.
     streamIdle: isIdle(),
+    playbackTiming: playbackTiming(),
     // Music chain starved (#1300), emergency loop on air. Not streamIdle, which
     // is a deliberate pause.
     musicStarved: starve.starved,
@@ -574,7 +576,7 @@ router.get('/similar-tracks', requireStationAuth, async (req, res) => {
       }
     }
 
-    const hits = seedId ? library.tracksLikeThisAudio(seedId, soundKnnWidth(limit)) : [];
+    const hits = seedId ? await library.tracksLikeThisAudioAsync(seedId, soundKnnWidth(limit)) : [];
     const results = hits
       // The station's own archive mixdowns are not music (#273).
       .filter((t) => !subsonic.isStationArchive(t))
@@ -680,3 +682,24 @@ router.get('/geocode', async (req, res) => {
 });
 
 router.get('/health', (req, res) => res.json({ status: 'on-air' }));
+
+// Dependency-aware readiness. Liveness stays unconditional; this endpoint is
+// for deployment checks and reports whether Navidrome is usable.
+router.get('/ready', async (_req, res) => {
+  const navidrome = await subsonic.ping();
+  if (!navidrome.ok) {
+    return res.status(503).json({
+      status: 'not-ready',
+      dependencies: { navidrome: { ok: false, reason: navidrome.reason } },
+    });
+  }
+  try {
+    await subsonic.getRecentlyAddedAlbums({ size: 1 });
+  } catch {
+    return res.status(503).json({
+      status: 'not-ready',
+      dependencies: { navidrome: { ok: false, reason: 'album_list_unavailable' } },
+    });
+  }
+  res.json({ status: 'ready', dependencies: { navidrome: { ok: true } } });
+});

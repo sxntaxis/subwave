@@ -28,9 +28,9 @@ export function labelOnlyVectorCount(): number {
 function computeLabelOnlyVectorCount(): number {
   return (requireDb()
     .prepare(
-      `SELECT COUNT(*) AS n FROM track_vectors v
-         JOIN tracks t ON t.id = v.id
-        WHERE (t.lastfm_tags   IS NULL OR t.lastfm_tags   = '' OR t.lastfm_tags   = '[]')
+      `SELECT COUNT(*) AS n FROM tracks t
+        WHERE EXISTS (SELECT 1 FROM track_vectors v WHERE v.id = t.id)
+          AND (t.lastfm_tags   IS NULL OR t.lastfm_tags   = '' OR t.lastfm_tags   = '[]')
           AND (t.lyric_excerpt IS NULL OR t.lyric_excerpt = '')
           AND (t.audio_moods   IS NULL OR t.audio_moods   = '' OR t.audio_moods   = '[]')
           AND (t.bpm IS NULL OR t.bpm <= 0)
@@ -137,5 +137,4 @@ function computeStats(): LibraryStats {
     withEmbedding, withAudioEmbedding, updatedAt,
   };
 }
-
 

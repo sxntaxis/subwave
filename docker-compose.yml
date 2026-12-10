@@ -1,3 +1,5 @@
+name: subwave
+
 # SUB/WAVE — production orchestration. Only Caddy binds a host port; Cloudflare
 # terminates TLS in front. Image-first: services pull baked GHCR images (the
 # build: blocks let a checkout rebuild locally). State persists in <repo>/state
@@ -155,10 +157,10 @@ services:
     volumes:
       - *state-mount
       - *stems-mount
-      - ${COYOTE_IPC_HOST_PATH:-/mnt/California/Discoteca/Coyote/state/ipc}:/coyote-ipc:ro
-    # curl is in the controller image; /health is served at the router root.
+      - ${COYOTE_IPC_HOST_PATH:-/mnt/California/Discoteca/Coyote/state/ipc}:/coyote-ipc:ro,z
+    # curl is in the controller image; /ready includes authenticated Navidrome.
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:7701/health > /dev/null"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://localhost:7701/ready > /dev/null"]
       interval: 10s
       timeout: 5s
       retries: 6

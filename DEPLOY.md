@@ -91,9 +91,9 @@ which breaks social previews and search indexing.
 ## 4. First boot
 
 ```bash
-docker compose -f docker-compose.yml up -d --build
-docker compose -f docker-compose.yml ps
-docker compose -f docker-compose.yml logs -f
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.override.yml ps
+docker compose -f docker-compose.yml -f docker-compose.override.yml logs -f
 ```
 
 Health checks:
@@ -102,10 +102,16 @@ Health checks:
 curl -fsS http://localhost/api/health         # → {"status":"on-air"}
 curl -fsSI http://localhost/stream.mp3 | head # → audio/mpeg
 curl -fsSI http://localhost/                  # → 200, Next.js page
+curl -fsS http://localhost/api/health          # liveness: controller process is up
+curl -fsS http://localhost/api/ready           # readiness: Navidrome auth/network works
 ```
 
+`/health` is intentionally liveness-only. `/ready` returns HTTP 503 while
+Navidrome is unavailable, so deployment checks and orchestrators must use it for
+dependency readiness rather than treating an on-air process as fully usable.
+
 If `/api/health` works but `/stream.mp3` doesn't, check Liquidsoap connected
-to Icecast: `docker compose -f docker-compose.yml logs broadcast`
+to Icecast: `docker compose -f docker-compose.yml -f docker-compose.override.yml logs broadcast`
 and look for `Source ... started`. (Both processes log to the same container,
 so a single `logs broadcast` interleaves icecast2 and liquidsoap output.)
 
@@ -200,7 +206,7 @@ If a deploy goes wrong, roll back:
 ```bash
 git log --oneline -5
 git checkout <previous-tag-or-sha>
-docker compose -f docker-compose.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build
 ```
 
 On an **image** install (the standalone CLI, or plain compose off GHCR) there is

@@ -78,6 +78,20 @@ test('subscription quota prevents immediate repeated requests', async () => {
   assert.equal(calls, 1);
 });
 
+test('successful completion notifies the durable quota-backoff reset', async () => {
+  const completedTokens: string[] = [];
+  const model = createPlanModel(
+    'fixture',
+    async () => 'session-fixture',
+    async () => completed([]),
+    undefined,
+    undefined,
+    async token => { completedTokens.push(token); },
+  );
+  await model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] });
+  assert.deepEqual(completedTokens, ['session-fixture']);
+});
+
 test('permission refusal does not repeatedly contact the plan endpoint', async () => {
   let calls = 0;
   const fakeFetch: typeof fetch = async () => {

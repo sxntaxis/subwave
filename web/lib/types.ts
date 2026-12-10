@@ -76,6 +76,8 @@ export interface SchedulePayload {
   personas: SchedulePersona[];
   shows: ScheduleShow[];
   schedule: ScheduleGrid;
+  /** Temporary live takeover; the weekly grid remains the regular programme. */
+  override?: { showId: string | null; startedAt: number; expiresAt: number } | null;
   /** Whether persona `soul` fields are included (same flag /personas reports). */
   soulsPublished?: boolean;
   timezone?: string | null;
@@ -110,6 +112,8 @@ export interface StreamInfo {
   mount?: string;
   format?: string;
   bitrate?: number | null;
+  /** Configured bitrate for the optional Opus mount, in kbps. */
+  opusBitrate?: number | null;
   sampleRate?: number | null;
   channels?: number | null;
   opusEnabled?: boolean;
@@ -141,7 +145,38 @@ export interface NowPlayingResponse {
   locale?: StationLocale;
 }
 
+/** Ink band for one machine-line chip: how strongly the fact is printed. The
+ *  skin is strictly black/white, so this IS the compatibility reading. */
+export type PickWhyTone = 'match' | 'close' | 'loose' | 'clash' | 'plain';
+
+/** One fact in a pick's machine line — a value and, when it is a MOVE, its
+ *  direction and size. The glyph and label belong to the skin, so the payload
+ *  stays typography-free. */
+export interface PickWhySignal {
+  key: 'bpm' | 'key' | 'clap' | 'fresh';
+  /** '144' | '7A→4B' | '45%' | '48d' | 'NEW' */
+  value: string;
+  /** '▲6%' — present only when `value` is a change. */
+  delta?: string;
+  tone: PickWhyTone;
+}
+
+/** The numbers behind a pick with no prose of its own: the pool picker's
+ *  fallback (`mode: 'auto'`, no model in the loop). Composed in the controller
+ *  by music/pick-why.ts, so the strip and the log line cannot drift. */
+export interface PickWhy {
+  mode: 'auto';
+  signals: PickWhySignal[];
+}
+
 export interface QueueEntry {
+  /** Per-airing pick comment, retained with the queue/history item. */
+  reason?: string;
+  /** Machine facts behind a pick that has no prose — rendered as the AIR log's
+   *  receipt for THIS airing. Absent on a listener request or a manual push. */
+  why?: PickWhy;
+  startedAt?: string;
+  endedAt?: string;
   title?: string;
   artist?: string;
   album?: string;
@@ -193,6 +228,11 @@ export interface DjLogEntry {
 
 /** `/state` response. */
 export interface StationState {
+  current?: QueueEntry | null;
+  /** Station-wide aired speech covering the retained song history. */
+  airMessages?: SessionTurn[];
+  /** Effective live-edge progress origin and optional idle-pause boundary. */
+  playbackTiming?: { startedAt: number; pausedAt: number | null } | null;
   upcoming: QueueEntry[];
   history: QueueEntry[];
   djLog: DjLogEntry[];

@@ -19,6 +19,7 @@ import { resolveShowPlaylistPool, resolveExcludedPlaylistIds, type PlaylistPool 
 import { showNoRepeatGuard } from './show-recency.js';
 import * as likes from '../broadcast/likes.js';
 import { poolAnchor } from './picker-anchor.js';
+import { buildPickWhy, type PickWhy } from './pick-why.js';
 
 // Raw Subsonic child, slimTrack library row, or Last.fm stub. A structural
 // superset of show-filter's FilterTrack and recency's CandidateLike.
@@ -151,6 +152,46 @@ function recordOffered(ids: Array<string | undefined>) {
 // (#862), and carries the boundary keys (keyStart/keyEnd).
 function analysisFor(t: Candidate): { bpm: number | null; key: string | null; keyStart?: string | null; keyEnd?: string | null } {
   return library.bpmKeyFor(t);
+}
+
+// The AIR log's machine line: the tempo/key/CLAP/freshness facts the soft rank
+// itself scored, for a pick that carries no prose. Pure composition lives in
+// music/pick-why.ts; this only gathers. Every input is already on hand — the
+// anchor is the track the pick follows — so nothing extra is measured or
+// fetched except two audio vectors (a compare the library already holds).
+// Degrades by omission: an un-analysed track prints fewer chips, never zeros.
+function pickWhyFor(chosen: Candidate, anchor: Candidate | null): { why: PickWhy; text: string } {
+  const own = analysisFor(chosen);
+  const cur = anchor ? analysisFor(anchor) : { bpm: null, key: null };
+  const aired = library.lastAiredInfo();
+  const lastAiredMs = lastAiredMsOf(chosen, aired);
+  return buildPickWhy({
+    anchorBpm: cur.bpm,
+    // The seam meets the outgoing track's ENDING key and the incoming track's
+    // OPENING key — the same pair keyCompat scores in softRankByCompat.
+    anchorKey: cur.keyEnd ?? cur.key,
+    bpm: own.bpm,
+    key: own.keyStart ?? own.key,
+    similarity: anchor?.id && chosen.id ? library.audioCosine(anchor.id, chosen.id) : null,
+    daysSinceAired: lastAiredMs == null ? null : (Date.now() - lastAiredMs) / 86_400_000,
+    neverAired: unairedFlag(chosen, aired) === true,
+  });
+}
+
+export interface PoolPick {
+  song: Candidate;
+  // Prose on a successful pick; the machine line on a fallback.
+  reason: string | null;
+  source?: string | null;
+  decisionPath: string;
+  telemetry: PickTelemetry;
+  // Structured facts behind a pick with no prose (the fallback paths), so the
+  // player can print them as a receipt instead of a sentence. Absent on a real
+  // LLM pick, which has a reason of its own.
+  why?: PickWhy | null;
+  // Present only when the model chose a transition effect; applyMixTransition
+  // validates it.
+  transition?: string | null;
 }
 
 // Soft re-rank, never a filter: random base nudged up for tempo/harmonic
@@ -307,7 +348,7 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
   // 1b. Embedding-KNN over the library; [] when the seed has no vector yet.
   if (currentTrack?.id) {
     try {
-      const knn = library.tracksLikeThis(currentTrack.id, 30, { excludeIds: knnExclude });
+      const knn = await library.tracksLikeThisAsync(currentTrack.id, 30, { excludeIds: knnExclude });
       add('embedding-similar', sampleFresh(freshnessBiasedOrder(lean(knn), aired, nowMs), recentIds, nz(CAP_EMBEDDING_SIMILAR)));
     } catch {}
   }
@@ -326,12 +367,12 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
   // anchor is the journey's waypoint vector, so the pool drifts to the destination.
   if (audioWaypoint && audioWaypoint.length) {
     try {
-      const knn = library.tracksByAudioVector(audioWaypoint, 30, { excludeIds: knnExclude });
+      const knn = await library.tracksByAudioVectorAsync(audioWaypoint, 30, { excludeIds: knnExclude });
       add('audio-journey', sampleFresh(freshnessBiasedOrder(lean(knn), aired, nowMs), recentIds, nz(CAP_AUDIO_SIMILAR)));
     } catch {}
   } else if (currentTrack?.id) {
     try {
-      const knn = library.tracksLikeThisAudio(currentTrack.id, 30, { excludeIds: knnExclude });
+      const knn = await library.tracksLikeThisAudioAsync(currentTrack.id, 30, { excludeIds: knnExclude });
       add('audio-similar', sampleFresh(freshnessBiasedOrder(lean(knn), aired, nowMs), recentIds, nz(CAP_AUDIO_SIMILAR)));
     } catch {}
   }
@@ -640,7 +681,7 @@ function slimAlbum(album: string | null | undefined, title: string | null | unde
 // genuinely holds no other artist is the RIGHT answer there: the caller then
 // keeps its own pick and logs the relaxation. Unset on every other call, which
 // leaves the ordinary pool byte-identical.
-export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null } = {}, explicitCurrent?: Candidate | null) {
+export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null } = {}, explicitCurrent?: Candidate | null): Promise<PoolPick | null> {
   await library.load();
   const stats = library.stats();
   // Sized off the MIRROR, not `stats.total`, which counts only tagged tracks.
@@ -846,12 +887,17 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     // Top candidate rather than null: null drops the stream to auto.m3u.
     queue.log('error', `picker LLM failed: ${err.message} — falling back to first pool candidate`);
     if (candidates[0]?.id) offered.delete(candidates[0].id);
+    // No prose exists for this pick, so the reason becomes the machine line:
+    // it is what /admin/debug, the booth log and state/picks.log record, and it
+    // is truthful in a token-outage week where every pick lands here.
+    const why = pickWhyFor(candidates[0], currentTrack);
     return {
       song: candidates[0],
-      reason: 'fallback (LLM pick failed)',
+      reason: why.text,
       source: candidates[0]._source,
       decisionPath: 'pool_fallback_llm_error',
       telemetry: telemetry(candidates[0]),
+      why: why.why,
     };
   }
 
@@ -871,11 +917,13 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
       `picker returned unknown id ${pickRaw?.id}; falling back to first candidate`,
     );
     if (candidates[0]?.id) offered.delete(candidates[0].id);
+    const why = pickWhyFor(candidates[0], currentTrack);
     return {
       song: candidates[0],
-      reason: 'fallback (LLM returned invalid id)',
+      reason: why.text,
       decisionPath: 'pool_fallback_invalid_id',
       telemetry: telemetry(candidates[0]),
+      why: why.why,
     };
   }
 

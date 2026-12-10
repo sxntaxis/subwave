@@ -9,6 +9,7 @@ import { openingKeyFrom, endingKeyFrom } from './mix.js';
 import { DEEP_CUT_DAYS, EMPTY_AIRED_INDEX, type AiredIndex } from './airing.js';
 import { trackKey, type CandidateLike } from './recency.js';
 import { isInstrumental } from './lyric-vocal.js';
+import { searchKnnAsync, closeVectorSearch } from './library-db/vector-search.js';
 
 let loaded = false;
 
@@ -24,6 +25,7 @@ export async function load() {
 
 // Re-open after a backup restore swaps library.db underneath us.
 export async function reload() {
+  closeVectorSearch();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -32,6 +34,7 @@ export async function reload() {
 
 // Admin "Reset": unlike reload(), this deletes the file first.
 export async function reset() {
+  closeVectorSearch();
   loaded = false;
   invalidateAiredIndex();
   await db.reset();
@@ -54,6 +57,7 @@ export function checkpoint(): void {
 }
 
 export function shutdown(): void {
+  closeVectorSearch();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -379,6 +383,35 @@ export function tracksLikeThisAudio(seed: string, k: number, opts: db.KnnOpts = 
   return blocklist.rejectBlocked(out);
 }
 
+function hydrateKnn(hits: db.KnnHit[]): any[] {
+  const tracks = hits.flatMap(hit => {
+    const row = db.getTrack(hit.id);
+    return row ? [{ ...slimTrack(row), _similarity: hit.similarity }] : [];
+  });
+  return blocklist.rejectBlocked(tracks);
+}
+
+async function similarTracksAsync(seed: string, k: number, opts: db.KnnOpts, table: 'track_vectors' | 'track_audio_vectors'): Promise<any[]> {
+  if (!loaded || !seed) return [];
+  let hits = await searchKnnAsync(table, seed, k, opts);
+  if (!hits.length) {
+    for (const row of db.filter({ q: seed, limit: 8 }).rows) {
+      if (row.id === seed) continue;
+      hits = await searchKnnAsync(table, row.id, k, opts);
+      if (hits.length) break;
+    }
+  }
+  return hydrateKnn(hits);
+}
+
+export const tracksLikeThisAsync = (seed: string, k: number, opts: db.KnnOpts = {}) => similarTracksAsync(seed, k, opts, 'track_vectors');
+export const tracksLikeThisAudioAsync = (seed: string, k: number, opts: db.KnnOpts = {}) => similarTracksAsync(seed, k, opts, 'track_audio_vectors');
+
+export async function tracksByAudioVectorAsync(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded) return [];
+  return hydrateKnn(await searchKnnAsync('track_audio_vectors', vec, k, opts));
+}
+
 // The task-prefix mode the text-embedding index was built in — query embeds
 // must match it (embeddings.embedQueryText). 'plain' when the DB isn't loaded
 // or the meta predates mode tracking (legacy indexes were embedded bare).
@@ -388,8 +421,7 @@ export function embeddingIndexTextMode(): 'plain' | 'prefixed' {
 }
 
 // KNN against an externally-computed query vector (lyric-search free text).
-export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): any[] {
-  if (!loaded) return [];
+function textVectorFits(vec: number[] | Float32Array): boolean {
   // On embedding model drift the query vector stops matching the index dim and
   // knnByVector throws sqlite-vec's raw error at the DJ agent. Degrade to an
   // empty result instead.
@@ -401,8 +433,18 @@ export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db
         `is ${meta.dim}-d (model: ${meta.model}). The embedding model changed — ` +
         `re-embed the library or pin settings.embedding back to the index's model.`,
     );
-    return [];
+    return false;
   }
+  return true;
+}
+
+export async function tracksByVectorAsync(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded || !textVectorFits(vec)) return [];
+  return hydrateKnn(await searchKnnAsync('track_vectors', vec, k, opts));
+}
+
+export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): any[] {
+  if (!loaded || !textVectorFits(vec)) return [];
   const hits = db.knnByVector(vec, k, opts);
   const out: any[] = [];
   for (const hit of hits) {
@@ -589,6 +631,33 @@ export function labelOnlyShare(): number | null {
     const embedded = db.stats().withEmbedding ?? 0;
     if (!embedded) return null;
     return db.labelOnlyVectorCount() / embedded;
+  } catch {
+    return null;
+  }
+}
+
+// Audio-to-audio similarity between two library tracks in the CLAP2 space,
+// 0..1. The AIR strip's CLAP chip reads this rather than a candidate's
+// `_similarity`: the TEXT index is empty on a real catalogue, so a
+// KNN-sourced similarity almost never reaches a pool pick, while the audio
+// vectors cover the whole library. null when either vector is missing, so an
+// un-analysed track says nothing instead of claiming 0.
+export function audioCosine(aId: string | null | undefined, bId: string | null | undefined): number | null {
+  if (!loaded || !aId || !bId) return null;
+  try {
+    const a = db.getAudioVector(aId);
+    const b = db.getAudioVector(bId);
+    if (!a || !b || !a.length || a.length !== b.length) return null;
+    let dot = 0;
+    let na = 0;
+    let nb = 0;
+    for (let i = 0; i < a.length; i++) {
+      dot += a[i] * b[i];
+      na += a[i] * a[i];
+      nb += b[i] * b[i];
+    }
+    if (!na || !nb) return null;
+    return dot / Math.sqrt(na * nb);
   } catch {
     return null;
   }

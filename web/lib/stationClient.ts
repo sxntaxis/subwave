@@ -5,8 +5,8 @@
 // StationOrigin, so pointing the player at another station means swapping the
 // origin (stationOrigin.ts) — no call site hardcodes a path.
 //
-// Response handling is deliberately per-endpoint: feed endpoints parse JSON
-// without an ok-check, /schedule and /themes throw on non-OK, /request/:id maps
+// Response handling is deliberately per-endpoint: feed endpoints require fresh,
+// successful, correctly shaped JSON; /schedule and /themes throw on non-OK; /request/:id maps
 // 404 to status 'unknown', the beacon is fire-and-forget. Keep it that way;
 // this module is plumbing, not policy.
 
@@ -74,14 +74,14 @@ export interface StationClient {
   session(): Promise<SessionPayload>;
   /** The caller owns timeout/abort. */
   health(init?: { signal?: AbortSignal }): Promise<Response>;
-  schedule(): Promise<SchedulePayload>;
+  schedule(init?: { signal?: AbortSignal }): Promise<SchedulePayload>;
   themes(): Promise<ThemesPayload>;
   submitRequest(text: string, name: string): Promise<RequestResult>;
   /** 404 → status 'unknown'; network error → null so drawers keep polling. */
   requestStatus(requestId: string): Promise<RequestResult | null>;
   /** `songId` is what the client believes is on air; the controller rejects a
    *  stale tap. null on network error. */
-  likeCurrent(songId: string): Promise<LikeResult | null>;
+  likeCurrent(songId: string, liked?: boolean): Promise<LikeResult | null>;
   /** null on network error. */
   likeStatus(): Promise<LikeStatus | null>;
   /** Best-effort: never throws, never blocks. */
@@ -93,16 +93,31 @@ export interface StationClient {
 export function createStationClient(origin: StationOrigin): StationClient {
   const api = origin.apiUrl;
   const json = <T>(res: Response): Promise<T> => res.json() as Promise<T>;
+  const feedJson = async <T>(path: string): Promise<T> => {
+    const response = await fetch(`${api}${path}`, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw new Error(`${path} fetch ${response.status}`);
+    return json<T>(response);
+  };
   return {
     origin,
     resolve: path => (path ? `${api}${path}` : ''),
     coverUrl: subsonicId => `${api}/cover/${encodeURIComponent(subsonicId)}`,
-    nowPlaying: () => fetch(`${api}/now-playing`).then(r => json<NowPlayingResponse>(r)),
-    state: () => fetch(`${api}/state`).then(r => json<StationState>(r)),
+    nowPlaying: async () => {
+      const result = await feedJson<NowPlayingResponse>('/now-playing');
+      if (!result || !Object.hasOwn(result, 'nowPlaying') || (result.nowPlaying != null && typeof result.nowPlaying.title !== 'string')) {
+        throw new Error('Invalid now-playing response');
+      }
+      return result;
+    },
+    state: async () => {
+      const result = await feedJson<StationState>('/state');
+      if (!result || !Array.isArray(result.history) || !Array.isArray(result.upcoming)) throw new Error('Invalid state response');
+      return result;
+    },
     session: () => fetch(`${api}/session`).then(r => json<SessionPayload>(r)),
     health: init => fetch(`${api}/health`, { cache: 'no-store', signal: init?.signal }),
-    schedule: async () => {
-      const r = await fetch(`${api}/schedule`);
+    schedule: async init => {
+      const r = await fetch(`${api}/schedule`, { cache: 'no-store', signal: init?.signal });
       if (!r.ok) throw new Error(`schedule fetch ${r.status}`);
       return json<SchedulePayload>(r);
     },
@@ -128,10 +143,10 @@ export function createStationClient(origin: StationOrigin): StationClient {
         return null;
       }
     },
-    likeCurrent: async songId => {
+    likeCurrent: async (songId, liked = true) => {
       try {
         const r = await fetch(`${api}/like`, {
-          method: 'POST',
+          method: liked ? 'POST' : 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ songId }),
         });

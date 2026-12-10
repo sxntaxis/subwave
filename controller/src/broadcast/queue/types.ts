@@ -4,6 +4,7 @@
 // Part of the queue/ split - see ../queue.ts, which owns the Queue class.
 
 import type { TrackOutro, TrackKeyRange } from '../../music/library-db.js';
+import type { PickWhy } from '../../music/pick-why.js';
 
 // A persona as it flows through the queue's voice path — only `id`/`name`/
 // `djMode` are read here; the rest rides through to tts.speak()/voiceGainDb().
@@ -99,6 +100,10 @@ export interface QueueItem {
   // was queued and do not shrink as it plays out ("3 of 11" stays "3 of 11").
   block?: { id: string; label: string; index: number; size: number };
   intent?: string | null;
+  // Machine facts behind the pick, set on a pick with no prose of its own (the
+  // pool picker's fallback). Rides the item so the AIR log prints the receipt
+  // for THAT airing rather than re-deriving it from a later queue state.
+  why?: PickWhy | null;
   introScript?: string | null;
   introKind?: string;
   // Who WROTE introScript. Carried on the item because the line is rendered in
@@ -173,6 +178,7 @@ export interface QueuePushArgs {
   operator?: boolean;
   block?: QueueItem['block'] | null;
   intent?: string | null;
+  why?: PickWhy | null;
   introScript?: string | null;
   introKind?: string;
   introPersona?: Persona | null;

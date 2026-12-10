@@ -11,12 +11,25 @@
 # CI also publishes `subwave-aio-heavy` (WITH_CLAP=1 WITH_DEMUCS=1) and
 # `subwave-aio-cuda` (+ WITH_CUDA=1) — see docs/unraid.md.
 
+# ---- SXNTAX font subset (mirrors web/Dockerfile) --------------------------
+FROM python:3.12-slim-bookworm AS sxntaxfont
+WORKDIR /src
+RUN python -m pip install --no-cache-dir fonttools==4.63.0 brotli==1.1.0
+COPY tools/build-sxntax-nerdfont.py /src/tools/build-sxntax-nerdfont.py
+COPY web/ /src/web/
+RUN python /src/tools/build-sxntax-nerdfont.py \
+      --source /src/web/public/fonts/3270NerdFont-Regular.ttf \
+      --output /out/3270SXNTAX-Regular.woff2 \
+      --scan-root /src/web
+
 # ---- web build: Next.js standalone (mirrors web/Dockerfile) ----------------
 FROM node:22-bookworm-slim AS webbuild
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+COPY --from=sxntaxfont /out/3270SXNTAX-Regular.woff2 ./public/fonts/3270SXNTAX-Regular.woff2
+RUN rm -f ./public/fonts/3270NerdFont-Regular.ttf
 ENV NEXT_TELEMETRY_DISABLED=1
 # Source builds only — absolute URLs render per-request off the RUNTIME env.
 ARG SITE_URL

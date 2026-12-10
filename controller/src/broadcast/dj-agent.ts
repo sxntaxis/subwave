@@ -571,6 +571,7 @@ async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { w
   // on `airAt`, so linkAirContext still steps the daypart tags to air time.
   const queued = await enqueuePick(queue, result.song, result.reason, result.source || 'pool', link, current, fx, {
     linkClockAt: linkClockStampFor(airAt, speakClockAllowed()),
+    why: result.why ?? null,
   }, target);
   // Even the pool landed on an already-queued track (a tiny library whose pool
   // collapsed to recents). Skip the session turn and let auto.m3u backstop the
@@ -584,13 +585,15 @@ async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { w
     return 'collision';
   }
   // The reason text is concise on a successful pool pick and useful context for
-  // the next turn — but on a failed pool LLM (picker.js returns the sentinel
-  // 'fallback (LLM pick failed)'), recording it as the DJ's session turn primes
-  // the next agent run with "you failed before", which derails models that read
-  // the window. Substitute a neutral phrasing in that case so the conversation
-  // still alternates (avoiding user-message coalescing) without the defeatist
-  // signal.
-  const sessionText = (result.reason && result.reason !== 'fallback (LLM pick failed)')
+  // the next turn — but on a failed pool LLM, recording it as the DJ's session
+  // turn primes the next agent run with "you failed before", which derails
+  // models that read the window. Keyed off `decisionPath`, NOT the reason text:
+  // a fallback now carries the machine line the listener sees, so a string
+  // comparison would quietly stop matching and the defeatist turn would come
+  // back the day the wording changed. Substitute a neutral phrasing instead so
+  // the conversation still alternates (avoiding user-message coalescing)
+  // without the signal.
+  const sessionText = (result.reason && !result.decisionPath?.startsWith('pool_fallback'))
     ? result.reason
     : `Selected "${result.song.title}".`;
   session.appendTurn({

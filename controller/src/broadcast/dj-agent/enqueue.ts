@@ -12,6 +12,7 @@ import { echoesRecentRequest } from '../../util/request-guard.js';
 import { speechPaceScale } from '../../audio/tts.js';
 import { normalizeForDisplay, normalizeForSpeech, spokenWordScale } from '../../audio/speech-text.js';
 import { introMsOf } from './runs.js';
+import type { PickWhy } from '../../music/pick-why.js';
 import type { PickTarget } from '../queue/types.js';
 
 export type EnqueuePickOutcome = 'queued' | 'duplicate' | 'blocked' | 'stale';
@@ -89,7 +90,7 @@ export async function enqueuePick(
   link: string | null = null,
   linkPrev: any = null,
   { sweep = false, washout = false, blend = false, dissolve = false, chop = false, loop = false }: { sweep?: boolean; washout?: boolean; blend?: boolean; dissolve?: boolean; chop?: boolean; loop?: boolean } = {},
-  { linkClockAt = null }: { linkClockAt?: Date | null } = {},
+  { linkClockAt = null, why = null }: { linkClockAt?: Date | null; why?: PickWhy | null } = {},
   target: PickTarget,
 ): Promise<EnqueuePickOutcome> {
   // Single chokepoint for the intro budget: every pick path (agent, pool, any
@@ -118,6 +119,9 @@ export async function enqueuePick(
     track,
     requestedBy: null,
     intent: reason || 'ai pick',
+    // Structured facts for the pick's machine line (a fallback pick carries
+    // these instead of prose); absent on a pick with a reason of its own.
+    why,
     introScript: introLink,
     introKind: 'link',
     // Pin the voice to whoever wrote the line: render and air both happen later.

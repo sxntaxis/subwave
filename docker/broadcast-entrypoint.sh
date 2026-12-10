@@ -78,6 +78,11 @@ bootstrap_state_dirs() {
     # Liquidsoap's reload_mode="watch" playlists need the files to exist.
     state_prepare_file "$dir/auto.m3u" 666
     state_prepare_file "$dir/jingles.m3u" 666
+    # The controller appends listener samples as its non-root node user.
+    state_prepare_file "$dir/listeners.jsonl" 666
+    # settings.update() rewrites this flag as the non-root controller user;
+    # broadcast creates/reads it as root while rendering Icecast.
+    state_prepare_file "$dir/icecast_listener_auth.txt" 666
     # Keeps a co-located Navidrome from scanning the hourly archive mixdowns in
     # as junk "HH-00" tracks (#273).
     state_prepare_file "$dir/archive/.ndignore"
@@ -302,7 +307,9 @@ ICECAST_RELAY_PASSWORD=$ICECAST_RELAY_PASSWORD
 EOF
 # 0600 — only root reads it (this entrypoint, and the controller container off
 # the shared mount in broadcast/listeners.ts).
-chmod 600 "$SECRETS"
+# Root owns the shared secret, while the controller's node group must read it
+# for Icecast's authenticated listener-detail endpoint.
+chmod 640 "$SECRETS"
 
 export ICECAST_SOURCE_PASSWORD ICECAST_ADMIN_PASSWORD ICECAST_RELAY_PASSWORD
 # Liquidsoap connects over loopback inside this container; radio.liq reads

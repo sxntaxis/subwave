@@ -13,6 +13,7 @@ import type {
   StationContext,
   StationState,
   StationLocale,
+  StreamInfo,
 } from '@/lib/types';
 
 export interface StationFeed {
@@ -23,15 +24,22 @@ export interface StationFeed {
   listeners: ListenerCount | number | null;
   /** null until the first poll resolves — distinguishes "not yet known" from "offline". */
   streamOnline: boolean | null;
+  /** Public stream descriptor; mount/format/bitrate describe the MP3 floor,
+   *  while optional mount settings (including Opus bitrate) let a skin report
+   *  the codec this browser is actually hearing. */
+  stream: StreamInfo | null;
   /** Cumulative since-boot LLM token total, or null before the first poll. */
   llmTokens: number | null;
   state: StationState;
   session: SessionPayload;
-  /** Epoch ms when the current track became AUDIBLE to this listener, null
+  /** Effective progress origin for the current audible track, excluding idle
+   *  pauses; not the original airing identity. Epoch ms, null
    *  before the first poll. Listener-time, not live-edge: it carries the
    *  `stream.bufferSeconds` offset already added and can briefly sit in the
    *  future, so useElapsed clamps at 0 (issue #1114). */
   trackStartedAt: number | null;
+  /** Listener-time boundary at which progress freezes during station standby. */
+  trackPausedAt: number | null;
   /** Whether the station is configured to serve `/stream.opus`, null before the
    *  first poll. The SETTING, not a live mount probe: it needs a mixer restart,
    *  so it can read true while the mount still 404s (issue #1300). */
@@ -40,6 +48,8 @@ export interface StationFeed {
    *  timestamps in this zone so they match what the DJ speaks (issue #418). */
   timezone: string | null;
   locale: StationLocale;
+  /** Monotonic time at which the current /state request began. Local-only, not API data. */
+  stateSampleStartedAt: number;
 }
 
 const EMPTY_STATE: StationState = { upcoming: [], history: [], djLog: [] };
@@ -66,13 +76,16 @@ export function useStationFeed(): StationFeed {
   const [activeShow, setActiveShow] = useState<ActiveShow | null>(null);
   const [listeners, setListeners] = useState<ListenerCount | number | null>(null);
   const [streamOnline, setStreamOnline] = useState<boolean | null>(null);
+  const [stream, setStream] = useState<StreamInfo | null>(null);
   const [llmTokens, setLlmTokens] = useState<number | null>(null);
   const [state, setState] = useState<StationState>(EMPTY_STATE);
   const [session, setSession] = useState<SessionPayload>(EMPTY_SESSION);
   const [trackStartedAt, setTrackStartedAt] = useState<number | null>(null);
+  const [trackPausedAt, setTrackPausedAt] = useState<number | null>(null);
   const [opusEnabled, setOpusEnabled] = useState<boolean | null>(null);
   const [timezone, setTimezone] = useState<string | null>(null);
   const [locale, setLocale] = useState<StationLocale>('en-GB');
+  const [stateSampleStartedAt, setStateSampleStartedAt] = useState(0);
   const lastTrackKeyRef = useRef<string | null>(null);
   const offlinePollsRef = useRef(0);
   // Listener buffer depth in ms. A ref, not state, so the polling effect never
@@ -88,6 +101,9 @@ export function useStationFeed(): StationFeed {
   const voiceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let sessionInFlight = false;
+    let inFlight = false;
+    let stopped = false;
     // Re-derive the visible feed and re-arm for the next line to become
     // audible. Runs on every poll and on its own timer, so a held line lands on
     // time rather than on the 5s poll grid.
@@ -101,12 +117,19 @@ export function useStationFeed(): StationFeed {
         : setTimeout(applySession, Math.max(0, nextChangeMs - Date.now()));
     };
     const tick = async () => {
+      if (inFlight || stopped) return;
+      inFlight = true;
       try {
-        const [npRes, stRes, seRes] = await Promise.all([
+        // The hero only needs now-playing + state. AIR/session history is
+        // deliberately fetched after those critical responses land so a slow
+        // session endpoint cannot delay the first visible track by becoming the
+        // slowest member of one Promise.all().
+        const stateStartedAt = performance.now();
+        const [npRes, stRes] = await Promise.all([
           client.nowPlaying(),
           client.state(),
-          client.session(),
         ]);
+        if (stopped) return;
         const np = npRes.nowPlaying;
         // Clamped to 0–60s: a bad value parks the clock in the far future or
         // winds it back past the track start.
@@ -121,9 +144,17 @@ export function useStationFeed(): StationFeed {
         // the future falls back to first-seen.
         const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string } }).current;
         let serverStart = NaN;
+        let serverPause: number | null = null;
         if (np?.title && cur && cur.title === np.title && cur.startedAt) {
           const t = Date.parse(cur.startedAt);
           if (Number.isFinite(t) && t <= Date.now()) serverStart = t;
+          const timing = stRes.playbackTiming;
+          if (timing && Number.isFinite(timing.startedAt) && timing.startedAt <= Date.now()) {
+            serverStart = timing.startedAt;
+            if (timing.pausedAt != null && Number.isFinite(timing.pausedAt)) {
+              serverPause = timing.pausedAt;
+            }
+          }
         }
         // Shift into listener-time: serverStart is the live edge, and the audio
         // reaches this listener leadMs later (issue #1114).
@@ -135,6 +166,7 @@ export function useStationFeed(): StationFeed {
             promoteTimerRef.current = null;
             lastTrackKeyRef.current = trackKey;
             setTrackStartedAt(trackKey != null ? audibleAt : null);
+            setTrackPausedAt(trackKey != null && serverPause != null ? serverPause + leadMs : null);
             setIfChanged(setNowPlaying, np);
           };
           const wait = audibleAt - Date.now();
@@ -151,6 +183,7 @@ export function useStationFeed(): StationFeed {
             promoteTimerRef.current = setTimeout(commit, wait);
           }
         } else {
+          setTrackPausedAt(serverPause != null ? serverPause + leadMs : null);
           if (Number.isFinite(serverStart)) {
             // Same track: converge on the server stamp without re-render noise
             // inside ±2.5s.
@@ -177,6 +210,7 @@ export function useStationFeed(): StationFeed {
         }
         // Only an explicit boolean counts: an older controller omits the key,
         // and "unknown" must not read as "on".
+        if (npRes.stream) setIfChanged<StreamInfo | null>(setStream, npRes.stream);
         if (typeof npRes.stream?.opusEnabled === 'boolean') {
           setIfChanged<boolean | null>(setOpusEnabled, npRes.stream.opusEnabled);
         }
@@ -184,14 +218,32 @@ export function useStationFeed(): StationFeed {
         if (typeof npRes.timezone === 'string' && npRes.timezone) setTimezone(npRes.timezone);
         if (npRes.locale === 'en-US' || npRes.locale === 'en-GB') setLocale(npRes.locale);
         setIfChanged(setState, stRes);
-        if (seRes && Array.isArray(seRes.messages)) {
-          rawSessionRef.current = seRes;
-          applySession();
+        setStateSampleStartedAt(stateStartedAt);
+
+        // Session/AIR is below the fold and not part of first-paint identity.
+        // Fetch it only after the critical feed has committed; failures remain
+        // isolated so they cannot discard a successful now-playing update.
+        if (!sessionInFlight) {
+          sessionInFlight = true;
+          void client.session().then(seRes => {
+            if (!stopped && seRes && Array.isArray(seRes.messages)) {
+              rawSessionRef.current = seRes;
+              applySession();
+            }
+          }).catch(() => {}).finally(() => {
+            sessionInFlight = false;
+          });
         }
-      } catch {}
+      } catch {
+        // Keep the last known song through transient failures. HTTP errors are
+        // not empty broadcast metadata, and a failed request must never erase it.
+      } finally {
+        inFlight = false;
+      }
     };
     const stopPolling = pollWhileVisible(() => { void tick(); }, 5000);
     return () => {
+      stopped = true;
       stopPolling();
       // A held track switch (or a held spoken line) must not land after teardown.
       if (promoteTimerRef.current) {
@@ -205,5 +257,5 @@ export function useStationFeed(): StationFeed {
     };
   }, [client]);
 
-  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, llmTokens, state, session, trackStartedAt, opusEnabled, timezone, locale };
+  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, stream, llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, stateSampleStartedAt };
 }

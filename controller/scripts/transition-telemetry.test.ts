@@ -71,8 +71,12 @@ test('agent success and salvage paths have normalized names', () => {
 
 test('pool fallbacks retain the first candidate and report the fallback reason', () => {
   assert.match(picker, /song: candidates\[0\]/);
-  assert.match(picker, /reason: 'fallback \(LLM pick failed\)'/);
-  assert.match(picker, /reason: 'fallback \(LLM returned invalid id\)'/);
+  // Both fallbacks keep their decisionPath AND carry the picker's own machine
+  // line. The sentinel that used to sit in `reason` named the model outage
+  // rather than the pick; a fallback now reports the numbers the ranker scored
+  // (music/pick-why.ts), so pin the decision path and the receipt instead.
+  assert.match(picker, /decisionPath: 'pool_fallback_llm_error'[\s\S]{0,200}?why: why\.why/);
+  assert.match(picker, /decisionPath: 'pool_fallback_invalid_id'[\s\S]{0,200}?why: why\.why/);
   assert.match(agent, /fallbackReason: String\(result\.decisionPath \|\| ''\)\.startsWith\('pool_fallback'\)/);
 });
 

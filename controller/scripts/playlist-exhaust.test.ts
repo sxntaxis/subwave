@@ -281,7 +281,13 @@ test('both pick paths resolve the floor before they size the window', () => {
     assert.ok(guardAt > 0, `${file} must go through the shared show policy`);
     assert.ok(floorAt > 0 && floorAt < guardAt,
       `${file} must resolve effectiveMinTrackSec before sizing the no-repeat window`);
-    assert.match(source, /minTrackSec,?\s*\n?\s*\}/,
+    // The guard's option object, not the whole file: the floor rides in as a
+    // property of it. Anchored on the call and order-independent — pinning
+    // `minTrackSec` as the LAST property broke the moment the strict-crate
+    // switch (#df5e0098) added a key after it, which is a property of the
+    // literal, not of the wiring this test exists to protect.
+    const guardCall = source.slice(guardAt, guardAt + 600);
+    assert.match(guardCall, /\bminTrackSec,/,
       `${file} must hand the floor to the guard`);
   }
 });

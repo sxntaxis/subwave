@@ -33,3 +33,4 @@ export {
   embeddingTextPrefixes,
 } from './internal/provider/embedding.js';
 export type { EmbeddingCfg, EmbeddingTextPrefixes } from './internal/provider/embedding.js';
+export { createClaudeAgentModel, CLAUDE_AGENT_MODELS } from './internal/provider/claude-agent-model.js';

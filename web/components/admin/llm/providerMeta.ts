@@ -1,7 +1,7 @@
 // Single source of truth for the LLM provider picker, shared by the Settings LLM
 // tab and the onboarding wizard. No React, no DOM -- safe to unit-import.
 
-export type ProviderKind = 'local' | 'self-hosted' | 'cloud';
+export type ProviderKind = 'local' | 'self-hosted' | 'cloud' | 'agent';
 
 export interface ProviderMeta {
   id: string;
@@ -11,6 +11,7 @@ export interface ProviderMeta {
   blurb: string;
   // local: runs on a box you own, no key. self-hosted: your own
   // OpenAI-compatible server, key optional. cloud: hosted vendor, needs a key.
+  // agent: Claude Code on the controller, signed in through its own env.
   kind: ProviderKind;
   // Controller env var the key is read from — cloud providers only.
   envVar?: string;
@@ -24,6 +25,7 @@ export const PROVIDERS: ProviderMeta[] = [
   { id: 'locca',             label: 'locca',             blurb: 'Local llama.cpp · no key',       kind: 'local' },
   { id: 'openai-compatible', label: 'OpenAI-compatible', blurb: 'llama.cpp · vLLM · LM Studio',   kind: 'self-hosted' },
   { id: 'anthropic',         label: 'Anthropic',         blurb: 'Claude · cloud',                 kind: 'cloud', envVar: 'ANTHROPIC_API_KEY' },
+  { id: 'claude-agent',      label: 'Claude Agent',      blurb: 'Claude Agent SDK · key or setup-token', kind: 'agent' },
   { id: 'openai',            label: 'OpenAI',            blurb: 'GPT · cloud',                    kind: 'cloud', envVar: 'OPENAI_API_KEY' },
   { id: 'google',            label: 'Google',            blurb: 'Gemini · cloud',                 kind: 'cloud', envVar: 'GOOGLE_GENERATIVE_AI_API_KEY' },
   { id: 'deepseek',          label: 'DeepSeek',          blurb: 'Chat & reasoner · cloud',        kind: 'cloud', envVar: 'DEEPSEEK_API_KEY' },
@@ -50,6 +52,7 @@ export const LLM_PROVIDER_LABELS: Record<string, string> = {
   locca: 'locca (local llama.cpp, host)',
   'openai-compatible': 'OpenAI-compatible (llama.cpp, vLLM, LM Studio)',
   anthropic: 'Anthropic (Claude)',
+  'claude-agent': 'Claude Agent (Claude Agent SDK)',
   openai: 'OpenAI (GPT)',
   google: 'Google (Gemini)',
   deepseek: 'DeepSeek',
@@ -84,6 +87,10 @@ export function providerStatus(
       return { label: 'local', tone: 'ok' };
     case 'self-hosted':
       return { label: 'self-host', tone: 'ok' };
+    case 'agent':
+      // Credentials live in the controller's env (ANTHROPIC_API_KEY or
+      // CLAUDE_CODE_OAUTH_TOKEN), which this page cannot see.
+      return { label: 'agent', tone: 'ok' };
     case 'cloud':
       if (!keyAware) return { label: 'needs key', tone: 'ok' };
       return meta.envVar && (env || {})[meta.envVar]

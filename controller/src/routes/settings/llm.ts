@@ -406,6 +406,14 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
         break;
       }
 
+      case 'claude-agent': {
+        // Claude Code resolves aliases itself and any id it accepts works; the
+        // list only seeds the picker. No embeddings through this provider.
+        if (scope === 'embedding') throw new Error('Claude Agent does not provide embeddings');
+        models = [...llmProvider.CLAUDE_AGENT_MODELS];
+        break;
+      }
+
       case 'anthropic': {
         const apiKey = resolveKey('ANTHROPIC_API_KEY');
         if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');

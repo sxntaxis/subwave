@@ -234,6 +234,8 @@ export const LLM_PROVIDERS = [
   'openrouter',
   'requesty',
   'anthropic',
+  // Claude through the Claude Agent SDK (Claude Code as a library). Chat only.
+  'claude-agent',
   'openai',
   'google',
   'deepseek',

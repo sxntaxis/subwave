@@ -118,6 +118,16 @@ const CAPS: Record<string, ProviderCapabilities> = {
       (reasoning && !forceNoThink ? 'medium' : 'none'),
     discoverySteps: NATIVE_DISCOVERY_STEPS,
   },
+  // Claude via the Agent SDK. Structured output rides the SDK's json_schema
+  // outputFormat, so native objects work; thinking is set at construction from
+  // the raw toggle (effort high/low), so the per-call level stays unset. It
+  // reasons across tool results like the hosted Anthropic provider.
+  'claude-agent': {
+    objectStrategy: 'native',
+    repeatPenaltyApplies: false,
+    reasoningLevel: NONE,
+    discoverySteps: NATIVE_DISCOVERY_STEPS,
+  },
   google: {
     objectStrategy: 'native',
     repeatPenaltyApplies: false,

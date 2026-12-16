@@ -208,7 +208,7 @@ test('store permits only latest verified start to seed/review, and preserves hum
 test('cultural research is explicit HTTPS only, never agent-selected local addresses', () => {
   assert.equal(approvedCulturalFeed('https://culture.example.org/rss'), 'https://culture.example.org/rss');
   for (const url of ['http://culture.example.org/rss','https://localhost/rss',
-    'https://127.0.0.1/rss','https://host.local/feed','file:///etc/passwd']) {
+    'https://127.0.0.1/rss','https://checkpoint-host.invalid/feed','file:///etc/passwd']) {
     assert.equal(approvedCulturalFeed(url), null);
   }
 });

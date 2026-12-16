@@ -8,9 +8,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { UMAP } from 'umap-js';
 import * as db from './library-db.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { acousticMapSpace, publishAcousticMap } from './clap2-derived-evidence.js';
 
 const ALGO = 'umap-1';
-const SPACE = 'audio';
 const MIN_VECTORS = 50; // below this a projection is noise
 const STALE_FRACTION = 0.05;
 const STALE_ABS = 50;
@@ -23,6 +24,9 @@ export interface ProjectionResult {
 // Synchronous heavy lifting — ONLY call from the standalone CLI child.
 export async function runProjection(log: (line: string) => void = console.log): Promise<ProjectionResult> {
   const t0 = Date.now();
+  const handle = db.requireDb();
+  const nonce = db.getDbNonce();
+  const generation = acousticGeneration(handle);
   const all = db.allAudioVectors();
   if (all.length < MIN_VECTORS) {
     throw new Error(`only ${all.length} audio vectors (< ${MIN_VECTORS}) — not enough to project`);
@@ -66,8 +70,9 @@ export async function runProjection(log: (line: string) => void = console.log): 
   const ny = norm(1);
   const coords = all.map((v, i) => ({ id: v.id, x: nx(raw[i]![0]!), y: ny(raw[i]![1]!) }));
 
-  db.setMapCoordsBulk(coords);
-  db.setMapProjectionMeta(ALGO, SPACE, coords.length);
+  if (db.getDb() !== handle || db.getDbNonce() !== nonce || !publishAcousticMap(handle,generation,ALGO,coords)) {
+    throw new Error('Acoustic generation changed during map projection');
+  }
   const ms = Date.now() - t0;
   log(`[map] projection stored: ${coords.length} tracks in ${Math.round(ms / 1000)}s`);
   return { count: coords.length, ms };
@@ -90,7 +95,7 @@ export function isStale(): boolean {
   const vectors = db.audioVectorCount();
   if (vectors < MIN_VECTORS) return false; // nothing worth projecting
   const meta = db.getMapProjectionMeta();
-  if (!meta || meta.algo !== ALGO || meta.space !== SPACE) return true;
+  if (!meta || meta.algo !== ALGO || meta.space !== acousticMapSpace(acousticGeneration(db.requireDb()).kind)) return true;
   const drift = Math.abs(vectors - meta.count);
   return drift >= STALE_ABS && drift / Math.max(1, vectors) >= STALE_FRACTION;
 }

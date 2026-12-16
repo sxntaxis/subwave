@@ -14,7 +14,7 @@ writeFileSync(audio, 'synthetic');
 const st = statSync(audio, { bigint: true });
 // Select paths from the live inventory read-only; no audio contents are opened.
 // The fixture identity is synthetic and is not asserted to be a Navidrome ID.
-const inventoryDb = new Database('/home/sxntax/.local/share/the-lab-essentia-20261118/essentia-sidecar.sqlite3',
+const inventoryDb = new Database('/var/lib/subwave/essentia-sidecar.sqlite3',
   { readonly: true, fileMustExist: true, timeout: 1000 });
 const hddPaths = (inventoryDb.prepare("SELECT source_path FROM source_inventory WHERE nav_missing=0 AND path_status='mapped' AND source_path LIKE '/mnt/California/%' LIMIT 36 OFFSET 100").all() as Array<{ source_path: string }>).map(x => x.source_path);
 inventoryDb.close();

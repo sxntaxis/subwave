@@ -19,7 +19,7 @@ export default definePickerTool({
       : !!scope.selection?.predecessorId)
     && !!essentia?.lookupV2,
   build: ctx => tool({
-    description: 'Inspect the last verified same-show tracks (newest first), in pages of up to 4, with full Essentia label coverage and optional sparse temporal samples. This is HISTORY, not selectable candidates. Use it to understand an arc, boredom, continuity or intentional contrast; sampled windows are estimates, never complete song sections.',
+    description: 'Inspect the last verified same-show tracks (newest first), in pages of up to 4, with full Essentia label coverage and optional sparse temporal samples. This is HISTORY, not selectable candidates. Use it to understand an arc, continuity and gradual development; sampled windows are estimates, never complete song sections.',
     inputSchema: z.object({
       offset: z.number().int().min(0).optional(),
       pageSize: z.number().int().min(1).max(4).optional(),

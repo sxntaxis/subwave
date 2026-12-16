@@ -10,11 +10,15 @@ import { definePickerTool } from '../defs.js';
 export default definePickerTool({
   name: 'showPlaylistTracks',
   available: ({ scope }) => !!(scope.playlistTracks && scope.playlistTracks.length),
-  build: ({ collectAsync, emptyResult, scope }) => tool({
-    description: "Tracks from the show's pinned playlist(s) — the operator's hand-picked selection for this show. Prefer these: call this first and choose from what it returns. Takes no input.",
+  build: ({ collectAsync, emptyResult, scope, seen }) => tool({
+    description: scope.continuitySlate ? "The controller-ranked eligible playlist slate, with mandatory intended-predecessor comparisons and explicit missing evidence. Choose a smooth continuation from these IDs. Takes no input." : "Tracks from the show's pinned playlist(s) — the operator's hand-picked selection for this show. Prefer these: call this first and choose from what it returns. Takes no input.",
     inputSchema: z.object({}),
     execute: async () => {
       try {
+        if (scope.continuitySlate) {
+          for (const row of scope.continuitySlate) seen.set(row.id, row);
+          return [...scope.continuitySlate];
+        }
         const playlistTracks = scope.playlistTracks ?? [];
         const out = await collectAsync(playlistTracks, 12, { directionRanking: false });
         // The show's mandated source must never return a bare [] — with the

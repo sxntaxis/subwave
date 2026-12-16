@@ -50,7 +50,7 @@ export const SHOW_VOCALS = ['instrumental', 'vocal'] as const;
 export type EraWindow = { fromYear: number | null; toYear: number | null };
 
 /**
- * Everything a show can only be judged against from outside itself. Three fields
+ * Everything a show can only be judged against from outside itself. Four fields
  * are NULLABLE and null always means "this caller cannot check that rule", which
  * is how the lenient load path and the strict save path share one schema:
  *
@@ -59,11 +59,12 @@ export type EraWindow = { fromYear: number | null; toYear: number | null };
  *   - `minTrackSeconds: null` — the crossfade-derived floor under BOTH
  *     maxTrackSeconds and minTrackLengthSeconds; load clamps to hard bounds.
  *
- * `personaIds` is NOT nullable: a show whose host does not exist has no owner on
- * either path (strict throws, lenient drops the row).
+ *   - `personaIds: null` — route shape validation cannot know the effective
+ *     roster when a settings patch can also replace personas. Strict save and
+ *     lenient load always pass the real roster and still reject unknown hosts.
  */
 export interface ShowSchemaContext {
-  personaIds: string[];
+  personaIds: string[] | null;
   moodNames: string[] | null;
   themeIds: string[] | null;
   minTrackSeconds: number | null;
@@ -250,7 +251,8 @@ function showObjectSchema(ctx: ShowSchemaContext) {
       ),
       personaId: z
         .string({ error: 'Pick a host persona' })
-        .refine((v) => ctx.personaIds.includes(v), 'must reference an existing persona'),
+        .min(1, 'Pick a host persona')
+        .refine((v) => ctx.personaIds === null || ctx.personaIds.includes(v), 'must reference an existing persona'),
       // Host exclusion and dedupe happen in the object transform below.
       guestPersonaIds: z.preprocess(
         nullToUndefined,
@@ -258,7 +260,8 @@ function showObjectSchema(ctx: ShowSchemaContext) {
           .array(
             z
               .string()
-              .refine((v) => ctx.personaIds.includes(v), 'must reference existing personas'),
+              .min(1, 'must reference existing personas')
+              .refine((v) => ctx.personaIds === null || ctx.personaIds.includes(v), 'must reference existing personas'),
           )
           .max(GUESTS_PER_SHOW, `must have at most ${GUESTS_PER_SHOW} entries`)
           .default([]),

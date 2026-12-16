@@ -73,9 +73,9 @@ export function pickSchemaBase() {
     direction: z.object({
       movement: z.string().max(DIRECTION_TEXT_LIMITS.movement).describe('compact musical chapter or movement, not a song list'),
       destination: z.string().max(DIRECTION_TEXT_LIMITS.destination).describe('sonic territory to approach over the next 15–40 minutes'),
-      next: z.string().max(DIRECTION_TEXT_LIMITS.next).describe('one feasible next musical step, preserving surprise'),
+      next: z.string().max(DIRECTION_TEXT_LIMITS.next).describe('one feasible gradual musical step, minimizing abrupt contrast'),
       horizonMinutes: z.number().int().min(15).max(40),
-      energy: z.enum(['build','release','hold','contrast']).nullable().describe('relative long-range energy progression; not a BPM command'),
+      energy: z.enum(['build','release','hold']).nullable().describe('Lift (build), hold or release; gradual long-range energy progression, not a BPM command'),
     }).nullable().describe(directorV3Enabled()
       ? 'Always null. The independent Director, not the track picker, owns movement seeding.'
       : musicalDirectorV2Enabled()

@@ -377,7 +377,7 @@ function actionableMessage(
         return (
           `Can't reach Ollama at ${ollamaUrl}.\n` +
           `  Is the server running? In Docker, the controller reaches the host via\n` +
-          `  http://host.docker.internal:11434 — set settings.embedding.ollamaUrl\n` +
+          `  http://checkpoint-host.invalid:11434 — set settings.embedding.ollamaUrl\n` +
           `  (or settings.llm.ollamaUrl, which embeddings inherit from) accordingly.`
         );
       }
@@ -435,7 +435,7 @@ function actionableMessage(
       return (
         `The embedding server base URL is missing or malformed, so the request\n` +
         `  couldn't be sent. Set a full URL (with http:// and the /v1 suffix) in\n` +
-        `  /admin/settings → Embedding, e.g. http://host.docker.internal:8090/v1.\n` +
+        `  /admin/settings → Embedding, e.g. http://checkpoint-host.invalid:8090/v1.\n` +
         `  (${raw})`
       );
     case 'unknown':

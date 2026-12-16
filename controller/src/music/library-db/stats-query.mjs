@@ -1,3 +1,4 @@
+import { acousticGeneration } from './acoustic-generation.mjs';
 // Single aggregate definition for maintenance and the read-only stats worker.
 export function computeLibraryStats(d, hasMoods) {
   const total = d.prepare(`SELECT COUNT(*) AS n FROM tracks WHERE ${hasMoods}`).get().n;
@@ -15,7 +16,8 @@ export function computeLibraryStats(d, hasMoods) {
   const bySource = {};
   for (const r of d.prepare('SELECT source, COUNT(*) AS n FROM tracks WHERE source IS NOT NULL GROUP BY source').all()) bySource[r.source] = r.n;
   const withEmbedding = d.prepare('SELECT COUNT(*) AS n FROM track_vectors').get().n;
-  const withAudioEmbedding = d.prepare('SELECT COUNT(*) AS n FROM track_audio_vectors').get().n;
+  const { table } = acousticGeneration(d);
+  const withAudioEmbedding = table ? d.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n : 0;
   const updatedAt = d.prepare('SELECT MAX(tagged_at) AS t FROM tracks').get().t || null;
   return { total, mirrorTotal, distinctArtists, byMood, byEnergy, byGenre, bySource,
     withEmbedding, withAudioEmbedding, updatedAt };

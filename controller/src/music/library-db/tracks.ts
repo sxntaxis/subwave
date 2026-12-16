@@ -1,6 +1,7 @@
 // Per-track reads and writes: metadata, tags, enrichment, analysis and vectors.
 // The write path every ingest pass (tagger, analyzer, enricher) goes through.
 
+import { acousticGeneration } from './acoustic-generation.mjs';
 import { ANALYSIS_VERSION, AUDIO_EMBEDDING_DIM, SQL_HAS_MOODS, TAGGER_VERSION, getEmbeddingDim, requireDb } from './handle.js';
 import type { TagWrite, TrackEnrichment, TrackKeyRange, TrackMeta, TrackOutro, TrackPaceSpan, TrackRecord, TrackRow, TrackSection } from './types.js';
 import { normaliseYear, rowToTrack, safeParseArray, parsePaceSpans } from './rows.js';
@@ -161,14 +162,12 @@ function markTextVectorDirtyIfEraChanged(id: string, before: StoredEra | null): 
     .run(id);
 }
 
-// Existing vectors whose era-bearing source text changed. They remain in the
-// KNN index until phaseEmbed successfully replaces them.
+// Dirty text documents include withdrawn acoustic vectors. They must be
+// rebuilt even if no vector currently exists or the track is untagged.
 export function textVectorDirtyIds(): string[] {
   return (requireDb()
     .prepare(
-      `SELECT t.id FROM tracks t
-        JOIN track_vectors v ON v.id = t.id
-        WHERE t.text_vector_dirty = 1`,
+      `SELECT t.id FROM tracks t WHERE t.text_vector_dirty = 1`,
     )
     .all() as Array<{ id: string }>).map(r => r.id);
 }
@@ -579,22 +578,27 @@ export function analysisFailures(limit = 200): AnalysisFailureRow[] {
 // stamps, or the whole library re-separates when the cache is next enabled.
 export function clearAnalysis(opts: { keepVocal?: boolean; clearStems?: boolean } = {}): void {
   const d = requireDb();
-  const vocalCol = opts.keepVocal ? '' : ' vocal_ranges_json = NULL,';
-  const stemsCol = opts.clearStems ? ' stems_at = NULL,' : '';
-  d.prepare(
-    `UPDATE tracks SET bpm = NULL, musical_key = NULL, intro_ms = NULL,
-      analysis_confidence = NULL, loudness_lufs = NULL, peak_db = NULL,
-      structure_json = NULL, pace_json = NULL, beats_json = NULL, bars_json = NULL,
-      key_ranges_json = NULL, outro_json = NULL,
-      lead_silence_ms = NULL, tail_silence_ms = NULL, tail_start_ms = NULL,${vocalCol}${stemsCol} analysis_version = NULL,
-      audio_moods = NULL, audio_mood_scores_json = NULL,
-      -- The failure history goes with the analysis it describes, or the tracks
-      -- most in need of a retry would be the only ones skipped.
-      analyze_error = NULL, analyze_failed_at = NULL, analyze_fail_count = NULL`,
-  ).run();
-  // CLAP vectors are written in the same pass, and the audio moods cleared
-  // above are derived from them.
-  d.prepare('DELETE FROM track_audio_vectors').run();
+  d.transaction(() => {
+    // Active CLAP2 re-analysis requires the generation-aware analyzer path.
+    // Refuse the old destructive clear until that coordinated path is installed.
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy analysis reset unavailable outside legacy acoustic generation');
+    const vocalCol = opts.keepVocal ? '' : ' vocal_ranges_json = NULL,';
+    const stemsCol = opts.clearStems ? ' stems_at = NULL,' : '';
+    d.prepare(
+      `UPDATE tracks SET bpm = NULL, musical_key = NULL, intro_ms = NULL,
+        analysis_confidence = NULL, loudness_lufs = NULL, peak_db = NULL,
+        structure_json = NULL, pace_json = NULL, beats_json = NULL, bars_json = NULL,
+        key_ranges_json = NULL, outro_json = NULL,
+        lead_silence_ms = NULL, tail_silence_ms = NULL, tail_start_ms = NULL,${vocalCol}${stemsCol} analysis_version = NULL,
+        audio_moods = NULL, audio_mood_scores_json = NULL,
+        -- The failure history goes with the analysis it describes, or the tracks
+        -- most in need of a retry would be the only ones skipped.
+        analyze_error = NULL, analyze_failed_at = NULL, analyze_fail_count = NULL`,
+    ).run();
+    // CLAP vectors are written in the same pass, and the audio moods cleared
+    // above are derived from them.
+    d.prepare('DELETE FROM track_audio_vectors').run();
+  }).immediate();
 }
 
 export function upsertTrackVector(
@@ -658,6 +662,9 @@ export function upsertTrackAudioVector(id: string, vector: number[] | Float32Arr
     vector instanceof Float32Array ? vector.buffer : new Float32Array(vector).buffer,
   );
   const d = requireDb();
-  d.prepare(`DELETE FROM track_audio_vectors WHERE id = ?`).run(id);
-  d.prepare(`INSERT INTO track_audio_vectors (id, embedding) VALUES (?, ?)`).run(id, buf);
+  d.transaction(() => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy acoustic writer is inactive');
+    d.prepare(`DELETE FROM track_audio_vectors WHERE id = ?`).run(id);
+    d.prepare(`INSERT INTO track_audio_vectors (id, embedding) VALUES (?, ?)`).run(id, buf);
+  }).immediate();
 }

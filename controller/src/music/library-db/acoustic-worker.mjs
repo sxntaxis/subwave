@@ -2,6 +2,7 @@
 import { parentPort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
+import { acousticGeneration } from './acoustic-generation.mjs';
 
 parentPort.on('message', job => {
   let db;
@@ -12,12 +13,12 @@ parentPort.on('message', job => {
     db = new Database(job.path, { readonly: true, fileMustExist: true });
     sqliteVec.load(db);
     const meta = db.prepare('SELECT bpm, musical_key, pace_json, key_ranges_json, duration_sec FROM tracks WHERE id=?');
-    const vector = db.prepare('SELECT embedding FROM track_audio_vectors WHERE id=?');
+    const vector = acousticGeneration(db).kind === 'legacy' ? db.prepare('SELECT embedding FROM track_audio_vectors WHERE id=?') : null;
     const rows = [];
     let bytes = 0;
     for (const id of job.ids) {
       const track = meta.get(id);
-      const embedding = vector.get(id)?.embedding;
+      const embedding = vector?.get(id)?.embedding;
       let audio = null;
       if (embedding && embedding.length === 512 * 4) {
         audio = Array.from(new Float32Array(embedding.buffer, embedding.byteOffset, 512));

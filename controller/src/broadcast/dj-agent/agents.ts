@@ -51,7 +51,8 @@ export const pickerAgent = defineAgent<PickerRunArgs, PickerExtras>({
   timeoutMs: agentDeadline,
   resolveRunTimeout: ({ airtimeTimeoutMs }) => process.env.SUBWAVE_MI_EXPANDED_PICKER === '1'
     && airtimeTimeoutMs != null && airtimeTimeoutMs > 0 ? airtimeTimeoutMs : undefined,
-  buildSystem: ({ showAt, scope }) => pickSystem(showAt ?? null, !!scope?.playlistTracks?.length),
+  buildSystem: ({ showAt, scope }) => pickSystem(showAt ?? null, !!scope?.playlistTracks?.length)
+    + (scope.continuitySlate ? '\n\nCONTINUITY POLICY: showPlaylistTracks returns the only selectable slate, already ranked by the controller over the eligible repertoire. Each row contains continuity_evidence comparing the intended immediately preceding track (which may be queued, not yet aired). Use it; missing axes are unknown, not zero. Choose a locally coherent step. Do not create contrast to manufacture variety. Gradually approach the destination via successive small steps; prefer the shortest feasible gradual progression. Respect rotation and human authority. Optional comparator tools are for further detail, not a prerequisite for receiving the comparison. Prefer stronger measured continuations over unexplained jumps.' : ''),
   buildTools: ({ scope }) => {
     const { tools, seen } = buildPickerTools(scope);
     return { tools, extras: { seen } };

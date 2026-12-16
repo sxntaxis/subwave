@@ -2550,6 +2550,7 @@ class Queue {
           void observeDirectorV3({ eventId: key, trackId: np.subsonic_id!, showId,
             at: Date.parse(this.current.startedAt ?? '') || Date.now(),
             source: verifiedEditorialSource,
+            catalogueRecency: this,
             ...(listenerExpression ? { listenerExpression } : {}) });
         }
       } catch (err) {
@@ -3285,8 +3286,6 @@ class Queue {
       // Keep each airing's reason with that airing, not a session/track-id join
       // that loses old comments or assigns a later repeat's reason to this play.
       reason: i.aiPicked ? i.intent || undefined : undefined,
-      // Preserve the facts behind a fallback on this airing rather than
-      // trying to reconstruct them from a later picker state.
       why: i.why || undefined,
       sent: i.sent,
       // The operator block this row belongs to (#1622 FR 4), or absent. Carries

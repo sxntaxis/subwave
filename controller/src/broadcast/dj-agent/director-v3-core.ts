@@ -15,7 +15,7 @@ export const directorV3SeedSchema = z.object({
   destination: z.string().min(1).nullable(),
   next: z.string().min(1).nullable(),
   horizonMinutes: z.number().int().min(15).max(40).nullable(),
-  energy: z.enum(['build', 'release', 'hold', 'contrast']).nullable(),
+  energy: z.enum(['build', 'release', 'hold']).nullable(),
   reason: z.string().trim().min(1),
 });
 
@@ -32,7 +32,7 @@ export const directorV3ReviewSchema = z.object({
 export const directorV3ListenerSchema = z.object({
   interpretation: z.string().trim().min(1),
   next: z.string().trim().min(1),
-  energy: z.enum(['build', 'release', 'hold', 'contrast']).nullable(),
+  energy: z.enum(['build', 'release', 'hold']).nullable(),
   reason: z.string().trim().min(1),
 });
 export function validDirectorListenerReading(v: unknown) {
@@ -105,10 +105,11 @@ export function validDirectorSeed(v: unknown, remaining: number | null): Movemen
   if (!movement || !destination || !next || typeof horizon !== 'number'
       || !Number.isInteger(horizon) || horizon < 15 || horizon > 40) return null;
   if (remaining != null && remaining < 15) return null;
+  if (x.energy != null && x.energy !== 'build' && x.energy !== 'release' && x.energy !== 'hold') return null;
   const max = remaining == null ? 40 : Math.min(40, Math.floor(remaining));
   return { movement, destination, next, horizonMinutes: Math.min(horizon, max),
-    energy: x.energy === 'build' || x.energy === 'release' || x.energy === 'hold' || x.energy === 'contrast'
-      ? x.energy : null };
+    energy: x.energy === 'build' || x.energy === 'release' || x.energy === 'hold'
+      ? x.energy : 'hold' };
 }
 
 export function validDirectorReview(v: unknown): DirectionDevelopment | null {

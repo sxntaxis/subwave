@@ -274,22 +274,25 @@ test('the same show with the switch off repeats inside those 40', () => {
 test('both pick paths resolve the floor before they size the window', () => {
   // The floor thins the rotation the window is counted against, so a call site
   // that passed the guard a pre-floor pool would size it too wide.
-  for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent.ts']) {
+  for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent/catalogue-scope.ts']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     const guardAt = source.indexOf('showNoRepeatGuard(');
     const floorAt = source.indexOf('effectiveMinTrackSec(');
     assert.ok(guardAt > 0, `${file} must go through the shared show policy`);
     assert.ok(floorAt > 0 && floorAt < guardAt,
       `${file} must resolve effectiveMinTrackSec before sizing the no-repeat window`);
-    // The guard's option object, not the whole file: the floor rides in as a
-    // property of it. Anchored on the call and order-independent — pinning
-    // `minTrackSec` as the LAST property broke the moment the strict-crate
-    // switch (#df5e0098) added a key after it, which is a property of the
-    // literal, not of the wiring this test exists to protect.
-    const guardCall = source.slice(guardAt, guardAt + 600);
+    const guardCall = source.slice(guardAt, source.indexOf('\n  );', guardAt));
     assert.match(guardCall, /\bminTrackSec,/,
       `${file} must hand the floor to the guard`);
   }
+});
+
+test('agent discovery uses the resolved floor from the shared catalogue scope', () => {
+  const source = readFileSync(new URL('../src/broadcast/dj-agent.ts', import.meta.url), 'utf8');
+  assert.match(source, /const \{[^}]*\bminTrackSec,[^}]*\}\s*=\s*await resolveAutonomousCatalogueScope\(queue,/s);
+  const scope = source.match(/const scope = pickerScope\(\{[\s\S]*?\n  \}\);/)?.[0];
+  assert.ok(scope, 'agent scope must be constructed');
+  assert.match(scope, /\bminTrackSec,/);
 });
 
 test('the pool picker prunes hard-blocked tracks before capping its playlist source', () => {

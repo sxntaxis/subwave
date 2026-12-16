@@ -8,6 +8,10 @@
 // without the text tower, or a mid-pass failure all log and skip.
 
 import crypto from 'node:crypto';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { getClap2RuntimeEncoder } from './clap2-runtime-encoder.js';
+import { clap2MoodHash, publishClap2Moods, scoreClap2Moods } from './clap2-derived-evidence.js';
+import type { AcousticVector } from './clap2-temporal.js';
 import * as db from './library-db.js';
 import * as analyzer from './analyzer.js';
 import { moodVocab, moodPromptFor } from '../settings.js';
@@ -99,10 +103,44 @@ export function relabelFromStoredScores(baselines: MoodBaselines | null): number
   return done;
 }
 
+// Full recalibration on a new generation, prompt vocabulary or admitted
+// catalogue revision. No reuse of historical cosines or cross-model labels.
+async function runClap2MoodPass(token: string): Promise<AudioMoodStats> {
+  const handle = db.requireDb();
+  const nonce = db.getDbNonce();
+  const vocab = moodVocab();
+  const prompts = vocab.map(moodPrompt);
+  const hash = moodVocabHash(vocab);
+  const scope = db.audioVectorCount();
+  const skipped = (reason: string): AudioMoodStats => ({ scored: 0, scope, skipped: reason });
+  if (!scope || !vocab.length) return skipped('no CLAP2 vectors or moods');
+  if (db.getAudioMoodVocabHash() === clap2MoodHash(hash,token,true)) return skipped('already calibrated');
+  const encoder = getClap2RuntimeEncoder();
+  if (!encoder) return skipped('CLAP2 text encoder unavailable');
+  const queries: AcousticVector[] = [];
+  const stillCurrent = () => db.getDb() === handle && db.getDbNonce() === nonce &&
+    acousticGeneration(handle).token === token && moodVocabHash() === hash;
+  const deadline = Date.now() + 10 * 60_000;
+  for (let i=0;i<prompts.length;i+=64) {
+    if (!stillCurrent() || Date.now() >= deadline) return skipped('CLAP2 mood inputs changed or expired');
+    const batch = prompts.slice(i,i+64);
+    const encoded = await encoder.text(batch, deadline-Date.now());
+    if (!encoded.ok || encoded.value.length !== batch.length) return skipped('CLAP2 text embedding failed');
+    queries.push(...encoded.value.map(row=>row.vector));
+  }
+  if (!stillCurrent()) return skipped('CLAP2 mood inputs changed');
+  const result = scoreClap2Moods(db.allAudioVectors(),vocab,queries);
+  if (!stillCurrent() || !publishClap2Moods(handle,token,hash,result)) return skipped('CLAP2 mood inputs changed');
+  return { scored: result.rows.length, scope, skipped: null, relabelled: result.rows.length, calibrated: result.calibrated };
+}
+
 // Score audio moods for every track that needs it. Incremental by default
 // (vector present, audio_moods NULL); a vocabulary/prompt change re-scores the
 // whole vector-carrying set. Cheap when there is nothing to do.
 export async function runAudioMoodPass(): Promise<AudioMoodStats> {
+  const active = acousticGeneration(db.requireDb());
+  if (active.kind === 'clap2' && active.token) return runClap2MoodPass(active.token);
+  if (active.kind !== 'legacy') return { scored:0, scope:0, skipped:'acoustic generation unavailable' };
   if (db.audioVectorCount() === 0) {
     return { scored: 0, scope: 0, skipped: 'no audio vectors' };
   }
@@ -139,6 +177,7 @@ export async function runAudioMoodPass(): Promise<AudioMoodStats> {
   // coldRetry off: at this deadline a timeout means a broken backend, not a
   // cold one, and retrying would just stall the pass for another 10 minutes.
   const vecs = await analyzer.embedTexts(prompts, { timeoutMs: 10 * 60_000, coldRetry: false });
+  if (acousticGeneration(db.requireDb()).kind !== 'legacy') return { scored:0, scope:ids.length, skipped:'acoustic generation changed' };
   if (!vecs || vecs.length !== vocab.length) {
     // A backend that advertises the text tower but failed the call is a runtime
     // fault (#996), not a lean build; "enable ANALYZER_HEAVY" would send the

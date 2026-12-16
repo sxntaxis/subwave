@@ -227,10 +227,17 @@ export function genreCentroids(): Array<{ genre: string; count: number; centroid
   }
   return out;
 }
-// Whole-library projection for the Show-editor candidate diagnostic: the fields
-// the strict show locks use, none of the heavy analysis JSON.
+// Lean whole-library projection for show diagnostics and Director repertoire.
+// Includes exact album/artist identity and scalar statistics, no heavy analysis blobs.
 export function candidateFilterTracks(): Array<{
   id: string;
+  album: string | null;
+  albumId: string | null;
+  artistId: string | null;
+  lastfmTags: string[];
+  bpm: number | null;
+  musicalKey: string | null;
+  loudnessLufs: number | null;
   title: string | null;
   artist: string | null;
   year: number | null;
@@ -249,6 +256,13 @@ export function candidateFilterTracks(): Array<{
 }> {
   type CandidateFilterRow = {
     id: string;
+    album: string | null;
+    album_id: string | null;
+    artist_id: string | null;
+    lastfm_tags: string | null;
+    bpm: number | null;
+    musical_key: string | null;
+    loudness_lufs: number | null;
     title: string | null;
     artist: string | null;
     year: number | null;
@@ -263,7 +277,7 @@ export function candidateFilterTracks(): Array<{
     vocal_range_count: number | null;
     duration_sec: number | null;
   };
-  const rows = requireDb().prepare(`SELECT id, title, artist, year, original_year,
+  const rows = requireDb().prepare(`SELECT id, title, artist, album, album_id, artist_id, lastfm_tags, bpm, musical_key, loudness_lufs, year, original_year,
     is_compilation, era_untrusted, genres, genre, moods, audio_moods, energy, duration_sec,
     CASE
       WHEN vocal_ranges_json IS NULL THEN NULL
@@ -274,6 +288,13 @@ export function candidateFilterTracks(): Array<{
     FROM tracks`).all() as CandidateFilterRow[];
   return rows.map((row) => ({
     id: row.id,
+    album: row.album ?? null,
+    albumId: row.album_id ?? null,
+    artistId: row.artist_id ?? null,
+    lastfmTags: row.lastfm_tags ? safeParseArray(row.lastfm_tags) : [],
+    bpm: row.bpm ?? null,
+    musicalKey: row.musical_key ?? null,
+    loudnessLufs: row.loudness_lufs ?? null,
     title: row.title ?? null,
     artist: row.artist ?? null,
     year: row.year ?? null,

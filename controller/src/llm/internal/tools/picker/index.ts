@@ -89,6 +89,7 @@ export function buildPickerTools(scope: Partial<PickerScope> = {}): { tools: Too
   const ctx = buildPickerContext(pickerScope(scope));
   const tools: ToolSet = {};
   for (const mod of PICKER_TOOLS) {
+    if (ctx.scope.continuitySlate && !['showPlaylistTracks', 'compareMusicalCandidates', 'inspectRecentMusicalArc'].includes(mod.name)) continue;
     // Lyrical subject is a hard request-specific evidence boundary. Don't
     // offer unrelated genre/mood tools as replacement candidates.
     if (ctx.scope.lyricTheme?.mode === 'required' && mod.name !== 'searchByLyrics') continue;

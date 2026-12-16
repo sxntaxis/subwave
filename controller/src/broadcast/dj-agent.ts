@@ -12,19 +12,20 @@
 // back to the stateless pool picker + link generator so a pick is never missed.
 // Either way the session is updated.
 
+import type { JourneyWaypoint } from '../music/journey-binding.js';
 import { z } from 'zod';
 import { performance } from 'node:perf_hooks';
 import * as settings from '../settings.js';
 import * as session from './session.js';
 import * as picker from '../music/picker.js';
-import { resolveShowPlaylistPool, resolveExcludedPlaylistIds } from '../music/show-playlist.js';
+import { continuityEnabled, prepareContinuitySlate } from '../music/continuity-runtime.js';
+import { filterEvidenceCohort } from '../llm/internal/tools/picker/catalogue-cohort.js';
 import * as library from '../music/library.js';
 import { resolveLyricIntent, needsLyricalMeaningReview, groundedLyricChoice, lyricHydrationNeeded, mergeLyricConcepts, type LyricIntent } from '../music/lyrics-intent.js';
 import { redactPrivateLyricSlate } from '../music/lyrics-privacy.js';
 import { searchLyricsTheme, type LyricThemeCandidate } from '../music/lyrics-theme-search.js';
 import * as blocklist from '../music/blocklist.js';
 import { slim as slimRequestTrack } from '../llm/internal/tools/picker/slim.js';
-import * as subsonic from '../music/subsonic.js';
 import * as dj from '../llm/dj.js';
 import { energyForDaypart, getClockContext, getDateContext, getTimeContext } from '../context.js';
 import { linkClockAt, linkClockStampFor } from './queue/pure.js';
@@ -39,19 +40,17 @@ import {
 import {
   beginPickerAudit, bindPickerSelectionAudit, classifyPickerFailure, finishAgentPickerAudit, pickerAuditEnabled,
 } from '../observability/picker-audit.js';
-import { recencyWindowsForLibrary } from '../music/recency.js';
-import { showNoRepeatGuard } from '../music/show-recency.js';
 import { EXPLORE_SEED_PROBABILITY } from '../music/airing.js';
 import { ARTIST_VARIETY_WINDOW, runArtistGuard } from './dj-agent/artist-guard.js';
 import { runAlbumGuard } from './dj-agent/album-guard.js';
 import { albumKeyFor } from '../music/album-facts.js';
-import { hasEraBound, genreResolutionWarningOnce, type VocalMode } from '../music/show-filter.js';
 import type { TransitionEffect } from '../settings/vocab.js';
 import { djCallsAllowed } from './listeners.js';
 import { autoVoiceAllowed } from './voice-policy.js';
 import { speakClockAllowed } from './clock-policy.js';
 import { pickerAgent, requestAgent } from './dj-agent/agents.js';
 import { pickerScope } from '../llm/tools.js';
+import { resolveAutonomousCatalogueScope } from './dj-agent/catalogue-scope.js';
 import {
   HANDOFF_MAX_AGE_MS,
   breakerFailure,
@@ -184,7 +183,7 @@ async function repickRequestFromSeen({ seen, badId, requester, text, lyricIntent
 // (#1187) — the agent's own run needs neither. They're the same values
 // runTrackEvent hands the ordinary pool fallback, so a rescued pick is built
 // from exactly the pool a failed agent run would have produced.
-async function pickViaAgent(queue, ctx, { wantLink, audioWaypoint = null, current = null, prior = null, predecessorOverride = false, showAt = null, rankTarget = null, linkAirAt = null, target, verifiedHistory = null }: { wantLink: boolean; audioWaypoint?: number[] | null; current?: any; prior?: any | null; predecessorOverride?: boolean; showAt?: Date | null; rankTarget?: { bpm: number | null; key: string | null } | null; linkAirAt?: Date | null; target: PickTarget; verifiedHistory?: VerifiedAirplayContext | null }): Promise<boolean | 'stale'> {
+async function pickViaAgent(queue, ctx, { wantLink, audioWaypoint = null, current = null, prior = null, predecessorOverride = false, showAt = null, rankTarget = null, linkAirAt = null, target, verifiedHistory = null }: { wantLink: boolean; audioWaypoint?: JourneyWaypoint | null; current?: any; prior?: any | null; predecessorOverride?: boolean; showAt?: Date | null; rankTarget?: { bpm: number | null; key: string | null } | null; linkAirAt?: Date | null; target: PickTarget; verifiedHistory?: VerifiedAirplayContext | null }): Promise<boolean | 'stale'> {
   const expanded = process.env.SUBWAVE_MI_EXPANDED_PICKER === '1';
   const initialShowId = expanded ? settings.resolveActiveShow(showAt ?? undefined)?.id ?? null : null;
   // Model plans are speculative. Capture before ANY async tool, and commit only
@@ -201,86 +200,10 @@ async function pickViaAgent(queue, ctx, { wantLink, audioWaypoint = null, curren
   let toolCallCount: number | undefined;
   let acousticSearchToolCalls: number | undefined;
   try {
-  await library.load();
-  const stats = library.stats();
-  // Sized off the MIRROR, not `stats.total` (TAGGED tracks only) — see the same
-  // note in music/picker.ts. Both paths must agree on how big the library is.
-  const librarySize = stats.mirrorTotal || stats.total;
-  const windows = recencyWindowsForLibrary(stats.distinctArtists, librarySize);
-  // Track-recency window scales to the library's artist diversity. Artist
-  // recency is deliberately NOT applied at the agent-tool layer (#618).
-  const { ids: recentIds, keys: recentKeys } = queue.recentlyPlayed(windows.trackHours);
-  // Queued-but-unaired ids belong in the RELAXABLE set — in-flight, not
-  // recently played, so they must not tighten the hard guard.
-  for (const id of queue.queuedIds()) recentIds.add(id);
-
-  // Show playlist anchor, resolved at the pick's look-ahead moment (showAt) so
-  // the anchor is the show that will be on air — the same clock as pickSystem's
-  // brief and buildTools' locks. Strict → a hard lock intersecting every tool's
-  // results; soft → tracks exposed via showPlaylistTracks, no lock.
-  const activeShow = settings.resolveActiveShow(showAt ?? undefined);
-  audit.setShowId(activeShow?.id);
-  const playlistPool = activeShow ? await resolveShowPlaylistPool(activeShow) : null;
-  const playlistLock = playlistPool && activeShow?.playlistStrict ? playlistPool.ids : null;
-  const playlistTracks = playlistPool?.tracks ?? null;
-  const excludedIds = activeShow ? await resolveExcludedPlaylistIds(activeShow) : null;
-
-  // Strict music locks for the discovery tools (filtersStrict), resolved here
-  // once off the same show snapshot as the playlist pool — async work the sync
-  // buildTools can't do — so prompt-brief and tool-locks agree across a
-  // boundary. Each lock is an any-of list (#929); locks AND across attributes.
+  const { activeShow, playlistPool, sourceComplete, recentIds, recentKeys, hardRecentIds, hardRecentKeys, hardNoRepeatWindow: effN, genreLock, eraLock, moodLock, energyLock, vocalLock, minTrackSec, playlistLock, playlistTracks, excludedIds } =
+    await resolveAutonomousCatalogueScope(queue, () => settings.resolveActiveShow(showAt ?? undefined),
+      id => audit.setShowId(id), (kind, message) => queue.log(kind, message));
   const strict = !!activeShow?.filtersStrict;
-  // Genre free text → the library's exact tags, dropping any that don't resolve
-  // (no genre lock rather than a starved-to-empty tool). Mirrors the pool path.
-  let genreLock: string[] | null = null;
-  if (strict && activeShow?.genres?.length) {
-    const resolved: string[] = [];
-    for (const g of activeShow.genres) {
-      try {
-        const r = await subsonic.resolveGenreName(g);
-        const warning = genreResolutionWarningOnce(g, r);
-        if (warning) queue.log('picker', `Show "${activeShow?.name ?? 'auto'}": ${warning}`);
-        if (r) resolved.push(r);
-      } catch {}
-    }
-    genreLock = resolved.length ? resolved : null;
-  }
-  const eraLock = strict && hasEraBound(activeShow?.eras) ? activeShow!.eras : null;
-  // Mood / energy locks only bite when the tagger / analyzer has run: on an
-  // untagged library a hard lock empties every tool for the whole show and
-  // trips the breaker with a misleading "model can't handle tools" diagnosis.
-  const hasMoodCoverage = Object.keys(stats.byMood ?? {}).length > 0;
-  const hasEnergyCoverage = Object.keys(stats.byEnergy ?? {}).length > 0;
-  const moodLock = strict && activeShow?.moods?.length && hasMoodCoverage ? activeShow.moods : null;
-  const energyLock = strict && activeShow?.energies?.length && hasEnergyCoverage ? activeShow.energies : null;
-  // Same coverage gate: vocal ranges come from the OPT-IN heavy analyzer, so
-  // "nothing measured" is the norm. Counted lazily, so only a show that pins
-  // vocal steering pays for the query.
-  const vocalLock = strict && activeShow?.vocals && library.vocalAnalyzedCount() > 0
-    ? (activeShow.vocals as VocalMode)
-    : null;
-
-  // The show's own minimum track length (#1573), resolved before the no-repeat
-  // guard because that guard counts the rotation this floor has thinned.
-  const minTrackSec = settings.effectiveMinTrackSec(activeShow);
-
-  // Count-based HARD no-repeat guard: the last N distinct plays can't re-air,
-  // and unlike recentIds/recentKeys this survives the tool-level starvation
-  // cascade. A resolved strict playlist is its own catalogue, so clamp to its
-  // real identity count; 0 leaves the relaxable window in charge.
-  const effN = showNoRepeatGuard(
-    settings.get().llm?.noRepeatWindow ?? 0,
-    librarySize,
-    {
-      show: activeShow,
-      playlistTracks,
-      excludedIds,
-      resolvedGenres: genreLock ?? [],
-      minTrackSec,
-      playlistGenreAuthoritative: !!activeShow?.playlistStrict && !!playlistPool?.tracks?.length,
-    },
-  ).window;
-  const { ids: hardRecentIds, keys: hardRecentKeys } = queue.recentlyPlayedByCount(effN);
   let decisionPath = 'agent';
   // A pinned anchor that resolves to nothing (stale id, or a Navidrome error —
   // resolveShowPlaylistPool swallows both) silently un-anchors the show, which
@@ -294,6 +217,7 @@ async function pickViaAgent(queue, ctx, { wantLink, audioWaypoint = null, curren
   // in dj-agent/agents.ts for why that matters).
   const scope = pickerScope({
     essentiaDiscovery: true,
+    ...(activeShow?.playlistStrict && playlistPool?.rawIds ? {captionShow: {id: activeShow.id, playlistIds: [...activeShow.playlistIds], playlistStrict: true, rawIds: playlistPool.rawIds}} : {}),
     ...(trajectoryEnabled() ? {
       verifiedHistory,
       autonomousMovementIntent: directionSnapshot?.steering ? null
@@ -332,6 +256,30 @@ async function pickViaAgent(queue, ctx, { wantLink, audioWaypoint = null, curren
     playlistTracks,
     excludedIds,
   });
+
+  if (continuityEnabled() && activeShow?.playlistStrict && (!sourceComplete || !playlistLock || !playlistTracks?.length)) {
+    queue.log('picker', 'continuity: strict playlist authority unavailable; no unanchored model selection');
+    audit.finish({ outcome: 'empty', fallbackPath: 'pool', fallbackReason: 'no_candidates' });
+    return false;
+  }
+  if (continuityEnabled() && playlistLock && playlistTracks) {
+    // The target, not the wall-clock now-playing item, is the adjacent seam.
+    // Keep this independent from the old same-show trajectory scoring gate.
+    const predecessor = target?.item?.track ?? current;
+    const alreadyQueued = queue.queuedIds();
+    const eligible = filterEvidenceCohort(blocklist.rejectBlocked(playlistTracks)
+      .filter(t => t?.id && !alreadyQueued.has(t.id) && t.id !== predecessor?.id), scope, new Set(), false).eligible;
+    const motion = directionSnapshot?.steering?.kind === 'lift' ? 'build'
+      : directionSnapshot?.steering?.kind === 'release' ? 'release'
+      : scope.directionEnergy ?? 'hold';
+    const runway = expanded ? airtimePickerTimeoutMs(queue, target) : null;
+    const slate = await prepareContinuitySlate(eligible, predecessor, motion, runway);
+    if (!slate.length) {
+      audit.finish({ outcome: 'empty', fallbackPath: 'pool', fallbackReason: 'no_candidates' });
+      return false;
+    }
+    scope.continuitySlate = slate.map(t => ({ ...slimRequestTrack(t), continuity_evidence: t.continuity_evidence }));
+  }
 
   if (airSnapshot && !airtimeSnapshotValid(airSnapshot, queue,
       settings.resolveActiveShow(showAt ?? undefined)?.id ?? null)) {
@@ -673,7 +621,7 @@ function linkAirContext(ctx: any, airAt: Date | null) {
 // answer sends the guard back to its own same-artist pick, and only 'empty'
 // means the pool truly held no other artist — the relaxation event says which
 // (#1187).
-async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { wantLink: boolean; current?: any; showAt?: Date | null }, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; verifiedHistory?: VerifiedAirplayContext | null } = {}, target: PickTarget, predecessorOverride = false, prior: any | null = null): Promise<'queued' | 'empty' | 'collision' | 'stale'> {
+async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { wantLink: boolean; current?: any; showAt?: Date | null }, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: JourneyWaypoint | null = null, opts: { avoidArtist?: string | null; verifiedHistory?: VerifiedAirplayContext | null } = {}, target: PickTarget, predecessorOverride = false, prior: any | null = null): Promise<'queued' | 'empty' | 'collision' | 'stale'> {
   // A DJ-mode mini-run (feature 4) anchors the pool re-rank to the run's
   // tempo/key target instead of the current track. null → today's behaviour.
   // A sonic journey (Phase 2) additionally anchors the audio-KNN source to the
@@ -689,6 +637,7 @@ async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { w
   try {
     result = await picker.pickViaPool(queue, ctx, rankTarget, audioWaypoint, {
       ...opts,
+      ...(continuityEnabled() && process.env.SUBWAVE_MI_EXPANDED_PICKER === '1' ? { continuityTimeoutMs: airtimePickerTimeoutMs(queue, target) } : {}),
       ...(pickerAuditEnabled() ? { onAuditCandidates: ids => audit.captureCandidates(ids) } : {}),
       ...(poolVnext ? { poolVnext, selection: poolSelection, selectionAudit: poolSelectionAudit } : {}),
       ...(musicalDirectorV2Enabled() ? {
@@ -719,7 +668,7 @@ async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { w
               ? snap.movement.energy : null;
         })(),
       } : {}),
-    }, current);
+    }, continuityEnabled() ? target?.item?.track ?? current : current);
   } catch (error) {
     audit.finish({ outcome: 'error', fallbackReason: 'pool_candidate_build_or_model_error' });
     throw error;
@@ -804,14 +753,12 @@ async function pickViaPool(queue, ctx, { wantLink, current, showAt = null }: { w
     return 'collision';
   }
   // The reason text is concise on a successful pool pick and useful context for
-  // the next turn — but on a failed pool LLM, recording it as the DJ's session
-  // turn primes the next agent run with "you failed before", which derails
-  // models that read the window. Keyed off `decisionPath`, NOT the reason text:
-  // a fallback now carries the machine line the listener sees, so a string
-  // comparison would quietly stop matching and the defeatist turn would come
-  // back the day the wording changed. Substitute a neutral phrasing instead so
-  // the conversation still alternates (avoiding user-message coalescing)
-  // without the signal.
+  // the next turn — but on a failed pool LLM (picker.js returns the sentinel
+  // 'fallback (LLM pick failed)'), recording it as the DJ's session turn primes
+  // the next agent run with "you failed before", which derails models that read
+  // the window. Substitute a neutral phrasing in that case so the conversation
+  // still alternates (avoiding user-message coalescing) without the defeatist
+  // signal.
   const sessionText = (result.reason && !result.decisionPath?.startsWith('pool_fallback'))
     ? result.reason
     : `Selected "${result.song.title}".`;
@@ -909,7 +856,7 @@ export async function runTrackEvent(queue, ctx, { wantLink, showAt = null, prede
       : '';
     // Gated on the waypoint, not inRun: on a run's final pick advanceRun has
     // already cleared the run state but the last waypoint is the destination.
-    const journeyClause = audioWaypoint && audioWaypoint.length
+    const journeyClause = audioWaypoint && audioWaypoint.values.length
       ? ' A sonic journey is active: call tracksTowardJourney and lean toward one of its tracks — each carries the sound a step toward where this arc is heading. If it comes back thin, pick via the library mood/genre/audio tools and keep the energy heading the same way. Never mention the journey on air.'
       : '';
     // Opener variety for the link: one rotating angle plus the recent openers
@@ -1002,10 +949,10 @@ export async function runTrackEvent(queue, ctx, { wantLink, showAt = null, prede
       ? recentMusicalArc(queue.current, queue.history, 12) : [];
     const arcClause = trajectoryEnabled()
       ? verifiedHistory?.entries.length
-        ? ` Actual verified airplay (newest first, local historyRefs are NOT selectable IDs; missing facts remain unknown): ${JSON.stringify(verifiedHistory.entries)}. Respect current/previous-show context and intentional contrast.`
+        ? ` Actual verified airplay (newest first, local historyRefs are NOT selectable IDs; missing facts remain unknown): ${JSON.stringify(verifiedHistory.entries)}. Respect current/previous-show context and minimize abrupt changes.`
         : ''
       : arc.length
-        ? ` Actual recent airplay (newest first; metadata only where known, not Essentia estimates): ${JSON.stringify(arc)}. Consider the whole arc, not just a single transition; contrast and surprise remain valid.` : '';
+        ? ` Actual recent airplay (newest first; metadata only where known, not Essentia estimates): ${JSON.stringify(arc)}. Consider the whole arc, not just a single transition; achieve variety through gradual development.` : '';
     const directionSnapshot = musicalDirectionEnabled()
       ? musicDirection.snapshot(settings.resolveActiveShow(showAt ?? undefined)?.id ?? null) : null;
     const showPhase = musicalDirectorV2Enabled() ? incomingShowPhase(showAt) : null;
@@ -1046,7 +993,7 @@ export async function runTrackEvent(queue, ctx, { wantLink, showAt = null, prede
         ? directionSnapshot.steering
           ? 'Human steering is authoritative. Pick to honor it, set direction:null and development:null; do not reassert an old autonomous plan. '
           : directionSnapshot.movement
-            ? 'The movement is active. Set direction:null; use development to specify whether THIS chosen song continues, resolves, or reroutes the movement, then update the next editorial step and name one plausible alternate future path. Ground these in actual aired context and eligible music; no fabricated song IDs. An obvious continuation needs no extra tools, but a significant pivot merits comparing distinct alternatives when time permits. '
+            ? 'The movement is active. Set direction:null; use development to specify whether THIS chosen song continues, resolves, or reroutes the movement, then update the next editorial step and name one plausible alternate future path. Ground these in actual aired context and eligible music; no fabricated song IDs. An obvious continuation needs no extra discovery; a change of territory should develop through successive smooth steps. '
             : 'No autonomous movement is active. If this pick opens a useful 15–40 minute direction within the show boundary, propose direction; otherwise direction:null. Set development:null until a movement is active. '
         : directionSnapshot.replanDue
           ? 'If this pick can establish a useful 15–40 minute movement, propose a compact direction with a realistic destination. Otherwise return direction:null. '
@@ -1055,7 +1002,7 @@ export async function runTrackEvent(queue, ctx, { wantLink, showAt = null, prede
         ? ' EVIDENCE FIRST: discovery returns full verified Essentia classifier families and sparse windows when available; candidate-to-predecessor comparisons are provisional unless actual mixer airplay confirms the identity. When at least two measured candidates are exposed, weigh both before committing; account for arousal, valence, danceability, instrument, timbre, voice, mood/theme, tempo, key, pace and coverage when relevant. Do not invent acoustic properties from titles or vague mood language. No extra model call is required for an already evidence-rich shortlist. ' : '')
       + (settings.musicMixingEnabled()
         ? 'When two or more eligible tracks are available, compare at least two genuinely different musical continuations (energy, texture, era, or rhythmic fit) before choosing; a first plausible song is not itself a reason to commit. A strict show playlist may be the only legitimate discovery source: compare distinct tracks within it instead of making redundant off-show tool calls. Respect the real airtime deadline and do not invent unavailable candidates.'
-        : 'For a difficult pivot, inspect at least two distinct eligible alternatives when there is enough airtime; for an obvious match, commit promptly without artificial delay.');
+        : 'For a difficult change of territory, compare plausible smooth next steps; for an obvious match, commit promptly without artificial delay.');
     const promptSuffix = `${clockClause}${favClause}${effectClause}${runClause}${journeyClause}${exploreClause}${arcClause}${temporalClause}${directionClause}${trajectoryClause}`;
     session.appendTurn({
       role: 'event', kind: 'pick', text: eventText,

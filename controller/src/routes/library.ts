@@ -5,7 +5,6 @@ import * as library from '../music/library.js';
 import * as blocklist from '../music/blocklist.js';
 import * as likes from '../broadcast/likes.js';
 import * as db from '../music/library-db.js';
-import * as analyzer from '../music/analyzer.js';
 import * as coverage from '../music/library-coverage.js';
 import * as subsonic from '../music/subsonic.js';
 import * as sceneVocab from '../music/scene-vocab.js';
@@ -199,14 +198,13 @@ router.get('/library/search-sound', requireAdmin, async (req, res) => {
   try {
     await library.load();
     // Short deadline: a bulk pass may hold the analyzer's single worker.
-    const vecs = await analyzer.embedTexts([q], { timeoutMs: 20_000 });
-    if (!vecs || !vecs[0]) {
+    const hits = await library.tracksBySoundAsync(q, soundKnnWidth(limit));
+    if (!hits) {
       return res.status(503).json({
         error: 'sound search unavailable — needs the heavy analyzer (CLAP text tower) and audio-analysed tracks',
       });
     }
     // Wide KNN, capped after the archive filter. Same width rule as /similar-tracks.
-    const hits = await library.tracksByAudioVectorAsync(vecs[0], soundKnnWidth(limit));
     const results = hits
       .filter((t) => !subsonic.isStationArchive(t))
       .slice(0, limit)

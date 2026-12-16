@@ -1,6 +1,7 @@
 // The "pool path": build a balanced candidate pool from 7 Subsonic/library
 // sources, one LLM call to pick one. Fallback for the session DJ agent.
 
+import type { JourneyWaypoint } from './journey-binding.js';
 import * as subsonic from './subsonic.js';
 import * as library from './library.js';
 import * as dj from '../llm/dj.js';
@@ -15,12 +16,14 @@ import { albumKeyFor } from './album-facts.js';
 import { applyTrackFloor } from './track-floor.js';
 import { AIRING_RANK_WEIGHT, freshness, freshnessBiasedOrder, lastAiredMsOf, unairedFlag, type AiredIndex } from './airing.js';
 import { normGenre, genreMatches, genreResolutionWarningOnce, preferGenre, preferEra, inYearRange, preferEnergy, preferEnergyStrict, preferMood, preferVocals, applyStrictLocks, hasEraBound, eraSpan, type YearRange, type VocalMode } from './show-filter.js';
-import { resolveShowPlaylistPool, resolveExcludedPlaylistIds, type PlaylistPool } from './show-playlist.js';
+import { resolveShowPlaylistPool, resolveExcludedPlaylistIds, resolveShowPlaylistPoolDetailed, resolveExcludedPlaylistIdsDetailed, type PlaylistPool } from './show-playlist.js';
 import { showNoRepeatGuard } from './show-recency.js';
 import * as likes from '../broadcast/likes.js';
 import { poolAnchor } from './picker-anchor.js';
-import { buildPickWhy } from './pick-why.js';
+import { buildPickWhy, type PickWhy } from './pick-why.js';
 import { composePoolSelection } from './pool-selection.js';
+import { continuityEnabled, prepareContinuitySlate, type ContinuityEvidence } from './continuity-runtime.js';
+import { rejectBlocked } from './blocklist.js';
 import type { PickerSelectionObservation } from '../observability/picker-audit.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getEssentiaReader, lookupV2WithStatus } from './essentia-evidence.js';
@@ -62,6 +65,7 @@ interface Candidate {
   musical_evidence?: unknown;
   predecessor_comparison?: unknown;
   musical_evidence_status?: string;
+  continuity_evidence?: ContinuityEvidence;
 }
 
 export interface PickTelemetry {
@@ -93,7 +97,8 @@ interface QueueEntry {
 
 const CANDIDATE_CAP = 18;
 type PoolFixture = {
-  build: typeof buildCandidates;
+  build?: typeof buildCandidates;
+  strictPlaylists?: { anchor: Awaited<ReturnType<typeof resolveShowPlaylistPoolDetailed>>; exclusion: Awaited<ReturnType<typeof resolveExcludedPlaylistIdsDetailed>> };
   pick: typeof dj.pickNextTrack;
 };
 const poolFixture = new AsyncLocalStorage<PoolFixture>();
@@ -178,20 +183,33 @@ function analysisFor(t: Candidate): { bpm: number | null; key: string | null; ke
   return library.bpmKeyFor(t);
 }
 
-function pickWhyFor(chosen: Candidate, anchor: Candidate | null) {
+function pickWhyFor(chosen: Candidate, anchor: Candidate | null): { why: PickWhy; text: string } {
   const own = analysisFor(chosen);
   const cur = anchor ? analysisFor(anchor) : { bpm: null, key: null };
   const aired = library.lastAiredInfo();
   const lastAiredMs = lastAiredMsOf(chosen, aired);
+  const audioMatch = anchor?.id && chosen.id
+    ? library.tracksLikeThisAudio(anchor.id, 40).find(track => track.id === chosen.id)?._similarity ?? null
+    : null;
   return buildPickWhy({
     anchorBpm: cur.bpm,
     anchorKey: cur.keyEnd ?? cur.key,
     bpm: own.bpm,
     key: own.keyStart ?? own.key,
-    similarity: anchor?.id && chosen.id ? library.audioCosine(anchor.id, chosen.id) : null,
+    similarity: audioMatch,
     daysSinceAired: lastAiredMs == null ? null : (Date.now() - lastAiredMs) / 86_400_000,
     neverAired: unairedFlag(chosen, aired) === true,
   });
+}
+
+export interface PoolPick {
+  song: Candidate;
+  reason: string | null;
+  source?: string | null;
+  decisionPath: string;
+  telemetry: PickTelemetry;
+  why?: PickWhy | null;
+  transition?: string | null;
 }
 
 // Soft re-rank, never a filter: random base nudged up for tempo/harmonic
@@ -293,7 +311,7 @@ async function tracksFromAlbums(albums: { id: string }[], perAlbum: number, max:
   return out;
 }
 
-async function buildCandidates(mood: string | null | undefined, recentIds: Set<string>, recentKeys: Set<string>, recentArtists: Set<string>, recentAlbums: Set<string>, currentTrack: Candidate | null, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, showFilter: ShowFilter = null, hardRecentIds: Set<string> = new Set(), hardRecentKeys: Set<string> = new Set(), playlistPool: PlaylistPool | null = null, playlistStrict = false, blockedArtists: Set<string> = new Set(), strictGenreResolution: StrictGenreResolution = { genres: [], warnings: [] }, minTrackSec: number | null = null, exhaustiveRotation = false) {
+async function buildCandidates(mood: string | null | undefined, recentIds: Set<string>, recentKeys: Set<string>, recentArtists: Set<string>, recentAlbums: Set<string>, currentTrack: Candidate | null, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: JourneyWaypoint | null = null, showFilter: ShowFilter = null, hardRecentIds: Set<string> = new Set(), hardRecentKeys: Set<string> = new Set(), playlistPool: PlaylistPool | null = null, playlistStrict = false, blockedArtists: Set<string> = new Set(), strictGenreResolution: StrictGenreResolution = { genres: [], warnings: [] }, minTrackSec: number | null = null, exhaustiveRotation = false) {
   await library.load();
   // knnExclude pushes the recency union INTO the KNN queries so an aired
   // cluster answers with the next neighbours out, not with fewer rows.
@@ -365,9 +383,9 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
 
   // 1d. Audio-KNN (CLAP) over the waveform. With a sonic journey active the
   // anchor is the journey's waypoint vector, so the pool drifts to the destination.
-  if (audioWaypoint && audioWaypoint.length) {
+  if (audioWaypoint && audioWaypoint.values.length) {
     try {
-      const knn = await library.tracksByAudioVectorAsync(audioWaypoint, 30, { excludeIds: knnExclude });
+      const knn = await library.tracksByJourneyWaypointAsync(audioWaypoint, 30, { excludeIds: knnExclude });
       add('audio-journey', sampleFresh(freshnessBiasedOrder(lean(knn), aired, nowMs), recentIds, nz(CAP_AUDIO_SIMILAR)));
     } catch {}
   } else if (currentTrack?.id) {
@@ -681,7 +699,7 @@ function slimAlbum(album: string | null | undefined, title: string | null | unde
 // genuinely holds no other artist is the RIGHT answer there: the caller then
 // keeps its own pick and logs the relaxation. Unset on every other call, which
 // leaves the ordinary pool byte-identical.
-export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; directionEnergy?: EnergyDirection | null; editorialDirection?: { source: 'human'; kind: string; intent: string } | { source: 'autonomous'; movement: string; destination: string; next: string; energy: string | null } | null; verifiedHistory?: VerifiedAirplayContext | null; movementIntent?: 'build' | 'release' | 'hold' | 'contrast' | null; trajectoryActive?: boolean; trajectoryShowId?: string | null; trajectoryMovementStartedAt?: string | null; onAuditCandidates?: (ids: Array<string | undefined>) => void; poolVnext?: boolean; selection?: { predecessorId: string; recentAiredIds: string[] }; selectionAudit?: (observation: PickerSelectionObservation) => void } = {}, explicitCurrent?: Candidate | null) {
+export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: JourneyWaypoint | null = null, opts: { continuityTimeoutMs?: number | null; avoidArtist?: string | null; directionEnergy?: EnergyDirection | null; editorialDirection?: { source: 'human'; kind: string; intent: string } | { source: 'autonomous'; movement: string; destination: string; next: string; energy: string | null } | null; verifiedHistory?: VerifiedAirplayContext | null; movementIntent?: 'build' | 'release' | 'hold' | 'contrast' | null; trajectoryActive?: boolean; trajectoryShowId?: string | null; trajectoryMovementStartedAt?: string | null; onAuditCandidates?: (ids: Array<string | undefined>) => void; poolVnext?: boolean; selection?: { predecessorId: string; recentAiredIds: string[] }; selectionAudit?: (observation: PickerSelectionObservation) => void } = {}, explicitCurrent?: Candidate | null) {
   await library.load();
   const stats = library.stats();
   // Sized off the MIRROR, not `stats.total`, which counts only tagged tracks.
@@ -710,9 +728,17 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
         strict: activeShow.filtersStrict,
       }
     : null;
-  const playlistPool = activeShow ? await resolveShowPlaylistPool(activeShow) : null;
   const playlistStrict = !!activeShow?.playlistStrict;
-  const excludedIds = activeShow ? await resolveExcludedPlaylistIds(activeShow) : null;
+  const strictAuthority = continuityEnabled() && playlistStrict;
+  const fixturePlaylists = poolFixture.getStore()?.strictPlaylists;
+  const anchor = strictAuthority ? fixturePlaylists?.anchor ?? await resolveShowPlaylistPoolDetailed(activeShow) : null;
+  const exclusion = strictAuthority ? fixturePlaylists?.exclusion ?? await resolveExcludedPlaylistIdsDetailed(activeShow) : null;
+  const playlistPool = anchor ? anchor.pool : activeShow ? await resolveShowPlaylistPool(activeShow) : null;
+  const excludedIds = exclusion ? exclusion.ids : activeShow ? await resolveExcludedPlaylistIds(activeShow) : null;
+  if (strictAuthority && (!playlistPool?.tracks.length || anchor?.resolved !== anchor?.requested || exclusion?.resolved !== exclusion?.requested)) {
+    queue.log('picker', 'continuity: strict playlist authority unavailable; no unanchored model selection');
+    return null;
+  }
   // Resolve once, before both capacity and candidate filtering.
   const strictGenreResolution = await resolveStrictGenres(showFilter);
   // Minimum track length (#1573). Must resolve BEFORE the no-repeat guard
@@ -745,14 +771,38 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     const key = artistRootKey({ artist: opts.avoidArtist });
     if (key) blockedArtists.add(key);
   }
-  const build = poolFixture.getStore()?.build ?? buildCandidates;
-  const { candidates: rawCandidates, sources, strictInfo, playlistInfo } = await build(ctx.dominantMood, recentIds, recentKeys, recentArtists, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, minTrackSec, noRepeat.exhaustive);
+  const fixtureBuild = poolFixture.getStore()?.build;
+  const strictContinuity = continuityEnabled() && playlistStrict && !!playlistPool?.tracks?.length && !fixtureBuild;
+  const build = fixtureBuild ?? buildCandidates;
+  const { candidates: rawCandidates, sources, strictInfo, playlistInfo } = strictContinuity && playlistPool
+    ? (() => {
+        // No source sampling or random cap before comparing the complete
+        // strict-playlist cohort. Preserve the Pool's existing lock and
+        // recency cascade; exclude blocked/queued IDs before that cascade.
+        const queued: Set<string> = typeof queue.queuedIds === 'function' ? queue.queuedIds() : new Set();
+        const tracks: Candidate[] = rejectBlocked(playlistPool.tracks)
+          .filter(t => t?.id && !queued.has(t.id) && t.id !== currentTrack?.id && !excludedIds?.has(t.id))
+          .map(t => ({ ...t, _source: 'show-playlist' }));
+        const locked = showFilter?.strict ? applyStrictLocks(tracks, {
+          genres: strictGenreResolution.genres, eras: showFilter.eras, moods: showFilter.moods,
+          energies: showFilter.energies, vocals: showFilter.vocals,
+        }, { starve: false, skipGenres: true }) : tracks;
+        const eligible = filterPickerCandidates(applyTrackFloor(locked, minTrackSec, { starve: false }), {
+          recentIds, recentKeys, recentArtists, recentAlbums, albumKeyOf: albumKeyFor,
+          hardRecentIds, hardRecentKeys, blockedArtists, maxPerArtist: Infinity, cap: Infinity,
+        });
+        return { candidates: eligible, sources: { 'show-playlist': tracks.length }, strictInfo: null,
+          playlistInfo: { names: playlistPool.names, matched: eligible.length, total: eligible.length } };
+      })()
+    : await build(ctx.dominantMood, recentIds, recentKeys, recentArtists, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, minTrackSec, noRepeat.exhaustive);
 
   // Excluded playlists: hard drop, no never-starve fallback.
   const eligibleCandidates = excludedIds
     ? rawCandidates.filter((t) => t?.id && !excludedIds.has(t.id))
     : rawCandidates;
-  const composed = opts.poolVnext
+  const composed = strictContinuity
+    ? await prepareContinuitySlate(eligibleCandidates, currentTrack, opts.directionEnergy ?? 'hold', opts.continuityTimeoutMs)
+    : opts.poolVnext
     ? await composePoolSelection(eligibleCandidates, opts.selection, opts.selectionAudit,
         trajectoryEnabled() ? { coverageAware: true, movementIntent: opts.movementIntent ?? null } : undefined)
     : eligibleCandidates;
@@ -762,7 +812,9 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   const directionRanking = process.env.SUBWAVE_MUSIC_DIRECTOR_V2 === '1'
     && (opts.directionEnergy || (trajectoryEnabled() && opts.trajectoryActive));
   let candidates: Candidate[] = composed;
-  if ((directionRanking && composed.length > 1) || (maximalV3 && composed.length > 0)) {
+  // Mandatory continuity already compared every offered candidate; never
+  // replace its ordering with legacy optional direction/novelty ranking.
+  if (!strictContinuity && ((directionRanking && composed.length > 1) || (maximalV3 && composed.length > 0))) {
     try {
       const reader = getEssentiaReader();
       if (reader?.lookupV2) {
@@ -948,6 +1000,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
           similarity: c._similarity != null ? Math.round(c._similarity * 100) / 100 : undefined,
           // Evidence was used to order the shortlist; do not discard it before
           // the final LLM sees the candidates and the intended-pair comparisons.
+          ...(c.continuity_evidence ? { continuity_evidence: c.continuity_evidence } : {}),
           ...(maximalV3 && c.musical_evidence ? { musical_evidence: c.musical_evidence } : {}),
           ...(maximalV3 && c.predecessor_comparison ? { predecessor_comparison: c.predecessor_comparison } : {}),
           ...(maximalV3 && c.musical_evidence_status ? { musical_evidence_status: c.musical_evidence_status } : {}),

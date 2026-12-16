@@ -3,6 +3,8 @@
 import { createConnection, createServer } from 'node:net';
 import { accessSync, chmodSync, constants, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { validLandscapeScopes } from './essentia-landscape.mjs';
 import { readIndex } from './essentia-index-reader.mjs';
 import { readMusicEvidence, searchMusicEvidence } from './music-evidence-index-v2-reader.mjs';
 
@@ -56,19 +58,48 @@ function publishReadiness() {
     renameSync(path, readyPath);
   } catch {}
 }
+// Only this new operation may use the larger request envelope. One worker at
+// a time protects the host and keeps ordinary Picker lookups responsive.
+let landscapeWorkerActive = false;
+function serveLandscape(socket, request) {
+  const marker = v2Readiness();
+  if (!marker || landscapeWorkerActive || !validLandscapeScopes(request.scopes) ||
+      Object.keys(request).some(k => !['version','op','scopes'].includes(k))) return socket.end('null\n');
+  landscapeWorkerActive = true;
+  let worker;
+  try { worker = new Worker(new URL('./essentia-landscape.mjs', import.meta.url), { workerData: {
+    operation:'essentiaLandscape', indexPath:indexV2Path, sourcePath, modelsHash:marker.models_sha256, scopes:request.scopes,
+  },resourceLimits:{maxOldGenerationSizeMb:256}}); } catch { landscapeWorkerActive=false; return socket.end('null\n'); }
+  let done=false;
+  const finish = value => {
+    if(done)return; done=true; clearTimeout(timer);
+    const encoded=JSON.stringify(value);
+    if(!socket.destroyed)socket.end((Buffer.byteLength(encoded)<=2*1024*1024?encoded:'null')+'\n');
+    void worker.terminate();
+  };
+  const timer=setTimeout(()=>finish(null),15000);
+  socket.setTimeout(16000,()=>finish(null));
+  socket.on('close',()=>finish(null));
+  worker.once('message',finish);worker.once('error',()=>finish(null));
+  worker.once('exit',()=>{landscapeWorkerActive=false;finish(null);});
+}
 const server = createServer(socket => {
   socket.setTimeout(2000, () => socket.destroy());
   let input = '';
+  socket.setEncoding('utf8');
   socket.on('error', () => {});
   socket.on('data', chunk => {
     input += chunk.toString('utf8');
-    if (Buffer.byteLength(input) > 32768) return socket.destroy();
+    const largeLandscape = input.startsWith('{"version":2,"op":"catalogueLandscape","scopes":');
+    if (Buffer.byteLength(input) > (largeLandscape ? 8 * 1024 * 1024 : 32768)) return socket.destroy();
     if (!input.includes('\n')) return;
     socket.pause();
     let result = null;
     let reportLimits = false;
     try {
       const request = JSON.parse(input.slice(0, input.indexOf('\n')));
+      if (request?.version===2 && request?.op==='catalogueLandscape') return serveLandscape(socket,request);
+      if (Buffer.byteLength(input)>32768) return socket.destroy();
       // The default two-second idle protection remains for v1 and profiles.
       // v2 joint-search may be intentionally longer than that legacy limit.
       // This is an idle timer, NOT a CPU/SQL execution deadline: synchronous

@@ -1,6 +1,9 @@
 // CLAP cosines are not comparable across moods, so labels are picked on a
 // per-mood z axis (#1362). Pure.
 
+import { HIGH_ENERGY_MOODS, LOW_ENERGY_MOODS, MIN_BASELINE_TRACKS } from './library-db/clap2-arousal-query.mjs';
+export { HIGH_ENERGY_MOODS, LOW_ENERGY_MOODS, MIN_BASELINE_TRACKS };
+
 // Bump when the derivation makes stored labels stale; rides the mood-state hash
 // beside the vocabulary hash, so a change relabels instead of re-scoring.
 export const CALIBRATION_VERSION = 2;
@@ -12,10 +15,6 @@ export interface MoodBaseline {
 }
 
 export type MoodBaselines = Record<string, MoodBaseline>;
-
-// Below this many scored tracks the distribution is noise; callers fall back
-// to raw selection.
-export const MIN_BASELINE_TRACKS = 200;
 
 // Guards the z divide; a near-degenerate mood would otherwise win every track.
 const MIN_SD = 1e-3;
@@ -111,16 +110,7 @@ export function selectAudioMoods(
     .map(([m]) => m);
 }
 
-// Two ends of an arousal axis, named from the shipped vocabulary
-// (settings/vocab.ts). Moods are operator-editable, so only names actually
-// present are used.
-export const HIGH_ENERGY_MOODS = [
-  'energetic', 'workout', 'driving', 'celebratory', 'festival',
-] as const;
-export const LOW_ENERGY_MOODS = [
-  'calm', 'reflective', 'spiritual', 'focus', 'night',
-] as const;
-
+// The shared named mood axes above are also used by CLAP2 descriptive evidence.
 const MIN_SIDE_MOODS = 2;
 
 // How far the arousal diff must clear zero (in sd) to overrule a propagated

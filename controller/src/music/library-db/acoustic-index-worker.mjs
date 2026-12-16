@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 import { statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { acousticGeneration } from './acoustic-generation.mjs';
 
 const LIMIT = 256 * 1024 * 1024;
 const MAX_IDS = 262;
@@ -48,7 +49,10 @@ function warm(path) {
       if (++metaRows % 64 === 0) fits();
     }
     const metadataDone = performance.now();
-    for (const row of database.prepare('SELECT id,embedding FROM track_audio_vectors').iterate()) {
+    // The old scorer's numeric policy is not calibrated for CLAP2. Keep
+    // metadata, but omit legacy acoustic similarity after the cutover.
+    const legacy = acousticGeneration(database).kind === 'legacy';
+    for (const row of legacy ? database.prepare('SELECT id,embedding FROM track_audio_vectors').iterate() : []) {
       const record = next.get(row.id);
       if (!record || record.vector || !validVector(row.embedding)) { invalidRows++; continue; }
       record.vector = Buffer.from(row.embedding);

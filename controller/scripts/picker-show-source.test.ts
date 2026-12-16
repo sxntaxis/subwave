@@ -13,6 +13,7 @@
 // zero" from "the show has no matching tracks".
 
 import assert from 'node:assert/strict';
+import { buildPickerContext, pickerScope } from '../src/llm/internal/tools/picker/scope.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -31,7 +32,6 @@ function test(name: string, fn: () => void) {
 const here = dirname(fileURLToPath(import.meta.url));
 const picker = readFileSync(resolve(here, '../src/music/picker.ts'), 'utf8');
 const scheduler = readFileSync(resolve(here, '../src/broadcast/scheduler.ts'), 'utf8');
-const scope = readFileSync(resolve(here, '../src/llm/internal/tools/picker/scope.ts'), 'utf8');
 
 // The single line that adds a named source to the pool.
 const addLine = (src: string, label: string): string => {
@@ -145,21 +145,22 @@ test('scheduler.ts keeps the cap on every discovery source', () => {
   }
 });
 
-test('scope.ts uncaps the agent tools under a playlistLock', () => {
-  // The agent path is the DEFAULT picker; collect() applies playlistLock as a
-  // hard intersection above this filter.
-  const m = scope.match(/^\s*maxPerArtist: opts\.maxPerArtist.*$/m);
-  assert.ok(m, 'no maxPerArtist default found in scope.ts collect()');
-  assert.ok(
-    /playlistLock\s*\?\s*Infinity/.test(m![0]),
-    `without this, showPlaylistTracks returns 3 of its cap of 12 on a single-artist show — the pool picker's bug on the default path:\n    ${m![0].trim()}`,
-  );
-  const lockAt = scope.indexOf('if (playlistLock) pool = pool.filter(');
-  assert.ok(lockAt > 0, 'no playlistLock intersection found in scope.ts');
-  assert.ok(
-    lockAt < scope.indexOf(m![0]),
-    'the playlistLock intersection must run BEFORE the cap is lifted, or the lift uncaps an unfiltered discovery pool',
-  );
+test('agent collection uncaps only after a strict playlist intersection', () => {
+  const tracks = Array.from({ length: 12 }, (_, i) => ({
+    id: `p${i}`, title: `Song ${i}`, artist: 'Same Artist', durationSec: 180,
+  }));
+  const off = { id: 'outside', title: 'Outside', artist: 'Other Artist', durationSec: 180 };
+  const pool = [off, ...tracks];
+  const collect = (playlistLock: Set<string> | null) =>
+    buildPickerContext(pickerScope({ playlistLock })).collect(pool, 20, { preserveRank: true });
+  const locked = collect(new Set(tracks.map(t => t.id)));
+  assert.deepEqual(locked.map(t => t.id), tracks.map(t => t.id),
+    'all twelve same-artist recordings must survive and the off-playlist recording must not');
+  const unlocked = collect(null);
+  assert.equal(unlocked.filter(t => t.id !== off.id).length, 3,
+    'without a strict playlist the default per-artist cap remains three');
+  assert.ok(unlocked.some(t => t.id === off.id), 'soft discovery retains other artists');
+  assert.deepEqual(collect(new Set(['missing'])), [], 'a strict empty intersection never leaks');
 });
 
 if (failures) {

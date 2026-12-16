@@ -6,6 +6,11 @@ import {
 import { compareMusicalEvidence } from '../../../../../music/musical-evidence-v2.js';
 import { lookupV2WithStatus } from '../../../../../music/essentia-evidence.js';
 import { definePickerTool } from '../defs.js';
+import { readClap2Activation } from '../../../../../music/clap2-active-binding.js';
+import { getDb, getDbNonce } from '../../../../../music/library-db.js';
+import { compareActiveClap2FinalistCohort } from '../../../../../music/clap2-finalist-runtime.js';
+import { bindCaptionContext, configuredCaptionBindings } from '../../../../../music/clap2-show-caption.js';
+import { discogsFinalistContext } from '../../../../../music/discogs-finalist.js';
 import { trajectoryEnabled } from '../../../../../music/trajectory-runtime.js';
 
 export default definePickerTool({
@@ -23,11 +28,11 @@ export default definePickerTool({
     const idsSchema = z.array(z.string().min(1).max(256)).min(2).max(uncapped ? 12 : 4);
     const familySchema = z.enum(['arousal', 'valence', 'danceability', 'voice', 'timbre', 'instrument', 'mood']);
     return tool({
-      description: uncapped
+      description: (uncapped
         ? 'Compare 2–12 previously discovered song IDs in explicitly paged groups of up to 4 (offset/pageSize). Return verified full labels and native sparse windows by default; use the next offset to examine remaining finalists. Missing data and partial coverage are not musical judgments.'
         : richEnabled
           ? 'Compare 2–4 already discovered song IDs. Optional detail=windows with selected families supplies sparse native samples for final-stage reasoning; no feature is a rule or calibrated probability.'
-          : 'Compare 2–4 song IDs already returned by discovery. Evidence is estimated and based on sparse sampled windows; continuity and contrast can both be useful.',
+          : 'Compare 2–4 song IDs already returned by discovery. Evidence is estimated and based on sparse sampled windows; prefer coherent local progression.') + (process.env.SUBWAVE_DISCOGS400_CONTEXT === '1' ? ' Discogs400 evidence, when available, includes estimated overall and five-window genre scores plus predecessor identity and directional finish-to-start similarity; use as complementary musical context, not hard rules.' : ''),
       inputSchema: uncapped
         ? z.object({ ids: idsSchema, offset: z.number().int().min(0).optional(),
           pageSize: z.number().int().min(1).max(4).optional(),
@@ -82,7 +87,7 @@ export default definePickerTool({
         }
         let used = 0;
         try {
-          const predecessorId = ctx.scope.selection?.predecessorId;
+          const predecessorId = ctx.scope.continuitySlate?.[0]?.continuity_evidence?.predecessorId ?? ctx.scope.selection?.predecessorId;
           const lookup = predecessorId && !pageIds.includes(predecessorId) ? [...pageIds, predecessorId] : pageIds;
           const lookupResult = uncapped ? await lookupV2WithStatus(ctx.essentia, lookup)
             : null;
@@ -140,6 +145,41 @@ export default definePickerTool({
               ? richResult : uncapped ? { ...baseResult, detail: 'physical_transport_limit',
                 note: 'Request fewer IDs on this page or fewer feature families to obtain windows.' }
                 : { ...baseResult, detail: 'summary_budget_fallback' };
+          }
+          // The existing verified predecessor comes from the autonomous picker.
+          // This does not widen the page, change rankings or spend request-path evidence.
+          // When CLAP2 has not been explicitly activated this returns null.
+          if (ctx.scope.essentiaDiscovery === true && pageIds.length <= 4) {
+            const show = ctx.scope.captionShow;
+            const db = getDb();
+            const bound = show && ctx.scope.playlistLock && db && readClap2Activation(db,getDbNonce())
+              ? await configuredCaptionBindings() : null;
+            const caption = bound && show && ctx.scope.playlistLock
+              ? bindCaptionContext(bound,show,show.rawIds,ctx.scope.playlistLock) : null;
+            const temporal = await compareActiveClap2FinalistCohort(ids, pageIds, predecessorId, ctx.scope.selection?.recentAiredIds ?? [], () => {
+              const db = getDb();
+              return db ? readClap2Activation(db, getDbNonce()) : null;
+            }, undefined, caption);
+            if (temporal) {
+              const enriched = { ...result, clap2_temporal: temporal };
+              if (Buffer.byteLength(JSON.stringify(enriched)) <= reservation.bytes) result = enriched;
+              else if (temporal.show_caption_affinity) {
+                // Optional caption evidence must not crowd out existing temporal evidence.
+                const { show_caption_affinity: _caption, ...withoutCaption } = temporal;
+                const reduced = { ...result, clap2_temporal: withoutCaption };
+                if (Buffer.byteLength(JSON.stringify(reduced)) <= reservation.bytes) result = reduced;
+              }
+            }
+          }
+          // Optional additive genre evidence; never displace existing feature families.
+          if (process.env.SUBWAVE_DISCOGS400_CONTEXT === '1') {
+            try {
+              const genre = await discogsFinalistContext(pageIds, predecessorId);
+              if (genre) {
+                const enriched = { ...result, discogs400: genre };
+                if (Buffer.byteLength(JSON.stringify(enriched)) <= reservation.bytes) result = enriched;
+              }
+            } catch { /* Existing evidence and selection remain authoritative. */ }
           }
           used = Buffer.byteLength(JSON.stringify(result));
           if (used > reservation.bytes) {

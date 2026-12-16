@@ -44,3 +44,12 @@ test('candidate projection carries the derived era-trust verdict', () => {
   assert.equal(trackEraYear(row), null,
     'a derived anthology must not regain its reissue year in the show diagnostic');
 });
+
+
+test('lean projection carries repertoire metadata and exact blocklist identities', () => {
+  db.requireDb().prepare(`INSERT INTO tracks (id,title,artist,album,artist_id,album_id,lastfm_tags,bpm,musical_key,loudness_lufs,duration_sec)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run('landscape','Song','Credit','Album','artist-id','album-id',JSON.stringify(['dreamy']),123,'8A',-15,240);
+  const row = db.candidateFilterTracks().find(r=>r.id==='landscape')!;
+  assert.deepEqual([row.album,row.artistId,row.albumId,row.lastfmTags,row.bpm,row.musicalKey,row.loudnessLufs,row.durationSec],
+    ['Album','artist-id','album-id',['dreamy'],123,'8A',-15,240]);
+});

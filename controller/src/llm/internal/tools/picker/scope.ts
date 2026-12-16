@@ -8,12 +8,12 @@
 // while the pool picker still honours it (#1300 FR 13, vocalLock). Adding a lock
 // means adding a field here; do not reintroduce a per-field hand-off.
 
+import type { JourneyWaypoint } from '../../../../music/journey-binding.js';
 import * as library from '../../../../music/library.js';
-import * as blocklist from '../../../../music/blocklist.js';
 import * as embeddings from '../../../../music/embeddings.js';
 import { artistKey, filterPickerCandidates } from '../../../../music/recency.js';
-import { applyStrictLocks, type VocalMode } from '../../../../music/show-filter.js';
-import { applyTrackFloor } from '../../../../music/track-floor.js';
+import type { VocalMode } from '../../../../music/show-filter.js';
+import { restrictPickerCatalogue, readPickerEvidenceCohort } from './catalogue-cohort.js';
 import { freshnessBiasedOrder } from '../../../../music/airing.js';
 import { SEED_NOT_A_PICK_CLAUSE } from '../../../../util/pick-seed.js';
 import { slim } from './slim.js';
@@ -59,8 +59,13 @@ export interface PickerScope {
   // autonomous picks. Required meaning must not degrade into genre proxies;
   // supporting meaning may coexist with acoustic or mood selection.
   lyricTheme?: { topic: string; mode: 'required' | 'supporting'; candidates: LyricThemeCandidate[] } | null;
+  // Controller-prepared, ranked strict-playlist slate. Only this slate may
+  // supply selection IDs during this run; no optional discovery bypass.
+  continuitySlate?: readonly any[];
   // Set only by the autonomous track picker; requests remain isolated.
   essentiaDiscovery?: boolean;
+  // Private autonomous show snapshot; not a new eligibility rule.
+  captionShow?: { id: string; playlistIds: readonly string[]; playlistStrict: boolean; rawIds: ReadonlySet<string> };
   // Bounded soft musical trajectory on already eligible discovery candidates.
   directionEnergy?: EnergyDirection | null;
   trajectoryActive?: boolean;
@@ -129,7 +134,7 @@ export interface PickerScope {
   // The active sonic journey's waypoint vector. When present the
   // tracksTowardJourney tool is registered closing over it, so the agent sees
   // only the tracks near it.
-  audioWaypoint: number[] | null;
+  audioWaypoint: JourneyWaypoint | null;
   // Request path only: registers identifyRequestedTrack. No-op unless a
   // web-search provider is ready. Never set on the per-track picker.
   resolveReferences: boolean;
@@ -228,39 +233,11 @@ export function buildPickerContext(
   // neighbours out instead of thinning toward empty.
   const knnExclude: Set<string> = new Set([...recentIds, ...hardRecentIds]);
 
-  // Shared hard-show policy. Order-sensitive variety and `seen` registration
-  // remain in collect/collectSelection, not in this pure restriction stage.
-  const restrict = (list: any[]) => {
-    let pool = applyStrictLocks(list, {
-      genres: genreLock, eras: eraLock, moods: moodLock, energies: energyLock, vocals: vocalLock,
-    }, { starve: true });
-    pool = applyTrackFloor(pool, minTrackSec, { starve: true });
-    if (playlistLock) pool = pool.filter((s: any) => s?.id && playlistLock.has(s.id));
-    if (excludedIds) pool = pool.filter((s: any) => s?.id && !excludedIds.has(s.id));
-    return pool;
-  };
-
+  const restrict = (list: any[]) => restrictPickerCatalogue(list, scope);
   const eligibleEvidenceIds: PickerContext['eligibleEvidenceIds'] = async deadlineMs => {
-    if (!scope.essentiaDiscovery || performance.now() >= deadlineMs) return { status: 'incomplete' };
-    await library.load();
-    if (performance.now() >= deadlineMs) return { status: 'incomplete' };
-    // No source-tool top-N or random sampling is used to derive the cohort.
-    const ids = playlistLock ? [...playlistLock] : library.candidateFilterTracks().map(track => track.id);
-    const tracks: any[] = [];
-    for (let offset = 0; offset < ids.length; offset += 64) {
-      if (performance.now() >= deadlineMs) return { status: 'incomplete' };
-      for (const id of ids.slice(offset, offset + 64)) {
-        const track = library.slimById(id);
-        if (track) tracks.push(track);
-      }
-      await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    if (performance.now() >= deadlineMs) return { status: 'incomplete' };
-    const eligible = filterPickerCandidates(restrict(blocklist.rejectBlocked(tracks)), {
-      recentIds, recentKeys, hardRecentIds, hardRecentKeys, seenIds: new Set(seen.keys()),
-      maxPerArtist: Infinity, cap: Infinity,
-    });
-    return { status: 'complete', ids: eligible.map(track => track.id) };
+    if (!scope.essentiaDiscovery) return { status: 'incomplete' };
+    const result=await readPickerEvidenceCohort(scope,()=>new Set(seen.keys()),deadlineMs,false);
+    return result.status==='complete' ? {status:'complete',ids:result.eligible.map(t=>t.id)} : result;
   };
 
   // Filter recents, slim, and record into `seen` so the picker can resolve the

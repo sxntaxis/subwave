@@ -16,6 +16,7 @@ export interface EssentiaReader {
   searchJoint?(request: { preferences: JointEvidencePreference[]; requiredFamilies?: string[];
     eligibleIds?: string[] | null; limit?: number;
     offset?: number; revision?: string }): Promise<JointEvidenceResult | null>;
+  catalogueLandscape?(scopes: EssentiaCatalogueScopes): Promise<EssentiaCatalogueLandscape | null>;
   lookupV2?(ids: readonly string[]): Promise<Map<string, MusicEvidenceV2> | null>;
   /** Opt-in v2.2 diagnostic lookup. Legacy clients retain null fail-open. */
   lookupV2Result?(ids: readonly string[]): Promise<MusicEvidenceLookupResult>;
@@ -34,6 +35,18 @@ export async function lookupV2WithStatus(reader: EssentiaReader, ids: readonly s
   if (reader.lookupV2Result) return reader.lookupV2Result(ids);
   const rows = await reader.lookupV2?.(ids);
   return rows ? { status: 'ok', rows } : { status: 'unavailable', reason: 'unknown' };
+}
+
+export type EssentiaCatalogueScopes = Partial<Record<'configured'|'currentDiscovery'|'hardPolicyCeiling'|'upcoming', readonly string[]>>;
+export interface EssentiaCatalogueLandscape {
+  status: 'indexed_observation'; modelsHash: string; indexCursor: string;
+  scopes: Partial<Record<keyof EssentiaCatalogueScopes, { recordings: number; source_matched_indexed: number;
+    with_valid_scores: number; missing_or_unmatched: number; metrics: Record<string, unknown>; joint: unknown[] }>>;
+  note: string;
+}
+export async function readEssentiaCatalogueLandscape(reader: EssentiaReader | null, scopes: EssentiaCatalogueScopes) {
+  if (!reader?.catalogueLandscape || !Object.keys(scopes).length) return null;
+  try { return await reader.catalogueLandscape(scopes); } catch { return null; }
 }
 
 export interface JointEvidencePreference {
@@ -114,10 +127,10 @@ export function lookupMusicEvidenceSocket(path: string, ids: readonly string[]):
   });
 }
 
-function queryV2Socket(path: string, request: object, timeoutMs = 1000): Promise<unknown | null> {
+function queryV2Socket(path: string, request: object, timeoutMs = 1000, maxRequestBytes = 32768): Promise<unknown | null> {
   if (inFlight >= 2) return Promise.resolve(null);
   const message = JSON.stringify(request) + '\n';
-  if (Buffer.byteLength(message) > 32768) return Promise.resolve(null);
+  if (Buffer.byteLength(message) > maxRequestBytes) return Promise.resolve(null);
   inFlight++;
   return new Promise(resolve => {
     let done = false;
@@ -318,7 +331,22 @@ export function createSocketEssentiaReader(path: string): EssentiaReader {
       });
     });
   };
-  return { ...readerFromQuery(query), searchJoint: request => searchJointSocket(path, request),
+  return { ...readerFromQuery(query), catalogueLandscape: async scopes => {
+    const value = await queryV2Socket(path, { version:2, op:'catalogueLandscape', scopes }, 16000, 8*1024*1024);
+    if (!value || typeof value !== 'object') return null;
+    const result = value as EssentiaCatalogueLandscape;
+    if (result.status !== 'indexed_observation' || !/^[a-f0-9]{64}$/.test(result.modelsHash) ||
+      !/^\d+$/.test(result.indexCursor) || !result.scopes || typeof result.note !== 'string' ||
+      Object.keys(result.scopes).length !== Object.keys(scopes).length) return null;
+    for (const [key, ids] of Object.entries(scopes)) {
+      const row = result.scopes[key as keyof EssentiaCatalogueScopes];
+      if (!row || row.recordings !== ids.length || !Number.isInteger(row.source_matched_indexed) ||
+        row.source_matched_indexed < 0 || row.source_matched_indexed > row.recordings ||
+        !Number.isInteger(row.with_valid_scores) || row.with_valid_scores < 0 || row.with_valid_scores > row.source_matched_indexed ||
+        row.missing_or_unmatched !== row.recordings-row.source_matched_indexed || !row.metrics || !Array.isArray(row.joint)) return null;
+    }
+    return result;
+  }, searchJoint: request => searchJointSocket(path, request),
     lookupV2: ids => lookupMusicEvidenceSocket(path, ids),
     lookupV2Result: ids => lookupMusicEvidenceSocketResult(path, ids) };
 }

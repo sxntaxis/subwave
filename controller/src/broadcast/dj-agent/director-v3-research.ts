@@ -13,7 +13,7 @@ export function approvedCulturalFeed(raw: string | undefined): string | null {
     const url = new URL(raw);
     const host = url.hostname.toLowerCase();
     if (url.protocol !== 'https:' || url.username || url.password || url.port && url.port !== '443'
-      || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')
+      || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.invalid')
       || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return null;
     return url.toString();
   } catch { return null; }

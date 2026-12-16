@@ -7,7 +7,7 @@ const EXCLUDE_WIDEN_K_FACTOR = 3;
  * @param {Buffer} buf
  * @param {number} k
  * @param {string|null} excludeId
- * @param {'track_vectors'|'track_audio_vectors'} table
+ * @param {'track_vectors'|'track_audio_vectors'|'clap2_identity_vectors'} table
  * @param {ReadonlySet<string>|null|undefined} excludeIds
  * @returns {Array<{id: string, similarity: number}>}
  */

@@ -30,8 +30,8 @@ type CorpusRow = {
   semantic_input_sha256: string;
 };
 
-const corpusPath = process.env.V121_CORPUS_FULL || '/mnt/Tokyo/Lab/tmp/sxntax/opencode/v121-onecall-work/V121-240-F-CORPUS-FULL.jsonl';
-const resultsPath = process.env.V121_RESULTS_PATH || '/mnt/Tokyo/Lab/tmp/sxntax/opencode/v121-onecall-work/V121-ONECALL-RESULTS.jsonl';
+const corpusPath = process.env.V121_CORPUS_FULL || '/checkpoint-data/V121-240-F-CORPUS-FULL.jsonl';
+const resultsPath = process.env.V121_RESULTS_PATH || '/checkpoint-data/V121-ONECALL-RESULTS.jsonl';
 const concurrency = 4;
 const expectedRows = Number(process.env.V121_EXPECTED_ROWS || 240);
 

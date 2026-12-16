@@ -9,6 +9,14 @@ import { openingKeyFrom, endingKeyFrom } from './mix.js';
 import { DEEP_CUT_DAYS, EMPTY_AIRED_INDEX, type AiredIndex } from './airing.js';
 import { trackKey, type CandidateLike } from './recency.js';
 import { isInstrumental } from './lyric-vocal.js';
+import { searchKnnAsync, closeVectorSearch } from './library-db/vector-search.js';
+import { getDb, getDbNonce } from './library-db/handle.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { readClap2Activation } from './clap2-active-binding.js';
+import { searchClap2Sound, queryClap2Knn } from './clap2-sound-search.js';
+import { journeyBinding, searchJourneyWaypoint, type JourneyWaypoint } from './journey-binding.js';
+import { clap2EncoderOptions, getClap2RuntimeEncoder, closeClap2RuntimeEncoder } from './clap2-runtime-encoder.js';
+import * as analyzer from './analyzer.js';
 
 let loaded = false;
 
@@ -19,11 +27,16 @@ export async function load() {
   // populated index on boot (#319). resolveEmbeddingDim() is only the fallback
   // for a never-tagged DB; a deliberate model swap goes via --reseed.
   await db.open({ embeddingDim: resolveEmbeddingDim(), adoptStoredDim: true });
+  await db.warmStats().catch(error => {
+    console.warn(`[library] initial stats worker failed; counts will retry in the background: ${error.message}`);
+  });
   loaded = true;
 }
 
 // Re-open after a backup restore swaps library.db underneath us.
 export async function reload() {
+  closeVectorSearch();
+  closeClap2RuntimeEncoder();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -32,6 +45,8 @@ export async function reload() {
 
 // Admin "Reset": unlike reload(), this deletes the file first.
 export async function reset() {
+  closeVectorSearch();
+  closeClap2RuntimeEncoder();
   loaded = false;
   invalidateAiredIndex();
   await db.reset();
@@ -54,6 +69,8 @@ export function checkpoint(): void {
 }
 
 export function shutdown(): void {
+  closeVectorSearch();
+  closeClap2RuntimeEncoder();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -379,6 +396,79 @@ export function tracksLikeThisAudio(seed: string, k: number, opts: db.KnnOpts = 
   return blocklist.rejectBlocked(out);
 }
 
+function hydrateKnn(hits: db.KnnHit[]): any[] {
+  const tracks = hits.flatMap(hit => {
+    const row = db.getTrack(hit.id);
+    return row ? [{ ...slimTrack(row), _similarity: hit.similarity }] : [];
+  });
+  return blocklist.rejectBlocked(tracks);
+}
+
+async function similarTracksAsync(seed: string, k: number, opts: db.KnnOpts, table: 'track_vectors' | 'track_audio_vectors'): Promise<any[]> {
+  if (!loaded || !seed) return [];
+  let hits = await searchKnnAsync(table, seed, k, opts);
+  if (!hits.length) {
+    for (const row of db.filter({ q: seed, limit: 8 }).rows) {
+      if (row.id === seed) continue;
+      hits = await searchKnnAsync(table, row.id, k, opts);
+      if (hits.length) break;
+    }
+  }
+  return hydrateKnn(hits);
+}
+
+export const tracksLikeThisAsync = (seed: string, k: number, opts: db.KnnOpts = {}) => similarTracksAsync(seed, k, opts, 'track_vectors');
+export const tracksLikeThisAudioAsync = (seed: string, k: number, opts: db.KnnOpts = {}) => similarTracksAsync(seed, k, opts, 'track_audio_vectors');
+
+export async function tracksByAudioVectorAsync(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded) return [];
+  return hydrateKnn(await searchKnnAsync('track_audio_vectors', vec, k, opts));
+}
+
+// Only generation-bound waypoints can use the new acoustic space. Raw vectors
+// in the legacy API remain legacy-only (including older text encoder replies).
+export async function tracksByJourneyWaypointAsync(waypoint: JourneyWaypoint, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded) return [];
+  const current = () => { const d = getDb(); return d ? journeyBinding(acousticGeneration(d), getDbNonce()) : null; };
+  return searchJourneyWaypoint(waypoint, current, async w => {
+    if (w.binding.kind === 'legacy') return tracksByAudioVectorAsync(Array.from(w.values), k, opts);
+    const d = getDb();
+    const binding = d ? readClap2Activation(d, getDbNonce()) : null;
+    if (!binding || binding.activationToken !== w.binding.token || getDbNonce() !== w.binding.nonce) return [];
+    const hits = await queryClap2Knn(binding, { generation: binding.generation, values: new Float32Array(w.values) }, k,
+      opts.excludeIds ?? new Set(), 20_000);
+    return hits ? hydrateKnn(hits) : [];
+  });
+}
+
+// Existing sound-search callers use one paired encoder/index path. The legacy
+// branch is unchanged until a coordinated, explicit generation activation.
+export function soundSearchAvailable(): boolean {
+  const handle = getDb();
+  if (!handle) return analyzer.textEmbeddingAvailable() !== false;
+  const active = acousticGeneration(handle);
+  return active.kind === 'legacy' ? analyzer.textEmbeddingAvailable() !== false
+    : active.kind === 'clap2' && !!clap2EncoderOptions(process.env);
+}
+export async function tracksBySoundAsync(query: string, k: number, opts: db.KnnOpts = {}): Promise<any[] | null> {
+  if (!loaded) return null;
+  const handle = getDb();
+  if (!handle) return null;
+  const active = acousticGeneration(handle);
+  if (active.kind === 'legacy') {
+    const nonce = getDbNonce();
+    const vecs = await analyzer.embedTexts([query.trim()], { timeoutMs: 20_000 });
+    if (!vecs?.[0] || getDbNonce() !== nonce || getDb() !== handle || acousticGeneration(handle).kind !== 'legacy') return null;
+    return tracksByAudioVectorAsync(vecs[0], k, opts);
+  }
+  if (active.kind !== 'clap2') return null;
+  const encoder = getClap2RuntimeEncoder();
+  if (!encoder) return null;
+  const result = await searchClap2Sound({ encoder, query, k, exclude: opts.excludeIds ?? undefined, timeoutMs: 20_000,
+    binding: () => { const current = getDb(); return current ? readClap2Activation(current, getDbNonce()) : null; } });
+  return result.status === 'available' ? hydrateKnn(result.hits) : null;
+}
+
 // The task-prefix mode the text-embedding index was built in — query embeds
 // must match it (embeddings.embedQueryText). 'plain' when the DB isn't loaded
 // or the meta predates mode tracking (legacy indexes were embedded bare).
@@ -388,8 +478,7 @@ export function embeddingIndexTextMode(): 'plain' | 'prefixed' {
 }
 
 // KNN against an externally-computed query vector (lyric-search free text).
-export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): any[] {
-  if (!loaded) return [];
+function textVectorFits(vec: number[] | Float32Array): boolean {
   // On embedding model drift the query vector stops matching the index dim and
   // knnByVector throws sqlite-vec's raw error at the DJ agent. Degrade to an
   // empty result instead.
@@ -401,8 +490,18 @@ export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db
         `is ${meta.dim}-d (model: ${meta.model}). The embedding model changed — ` +
         `re-embed the library or pin settings.embedding back to the index's model.`,
     );
-    return [];
+    return false;
   }
+  return true;
+}
+
+export async function tracksByVectorAsync(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded || !textVectorFits(vec)) return [];
+  return hydrateKnn(await searchKnnAsync('track_vectors', vec, k, opts));
+}
+
+export function tracksByVector(vec: number[] | Float32Array, k: number, opts: db.KnnOpts = {}): any[] {
+  if (!loaded || !textVectorFits(vec)) return [];
   const hits = db.knnByVector(vec, k, opts);
   const out: any[] = [];
   for (const hit of hits) {
@@ -493,6 +592,13 @@ export function artistPlayStatsFor(artist: string | null | undefined): db.Artist
   return artistPlayStats().get(artist.toLowerCase().trim()) ?? null;
 }
 
+// Read the already-warmed snapshot without running a SQLite refresh. Used by
+// the asynchronous experimental collector so scoring never adds a DB read on
+// the event loop; stale/absent history is only a soft freshness signal.
+export function cachedLastAiredInfo(): AiredIndex {
+  return loaded ? airedIndexCache?.val ?? EMPTY_AIRED_INDEX : EMPTY_AIRED_INDEX;
+}
+
 export function lastAiredInfo(): AiredIndex {
   if (!loaded) return EMPTY_AIRED_INDEX;
   if (airedIndexCache && Date.now() - airedIndexCache.at < AIRED_INDEX_TTL_MS) {
@@ -530,7 +636,7 @@ export function stats() {
   if (!loaded) {
     return { total: 0, mirrorTotal: 0, distinctArtists: 0, byMood: {}, byEnergy: {}, byGenre: {}, updatedAt: null, embeddingMeta: null };
   }
-  const s = db.stats();
+  const s = db.stats({ backgroundOnly: true });
   return {
     total: s.total,
     // Every row, tagged or not — NOT `total`, which counts only what the

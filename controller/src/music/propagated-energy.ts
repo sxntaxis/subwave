@@ -3,6 +3,7 @@
 // it where the audio is DECISIVE (audioEnergy returns null for the ambiguous
 // middle). Moods are not corrected the same way: a mood is editorial.
 
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
 import * as db from './library-db.js';
 import { audioEnergy, computeBaselines, prunedBaselines } from './audio-calibration.js';
 import { makeEventLogger } from './tagger-progress.js';
@@ -22,6 +23,9 @@ export interface PropagatedEnergyStats {
 export function runPropagatedEnergyPass(): PropagatedEnergyStats {
   const empty = { scope: 0, corrected: 0, agreed: 0, undecided: 0 };
 
+  // Existing thresholds were not qualified for CLAP2; historical propagated
+  // energy has no pre-correction provenance. Do not overwrite it here.
+  if (acousticGeneration(db.requireDb()).kind !== 'legacy') return { ...empty, skipped: 'CLAP2 energy correction not qualified' };
   const rows = db.propagatedTracksWithAudioScores();
   if (rows.length === 0) {
     return { ...empty, skipped: 'no propagated tracks with audio scores' };

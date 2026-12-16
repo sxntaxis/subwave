@@ -1,9 +1,10 @@
 // Per-track reads and writes: metadata, tags, enrichment, analysis and vectors.
 // The write path every ingest pass (tagger, analyzer, enricher) goes through.
 
+import { acousticGeneration } from './acoustic-generation.mjs';
 import { ANALYSIS_VERSION, AUDIO_EMBEDDING_DIM, SQL_HAS_MOODS, TAGGER_VERSION, getEmbeddingDim, requireDb } from './handle.js';
 import type { TagWrite, TrackEnrichment, TrackKeyRange, TrackMeta, TrackOutro, TrackPaceSpan, TrackRecord, TrackRow, TrackSection } from './types.js';
-import { normaliseYear, rowToTrack, safeParseArray } from './rows.js';
+import { normaliseYear, rowToTrack, safeParseArray, parsePaceSpans } from './rows.js';
 import { runDdl } from './schema.js';
 import { resolveEraYear } from '../era-year.js';
 
@@ -12,6 +13,26 @@ export function getTrack(id: string): TrackRecord | null {
     .prepare(`SELECT * FROM tracks WHERE id = ?`)
     .get(id) as TrackRow | undefined;
   return row ? rowToTrack(row) : null;
+}
+
+/** Private, bounded verified-airplay metadata read. Scalar fields plus only
+ * the already-existing pace curve; no structure/vocals/beats/lyrics/windows. */
+export function getVerifiedAirplayTrackLite(id: string) {
+  const row = requireDb().prepare(`SELECT title, artist, genres, genre, moods, energy, year, original_year, is_compilation, era_untrusted, bpm, musical_key, pace_json FROM tracks WHERE id = ?`)
+    .get(id) as Pick<TrackRow, 'title' | 'artist' | 'genres' | 'genre' | 'moods' | 'energy' | 'year' | 'original_year' | 'is_compilation' | 'era_untrusted' | 'bpm' | 'musical_key' | 'pace_json'> | undefined;
+  if (!row) return null;
+  const pace = row.pace_json ? parsePaceSpans(row.pace_json) : null;
+  const values = pace?.map(p => p.value).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1) ?? [];
+  return {
+    title: row.title, artist: row.artist,
+    genres: row.genres ? safeParseArray(row.genres) : [], genre: row.genre,
+    moods: row.moods ? safeParseArray(row.moods) : [], energy: row.energy,
+    year: row.year, originalYear: row.original_year,
+    isCompilation: row.is_compilation == null ? null : !!row.is_compilation,
+    yearUntrusted: row.is_compilation === 1 || row.era_untrusted === 1,
+    bpm: row.bpm, musicalKey: row.musical_key,
+    paceMean: values.length ? Math.round(values.reduce((a,b) => a + b, 0) / values.length * 1000) / 1000 : null,
+  };
 }
 
 export interface TrackLite {
@@ -141,14 +162,12 @@ function markTextVectorDirtyIfEraChanged(id: string, before: StoredEra | null): 
     .run(id);
 }
 
-// Existing vectors whose era-bearing source text changed. They remain in the
-// KNN index until phaseEmbed successfully replaces them.
+// Dirty text documents include withdrawn acoustic vectors. They must be
+// rebuilt even if no vector currently exists or the track is untagged.
 export function textVectorDirtyIds(): string[] {
   return (requireDb()
     .prepare(
-      `SELECT t.id FROM tracks t
-        JOIN track_vectors v ON v.id = t.id
-        WHERE t.text_vector_dirty = 1`,
+      `SELECT t.id FROM tracks t WHERE t.text_vector_dirty = 1`,
     )
     .all() as Array<{ id: string }>).map(r => r.id);
 }
@@ -287,7 +306,10 @@ export function setManualOriginalYear(id: string, year: number | null): void {
 export function upsertTrackEnrichment(id: string, enrich: TrackEnrichment): void {
   requireDb()
     .prepare(
-      `UPDATE tracks SET lastfm_tags = ?, lyric_excerpt = ?, enriched_at = ? WHERE id = ?`,
+      // Navidrome misses and transport failures resolve to NULL. They must not
+      // erase lyrics already hydrated by the dedicated lyrics-only backfill.
+      // A genuine non-NULL re-enrichment still replaces lyrics as before.
+      `UPDATE tracks SET lastfm_tags = ?, lyric_excerpt = COALESCE(?, lyric_excerpt), enriched_at = ? WHERE id = ?`,
     )
     .run(
       enrich.lastfmTags ? JSON.stringify(enrich.lastfmTags) : null,
@@ -464,6 +486,21 @@ export function needsAnalysisIds(limit?: number): string[] {
   return rows.map(r => r.id);
 }
 
+// Restrict the resumable analysis scope to a caller-selected cohort without
+// reprocessing tracks that already carry the current analysis version.
+export function needsAnalysisIdsInScope(ids: readonly string[]): string[] {
+  if (ids.length === 0) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = requireDb().prepare(
+    `SELECT id FROM tracks
+       WHERE id IN (${placeholders})
+         AND (analysis_version IS NULL OR analysis_version < ?)
+         AND ${analysisFailureExclusion()}
+       ORDER BY id`,
+  ).all(...ids, ANALYSIS_VERSION) as Array<{ id: string }>;
+  return rows.map(r => r.id);
+}
+
 // Stamp a failed attempt; `error` is trimmed for the admin panel.
 export function recordAnalysisFailure(id: string, error: string): void {
   requireDb()
@@ -541,22 +578,27 @@ export function analysisFailures(limit = 200): AnalysisFailureRow[] {
 // stamps, or the whole library re-separates when the cache is next enabled.
 export function clearAnalysis(opts: { keepVocal?: boolean; clearStems?: boolean } = {}): void {
   const d = requireDb();
-  const vocalCol = opts.keepVocal ? '' : ' vocal_ranges_json = NULL,';
-  const stemsCol = opts.clearStems ? ' stems_at = NULL,' : '';
-  d.prepare(
-    `UPDATE tracks SET bpm = NULL, musical_key = NULL, intro_ms = NULL,
-      analysis_confidence = NULL, loudness_lufs = NULL, peak_db = NULL,
-      structure_json = NULL, pace_json = NULL, beats_json = NULL, bars_json = NULL,
-      key_ranges_json = NULL, outro_json = NULL,
-      lead_silence_ms = NULL, tail_silence_ms = NULL, tail_start_ms = NULL,${vocalCol}${stemsCol} analysis_version = NULL,
-      audio_moods = NULL, audio_mood_scores_json = NULL,
-      -- The failure history goes with the analysis it describes, or the tracks
-      -- most in need of a retry would be the only ones skipped.
-      analyze_error = NULL, analyze_failed_at = NULL, analyze_fail_count = NULL`,
-  ).run();
-  // CLAP vectors are written in the same pass, and the audio moods cleared
-  // above are derived from them.
-  d.prepare('DELETE FROM track_audio_vectors').run();
+  d.transaction(() => {
+    // Active CLAP2 re-analysis requires the generation-aware analyzer path.
+    // Refuse the old destructive clear until that coordinated path is installed.
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy analysis reset unavailable outside legacy acoustic generation');
+    const vocalCol = opts.keepVocal ? '' : ' vocal_ranges_json = NULL,';
+    const stemsCol = opts.clearStems ? ' stems_at = NULL,' : '';
+    d.prepare(
+      `UPDATE tracks SET bpm = NULL, musical_key = NULL, intro_ms = NULL,
+        analysis_confidence = NULL, loudness_lufs = NULL, peak_db = NULL,
+        structure_json = NULL, pace_json = NULL, beats_json = NULL, bars_json = NULL,
+        key_ranges_json = NULL, outro_json = NULL,
+        lead_silence_ms = NULL, tail_silence_ms = NULL, tail_start_ms = NULL,${vocalCol}${stemsCol} analysis_version = NULL,
+        audio_moods = NULL, audio_mood_scores_json = NULL,
+        -- The failure history goes with the analysis it describes, or the tracks
+        -- most in need of a retry would be the only ones skipped.
+        analyze_error = NULL, analyze_failed_at = NULL, analyze_fail_count = NULL`,
+    ).run();
+    // CLAP vectors are written in the same pass, and the audio moods cleared
+    // above are derived from them.
+    d.prepare('DELETE FROM track_audio_vectors').run();
+  }).immediate();
 }
 
 export function upsertTrackVector(
@@ -620,6 +662,9 @@ export function upsertTrackAudioVector(id: string, vector: number[] | Float32Arr
     vector instanceof Float32Array ? vector.buffer : new Float32Array(vector).buffer,
   );
   const d = requireDb();
-  d.prepare(`DELETE FROM track_audio_vectors WHERE id = ?`).run(id);
-  d.prepare(`INSERT INTO track_audio_vectors (id, embedding) VALUES (?, ?)`).run(id, buf);
+  d.transaction(() => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy acoustic writer is inactive');
+    d.prepare(`DELETE FROM track_audio_vectors WHERE id = ?`).run(id);
+    d.prepare(`INSERT INTO track_audio_vectors (id, embedding) VALUES (?, ?)`).run(id, buf);
+  }).immediate();
 }

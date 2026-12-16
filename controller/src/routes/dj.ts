@@ -7,6 +7,9 @@ import { requireAdmin } from '../middleware/auth.js';
 import * as blocklist from '../music/blocklist.js';
 import { zipUpload } from '../middleware/upload.js';
 import { queue } from '../broadcast/queue.js';
+import { musicDirection, musicalDirectionEnabled, musicalDirectorV2Enabled, directorV3Enabled } from '../broadcast/dj-agent/music-direction.js';
+import { trajectoryEnabled, cachedTrajectory, trajectoryObservationV3 } from '../music/trajectory-runtime.js';
+import { incomingShowPhase } from '../broadcast/dj-agent/show-phase.js';
 import * as dj from '../llm/dj.js';
 import * as subsonic from '../music/subsonic.js';
 import * as library from '../music/library.js';
@@ -39,6 +42,8 @@ import { nextShowBoundaryMs } from '../broadcast/show-boundary.js';
 import { planBlock, blockLabel, blockPlayableSec, type BlockSong } from '../broadcast/block-queue.js';
 import {
   queueBlockSchema,
+  musicSteerSchema,
+  type MusicSteerBody,
   QUEUE_BLOCK_ARTIST_LIMIT_DEFAULT,
   QUEUE_BLOCK_MAX_TRACKS,
   type QueueBlockBody,
@@ -813,6 +818,9 @@ router.get('/dj/playlists', requireAdmin, async (_req, res) => {
 
 // Recently added tracks. Navidrome sorts only albums by recency, so expand the
 // newest albums into songs and flatten.
+let recentCache: { results: any[]; at: number } | null = null;
+const RECENT_CACHE_TTL_MS = 5 * 60 * 1000;
+
 router.get('/dj/recent', requireAdmin, async (req, res) => {
   const limit = Math.min(Math.max(parseInt(String(req.query?.limit || ''), 10) || 20, 1), 50);
   try {
@@ -820,12 +828,20 @@ router.get('/dj/recent', requireAdmin, async (req, res) => {
     const albums = await subsonic.getRecentlyAddedAlbums({ size: limit });
     // Bounded fan-out: unbounded Promise.all fired ~21 parallel getAlbum calls
     // and tipped a loaded Navidrome into failures (#786).
-    const songLists = await mapPool(albums, 5, (a: { id: string }) =>
-      subsonic.getAlbum(a.id).catch(() => []),
-    );
+    const songLists = await mapPool(albums, 5, (a: { id: string }) => subsonic.getAlbum(a.id));
     const results = songLists.flat().slice(0, limit).map(toAdminRow);
+    recentCache = { results, at: Date.now() };
     res.json({ results });
   } catch (err) {
+    if (subsonic.isSubsonicError(err)) {
+      queue.log('warn', `/dj/recent dependency unavailable: ${err.message}`);
+      if (recentCache && Date.now() - recentCache.at <= RECENT_CACHE_TTL_MS) {
+        res.setHeader('Warning', '110 - "Response is stale"');
+        return res.json({ results: recentCache.results.slice(0, limit), stale: true, staleAt: recentCache.at });
+      }
+      res.setHeader('Retry-After', '30');
+      return res.status(503).json({ error: 'navidrome_unavailable' });
+    }
     queue.log('error', `/dj/recent failed: ${err.message}`);
     res.status(500).json({ error: err.message });
   }
@@ -838,6 +854,8 @@ router.post('/dj/queue-track', requireAdmin, async (req, res) => {
   if (!track.id || !track.title) {
     return res.status(400).json({ error: 'id and title are required' });
   }
+  const placement = track.placement ?? 'append';
+  if (placement !== 'append' && placement !== 'next') return res.status(400).json({ error: 'placement must be append or next' });
   try {
     // Explicit operator action — bypass the request/AI dedup guard (#619) so a
     // deliberate manual queue always fires, even for an already-queued track.
@@ -849,6 +867,7 @@ router.post('/dj/queue-track', requireAdmin, async (req, res) => {
     // — see queue.pendingListenerRequests().
     const queuePosition = await queue.push({
       track, requestedBy: 'studio', operator: true, allowDuplicate: true,
+      ...(placement === 'next' ? { priorityLane: 'operator' as const } : {}),
     });
     if (queuePosition === -2) {
       // The blocklist is absolute: even manual queueing is refused.
@@ -858,6 +877,8 @@ router.post('/dj/queue-track', requireAdmin, async (req, res) => {
       ok: true,
       track: { title: track.title, artist: track.artist || null },
       queuePosition,
+      placement: placement === 'next' && queue.upcoming.some(i => i.operator && i.track.id === track.id && i.priorityLane === 'operator')
+        ? 'next-feasible' : 'append',
     });
   } catch (err) {
     queue.log('error', `/dj/queue-track failed: ${err.message}`);
@@ -994,7 +1015,8 @@ router.post(
           requestedBy: 'studio',
           operator: true,
           allowDuplicate: true,
-          block: { id: blockId, label, index: queued + 1, size: plan.tracks.length },
+          block: { id: blockId, label, index: queued + 1, size: plan.tracks.length,
+            ...(musicalDirectionEnabled() ? { locked: true } : {}) },
         });
         if (pos === -2) {
           skipped.push({
@@ -1137,4 +1159,42 @@ router.post('/dj/skill-toggle', requireAdmin, async (req, res) => {
     queue.log('error', `/dj/skill-toggle failed: ${err.message}`);
     res.status(500).json({ error: err.message });
   }
+});
+
+// MI v2.3 station-local editorial steering, private under the existing admin
+// authorization. The route never changes show policy or queue eligibility.
+router.get('/dj/steer', requireAdmin, (_req, res) => {
+  const show = settings.resolveActiveShow();
+  const direction = musicDirection.snapshot(show?.id ?? null);
+  res.json({ enabled: musicalDirectionEnabled(), directorV2: musicalDirectorV2Enabled(),
+    show: show?.name ?? null,
+    showPhase: musicalDirectorV2Enabled() ? incomingShowPhase(null) : null,
+    ...(trajectoryEnabled() ? { trajectoryV1: true,
+      measuredTrajectory: direction?.movement && !direction.steering
+        ? cachedTrajectory(show?.id ?? null, direction.movement.startedAt) : null } : {}),
+    ...(directorV3Enabled() ? { directorV3: true,
+      acousticObservation: direction?.movement && !direction.steering
+        ? trajectoryObservationV3(show?.id ?? null, direction.movement.startedAt,
+          musicDirection.recentVerifiedStarts(show?.id ?? null, 8, direction.movement.startedAt)
+            .map(s => s.eventId)) : null } : {}),
+    direction });
+});
+router.post('/dj/steer', requireAdmin, validateBody(musicSteerSchema), (req, res) => {
+  if (!musicalDirectionEnabled()) return res.status(409).json({ error: 'music direction v1 is disabled' });
+  try {
+    const body = req.body as MusicSteerBody;
+    const direction = musicDirection.setAdmin({ ...body, showId: settings.resolveActiveShow()?.id ?? null });
+    queue.authorityEpoch++; // fence any in-flight autonomous pick
+    queue.log('steering', `operator ${body.kind} applied; direction revision ${direction?.revision}`);
+    res.json({ ok: true, direction });
+  } catch (err) { res.status(500).json({ error: (err as Error).message }); }
+});
+router.delete('/dj/steer', requireAdmin, (_req, res) => {
+  if (!musicalDirectionEnabled()) return res.status(409).json({ error: 'music direction v1 is disabled' });
+  try {
+    const direction = musicDirection.clear(settings.resolveActiveShow()?.id ?? null);
+    queue.authorityEpoch++;
+    queue.log('steering', 'operator cleared musical direction');
+    res.json({ ok: true, direction });
+  } catch (err) { res.status(500).json({ error: (err as Error).message }); }
 });

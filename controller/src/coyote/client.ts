@@ -231,3 +231,12 @@ export function semanticRetagBatch(tracks: CoyoteTrackLocator[]): Promise<Coyote
 export function semanticPrepare(track: CoyoteTrackLocator): Promise<CoyoteSemanticPrepareResult> {
   return request('semantic.prepare', { track }, config.coyote.semanticPrepareTimeoutMs);
 }
+
+// Full profiles stay within the controller. The existing 1 MiB wire cap applies.
+export function readDiscogs400(ids: string[], timeoutMs: number): Promise<unknown> {
+  if (ids.length < 1 || ids.length > 5 || new Set(ids).size !== ids.length ||
+      ids.some(id => !id.length || id.length > 256)) {
+    return Promise.reject(new CoyoteError('INVALID_REQUEST', 'Expected 1–5 distinct IDs'));
+  }
+  return request('discogs400.read', { ids }, timeoutMs);
+}

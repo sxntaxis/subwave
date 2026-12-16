@@ -12,15 +12,28 @@ import { djObject } from '../strategy/object.js';
 import { instruction } from './instructions.js';
 
 export const PICKER_CRITERIA = instruction('pick-criteria', 'criteria');
+// MI v2.5 editorial prompt is opt-in alongside its corresponding runtime gate.
+// Preserve the original byte-for-byte v2.4 instructions when the flag is off.
+export const trajectoryPromptEnabled = () => process.env.SUBWAVE_MUSIC_DIRECTION_V1 === '1'
+  && process.env.SUBWAVE_MUSIC_DIRECTOR_V2 === '1'
+  && process.env.SUBWAVE_MUSIC_TRAJECTORY_V1 === '1';
+export const pickerCriteria = () => trajectoryPromptEnabled()
+  ? instruction('pick-criteria', 'criteria-trajectory') : PICKER_CRITERIA;
+
+export type PoolEditorialDirection =
+  | { source: 'human'; kind: string; intent: string;
+    listenerExpression?: string; listenerReading?: { interpretation: string; next: string;
+      energy: string | null; reason: string; at: string } }
+  | { source: 'autonomous'; movement: string; destination: string; next: string; energy: string | null };
 
 // Coaching for the DJ transition effects (the "transition" output field),
 // shared by both pick strategies — the conversational agent (dj-agent.ts
 // pickSystem) and the pool picker below — so the craft guidance can't drift
-// between them. Returns '' when effects are off (the on-air persona isn't in
-// DJ mode — settings.effectsActive), so callers append it unconditionally.
+// between them. Returns '' when effects are off (settings.effectsActive),
+// independent of the voice persona with the new opt-in; callers append it unconditionally.
 // Lives here rather than in broadcast/dj-agent.ts because llm/ must not
 // import from broadcast/.
-// Compact by design (~250 words, was ~600): this block rides on EVERY DJ-mode
+// Compact by design (~250 words, was ~600): this block rides on EVERY effects-enabled
 // pick on both paths, and the agent path pays for it alongside the schema
 // description. The station validates every ask against the audio analysis
 // (queue.applyMixTransition), so the prompt only needs to teach WHEN to reach
@@ -117,21 +130,25 @@ export function showMusicLean(show?: ShowMusic | null): string {
     : '';
 }
 
-function pickerSystem(show?: ShowMusic | null) {
+function pickerSystem(show?: ShowMusic | null, withDirection = false) {
   const stationName = settings.get().station;
   const showLine = show?.topic
     ? `\n\n${instruction('pool-picker', 'show-brief', { topic: show.topic })}`
     : '';
-  return `${instruction('pool-picker', 'frame', { station: stationName })}${showLine}${showMusicLean(show)}
+  const directed = trajectoryPromptEnabled();
+  const evidenceRule = directed && process.env.SUBWAVE_MI_DIRECTOR_V3 === '1'
+    ? `\n\nMUSICAL EVIDENCE: Each candidate carries its available native Essentia estimates and factual audio metadata. For two or more viable candidates, explicitly weigh at least TWO distinct measured alternatives before deciding. Use all available axes relevant to this choice: tempo/key/pace, verified arousal/valence/danceability, voice, timbre, instruments and mood/theme, including sparse opening/ending windows and coverage. A single measured axis is not proof of a poetic destination; native model scores are not calibrated probabilities. Missing/partial data is unknown. Never substitute titles/artist stereotypes or weather for missing audio evidence. Minimize abrupt contrast. If continuity_evidence is present, use the controller’s comparisons to select a smooth next step; it is already ranked over the eligible cohort. Never choose an abrupt change merely to create variety. A queued predecessor is an intended seam, not verified airplay.`
+    : '';
+  return `${instruction('pool-picker', 'frame', { station: stationName })}${evidenceRule}${showLine}${showMusicLean(show)}
 
-${PICKER_CRITERIA}
+${pickerCriteria()}
 
-${instruction('pool-picker', 'source-tags')}
+${instruction('pool-picker', directed ? 'source-tags-trajectory' : 'source-tags')}
 
-${instruction('pool-picker', 'recent-plays')}`;
+${instruction('pool-picker', directed ? 'recent-plays-trajectory' : 'recent-plays')}${directed && withDirection ? `\n\n${instruction('pool-picker', 'direction-trajectory')}` : ''}`;
 }
 
-export async function pickNextTrack({ candidates, recentPlays, context, show = null, current = null, recentTransitions = [] }: {
+export async function pickNextTrack({ candidates, recentPlays, context, show = null, current = null, recentTransitions = [], editorialDirection = null }: {
   candidates: any[];
   recentPlays: any;
   context: any;
@@ -146,11 +163,14 @@ export async function pickNextTrack({ candidates, recentPlays, context, show = n
   // third identical choice either way, this just keeps the model from wasting
   // picks on choices that will be stripped. Only used when effects are active.
   recentTransitions?: string[];
+  editorialDirection?: PoolEditorialDirection | null;
 }) {
   // Compact serialization on purpose: the old 2-space pretty-print spent a
   // few hundred tokens on whitespace per pick, and models read dense JSON
   // fine (the agent path's tool results arrive compact already). undefined
   // fields drop out entirely — the projection upstream leans on that.
+  // Editorial listener words, when present, are untrusted request DATA;
+  // neither this object nor an AI interpretation supersedes show rules.
   const user = JSON.stringify({
     now: {
       time: context.time?.period,
@@ -161,6 +181,7 @@ export async function pickNextTrack({ candidates, recentPlays, context, show = n
       current: current || undefined,
     },
     recentPlays,
+    ...(trajectoryPromptEnabled() && editorialDirection ? { editorialDirection } : {}),
     candidates,
   });
 
@@ -190,7 +211,7 @@ export async function pickNextTrack({ candidates, recentPlays, context, show = n
     : '';
 
   return djObject({
-    system: `${pickerSystem(show)}${fxGuidance}${fxHistory}`,
+    system: `${pickerSystem(show, !!editorialDirection)}${fxGuidance}${fxHistory}`,
     prompt: user,
     schema: z.object({
       id: idSchema,

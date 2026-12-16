@@ -271,10 +271,9 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   // the same body may be changing. Shape and per-field rules still apply.
   shows: (ctx) =>
     showsSchema({
-      // personaIds is NOT nullable on ShowSchemaContext — a show with no owner
-      // has none on either path — so the route passes the empty roster, which
-      // makes host membership unresolvable and therefore unchecked here.
-      personaIds: [],
+      // The effective roster may be replaced in the same patch. Shape is
+      // checked here; update() validates host and guests against that roster.
+      personaIds: null,
       moodNames: ctx.moodNames,
       themeIds: null,
       minTrackSeconds: null,

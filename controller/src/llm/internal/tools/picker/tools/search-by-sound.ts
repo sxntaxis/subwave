@@ -1,7 +1,6 @@
 import { tool } from 'ai';
 import { z } from 'zod';
 import * as library from '../../../../../music/library.js';
-import * as analyzer from '../../../../../music/analyzer.js';
 import { definePickerTool } from '../defs.js';
 
 // Only registered when the audio index exists AND the analysis backend can embed
@@ -12,8 +11,8 @@ import { definePickerTool } from '../defs.js';
 // keeps the tool on; execute degrades cleanly.
 export default definePickerTool({
   name: 'searchBySound',
-  available: ({ hasAudioEmbeddings }) => hasAudioEmbeddings && analyzer.textEmbeddingAvailable() !== false,
-  build: ({ collect, emptyResult, knnExclude }) => tool({
+  available: ({ hasAudioEmbeddings }) => hasAudioEmbeddings && library.soundSearchAvailable(),
+  build: ({ collectAsync, emptyResult, knnExclude }) => tool({
     description: 'Describe a SOUND in words and get tracks whose actual audio matches — e.g. "dusty late-night jazz with brushed drums", "warm acoustic fingerpicking". For timbre/instrumentation/energy asks the mood vocab can\'t express; searchByLyrics matches THEMES instead.',
     // No k input, same rationale as the other similarity tools: wide fixed
     // KNN (60), collect() caps to 8 fresh ones.
@@ -26,12 +25,11 @@ export default definePickerTool({
         // Short deadline: this runs mid-pick, and a bulk analysis pass may
         // hold the backend's single-threaded worker — better to come back
         // empty (the agent falls through to other tools) than stall the DJ.
-        const vecs = await analyzer.embedTexts([query.trim()], { timeoutMs: 20_000 });
-        if (!vecs || !vecs[0]) {
+        const list = await library.tracksBySoundAsync(query, 60, { excludeIds: knnExclude });
+        if (!list) {
           return { error: 'sound search unavailable right now — use tracksByMood, searchByLyrics or similarSongs' };
         }
-        const list = library.tracksByAudioVector(vecs[0], 60, { excludeIds: knnExclude });
-        const out = collect(list);
+        const out = await collectAsync(list, undefined, { trajectoryExpansion: true });
         return out.length ? out : emptyResult(list.length, 'nothing in the library sounds like that — choose from your other tool results this round');
       }
       catch (err) { return { error: (err as Error).message }; }

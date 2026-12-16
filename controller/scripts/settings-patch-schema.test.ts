@@ -730,6 +730,45 @@ test('scheduleOverride validates SHAPE at the route, roster membership in update
   );
 });
 
+test('shows and schedule pass route shape validation while update checks personas', async () => {
+  const show = { id: 's_test', name: 'Test', personaId: 'p_host', guestPersonaIds: ['p_guest'] };
+  const schedule = { 0: Array(24).fill('s_test') };
+  assert.equal(validateSettingsPatch({ shows: [show], schedule }), null);
+  assert.equal(runMiddleware({ shows: [show], schedule }).nexted, true);
+  assert.ok(validateSettingsPatch({ shows: [{ ...show, personaId: '' }] }));
+  assert.ok(validateSettingsPatch({ shows: [{ ...show, guestPersonaIds: [''] }] }));
+  const { validateShowsStrict } = await import('../src/settings/validate.js');
+  assert.throws(() => validateShowsStrict([show], [{ id: 'p_other' }], new Set()), /persona/);
+  assert.throws(() => validateShowsStrict([show], [{ id: 'p_host' }], new Set()), /persona/);
+  assert.equal(validateShowsStrict([show], [{ id: 'p_host' }, { id: 'p_guest' }], new Set()).length, 1);
+});
+
+test('a coordinated 64-show settings patch and rollback preserve the whole grid', async () => {
+  await settings.load();
+  const before = settings.get();
+  const originalShows = structuredClone(before.shows);
+  const originalSchedule = structuredClone(before.schedule);
+  const host = before.personas[0]!.id;
+  const shows = Array.from({ length: 64 }, (_, i) => ({
+    id: `s_fixture_${i}`, name: `Fixture ${i}`, personaId: host,
+  }));
+  const schedule = Object.fromEntries(
+    Array.from({ length: 7 }, (_, d) => [d, Array.from({ length: 24 }, (_, h) => shows[(d * 24 + h) % shows.length]!.id)]),
+  );
+  assert.equal(runMiddleware({ shows, schedule }).nexted, true);
+  try {
+    await settings.update({ shows, schedule });
+    assert.equal(settings.get().shows.length, 64);
+    assert.deepEqual(settings.get().schedule, schedule);
+    assert.equal(runMiddleware({ shows: originalShows, schedule: originalSchedule }).nexted, true);
+    await settings.update({ shows: originalShows, schedule: originalSchedule });
+    assert.deepEqual(settings.get().shows, originalShows);
+    assert.deepEqual(settings.get().schedule, originalSchedule);
+  } finally {
+    await settings.update({ shows: originalShows, schedule: originalSchedule });
+  }
+});
+
 test('an ARRAY key roots its flat message; a block key still reports verbatim', () => {
   // personas/djPrompts stay on validatePersonasStrict / validateDjPromptsStrict
   // (server-only id minting); only the reported STRING must not differ.

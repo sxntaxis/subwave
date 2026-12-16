@@ -10,8 +10,8 @@ import { definePickerTool } from '../defs.js';
 export default definePickerTool({
   name: 'tracksTowardJourney',
   available: ({ scope, hasAudioEmbeddings }) =>
-    !!(scope.audioWaypoint && scope.audioWaypoint.length && hasAudioEmbeddings),
-  build: ({ collect, emptyResult, scope, knnExclude }) => tool({
+    !!(scope.audioWaypoint && scope.audioWaypoint.values.length && hasAudioEmbeddings),
+  build: ({ collectAsync, emptyResult, scope, knnExclude }) => tool({
     description: 'Tracks nearest the active sonic journey\'s CURRENT waypoint — the station is mid-arc, drifting its sound toward a destination vibe over the next few picks. When the event says a journey is active, call this and strongly prefer one of its tracks: each one moves the sound a step along the arc. Takes no input.',
     inputSchema: z.object({}),
     // Pull a wide KNN (60) around the waypoint: the nearest neighbours cluster
@@ -20,8 +20,8 @@ export default definePickerTool({
     execute: async () => {
       try {
         await library.load();
-        const list = library.tracksByAudioVector(scope.audioWaypoint as number[], 60, { excludeIds: knnExclude });
-        const out = collect(list);
+        const list = scope.audioWaypoint ? await library.tracksByJourneyWaypointAsync(scope.audioWaypoint, 60, { excludeIds: knnExclude }) : [];
+        const out = await collectAsync(list);
         return out.length ? out : emptyResult(list.length, 'the journey has no fresh tracks near this waypoint — pick via the library mood/genre/audio tools and keep the energy heading the same way');
       }
       catch (err) { return { error: (err as Error).message }; }

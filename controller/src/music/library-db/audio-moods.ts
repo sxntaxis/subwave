@@ -1,6 +1,8 @@
 // Zero-shot audio moods: labels from scoring CLAP audio vectors against the
 // mood vocabulary's prompts, plus the vocab hash that decides a re-score.
 
+import { acousticGeneration } from './acoustic-generation.mjs';
+import { pruneClap2Evidence } from '../clap2-generation-write.js';
 import { AUDIO_EMBEDDING_DIM, requireDb } from './handle.js';
 // Every backfill scope must keep this exclusion, or an unanalysable file is
 // re-attempted forever (#1300).
@@ -16,8 +18,9 @@ export function setTrackAudioMoodScoresBulk(
   const d = requireDb();
   const stmt = d.prepare(`UPDATE tracks SET audio_mood_scores_json = ? WHERE id = ?`);
   d.transaction((rs: typeof rows) => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy mood write after acoustic cutover');
     for (const r of rs) stmt.run(JSON.stringify(r.scores), r.id);
-  })(rows);
+  }).immediate(rows);
 }
 
 // Full re-score scope for a changed vocabulary. JOINed to tracks so a pruned
@@ -121,8 +124,9 @@ export function setTrackAudioMoodLabelsBulk(
   const d = requireDb();
   const stmt = d.prepare(`UPDATE tracks SET audio_moods = ? WHERE id = ?`);
   d.transaction((rs: typeof rows) => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy mood write after acoustic cutover');
     for (const r of rs) stmt.run(JSON.stringify(r.moods), r.id);
-  })(rows);
+  }).immediate(rows);
 }
 
 // Scope of the audio-derived energy correction (#1362). Restricted to
@@ -158,8 +162,9 @@ export function setTrackEnergyBulk(rows: Array<{ id: string; energy: string }>):
   const d = requireDb();
   const stmt = d.prepare(`UPDATE tracks SET energy = ? WHERE id = ?`);
   d.transaction((rs: typeof rows) => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy audio energy write after acoustic cutover');
     for (const r of rs) stmt.run(r.energy, r.id);
-  })(rows);
+  }).immediate(rows);
 }
 
 // Hash the current audio_moods were scored with, or null. A mismatch re-scores.
@@ -173,13 +178,16 @@ export function getAudioMoodVocabHash(): string | null {
 export function setAudioMoodVocabHash(hash: string): void {
   // Seed defensively: model/dim are NOT NULL and setAudioEmbeddingMeta's upsert
   // never touches the hash.
-  requireDb()
-    .prepare(
+  const d = requireDb();
+  d.transaction(() => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy mood stamp after acoustic cutover');
+    d.prepare(
       `INSERT INTO audio_embedding_meta (pk, model, dim, set_at, mood_vocab_hash)
        VALUES (1, 'unknown', ?, ?, ?)
        ON CONFLICT(pk) DO UPDATE SET mood_vocab_hash = excluded.mood_vocab_hash`,
     )
     .run(AUDIO_EMBEDDING_DIM, new Date().toISOString(), hash);
+  }).immediate();
 }
 
 // Coverage meter, inverse of needsVocalIds (#646); a stored "[]" counts as done.
@@ -250,6 +258,7 @@ export function pruneMissingTracks(liveIds: ReadonlySet<string>): number {
   const delVec = d.prepare('DELETE FROM track_vectors WHERE id = ?');
   const delAudioVec = d.prepare('DELETE FROM track_audio_vectors WHERE id = ?');
   const runPrune = d.transaction((ids: string[]) => {
+    pruneClap2Evidence(d, ids);
     for (const id of ids) {
       delTrack.run(id);
       delVec.run(id);

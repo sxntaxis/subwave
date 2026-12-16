@@ -68,26 +68,27 @@ test('the always-on core is offered on a bare install', () => {
   // still has a working picker.
   const offered = namesOf(bareCtx());
   for (const n of ['searchLibrary', 'similarSongs', 'topSongsByArtist', 'recentByArtist',
-    'songsByGenre', 'tracksByMood', 'tracksByEnergy', 'recentlyAdded', 'starredSongs', 'randomSongs']) {
+    'songsByGenre', 'tracksByMood', 'tracksByEnergy', 'recentlyAdded', 'starredSongs', 'randomSongs', 'searchByLyrics']) {
     assert.ok(offered.includes(n), `${n} must be offered on a bare install`);
   }
 });
 
 test('index-backed tools stay hidden until their index holds vectors', () => {
   const offered = namesOf(bareCtx());
-  for (const n of ['tracksLikeThis', 'tracksThatSoundLikeThis', 'searchByLyrics', 'searchBySound']) {
+  for (const n of ['tracksLikeThis', 'tracksThatSoundLikeThis', 'searchBySound']) {
     assert.ok(!offered.includes(n), `${n} must be gated off with an empty index`);
   }
 });
 
-test('a text index alone lights up tracksLikeThis but not searchByLyrics', () => {
-  // searchByLyrics additionally needs a live embedding PROVIDER, because it
-  // embeds the query at call time; tracksLikeThis reads a stored vector.
-  const offered = namesOf(bareCtx({ hasTextEmbeddings: true }));
-  assert.ok(offered.includes('tracksLikeThis'));
-  assert.ok(!offered.includes('searchByLyrics'));
-  assert.ok(namesOf(bareCtx({ hasTextEmbeddings: true, hasEmbeddingProvider: true }))
-    .includes('searchByLyrics'));
+test('text similarity needs a text index; lexical lyrics search does not need embeddings', () => {
+  // Lexical evidence is authoritative; embeddings are optional recall.
+  for (const hasTextEmbeddings of [false, true]) {
+    for (const hasEmbeddingProvider of [false, true]) {
+      const offered = namesOf(bareCtx({ hasTextEmbeddings, hasEmbeddingProvider }));
+      assert.equal(offered.includes('tracksLikeThis'), hasTextEmbeddings);
+      assert.ok(offered.includes('searchByLyrics'), 'lexical lyric search remains available without vector recall');
+    }
+  }
 });
 
 test('path-scoped tools are off unless their scope field is set', () => {
@@ -121,7 +122,7 @@ test('deepCuts reads the MIRROR size, not the tagged count', () => {
 });
 
 test('the journey tool needs BOTH a waypoint and an audio index', () => {
-  const waypointOnly = buildPickerContext(pickerScope({ audioWaypoint: [0.1, 0.2] }));
+  const waypointOnly = buildPickerContext(pickerScope({ audioWaypoint: { binding: { kind: 'legacy', token: 'legacy', nonce: 'fixture', dimension: 512 }, values: Array.from({ length: 512 }, (_, i) => i === 0 ? 1 : 0) } }));
   assert.ok(!namesOf({ ...waypointOnly, hasAudioEmbeddings: false, hasTextEmbeddings: false, hasEmbeddingProvider: false })
     .includes('tracksTowardJourney'), 'a waypoint without audio vectors must not offer the tool');
   assert.ok(namesOf({ ...waypointOnly, hasAudioEmbeddings: true, hasTextEmbeddings: false, hasEmbeddingProvider: false })

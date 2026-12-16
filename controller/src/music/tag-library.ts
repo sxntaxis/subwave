@@ -32,6 +32,7 @@ import * as settings from '../settings.js';
 import * as embeddings from './embeddings.js';
 import { selectSeeds } from './seed-selector.js';
 import { selectEnrichIds } from './enrich-scope.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
 import { vote, fuseNeighbours } from './tag-propagator.js';
 import { summariseEval, formatEvalSummary } from './propagation-eval.js';
 import { activeModelLabel } from '../llm/provider.js';
@@ -239,7 +240,7 @@ async function main() {
     const target = db.getTrack(id);
     const textNeighbours = db.knnById(id, knnK);
     const neighbours =
-      audioFusionWeight > 0
+      audioFusionWeight > 0 && acousticGeneration(db.requireDb()).kind === 'legacy'
         ? fuseNeighbours(textNeighbours, db.knnAudioById(id, knnK), audioFusionWeight, knnK)
         : textNeighbours;
     return vote(
@@ -277,7 +278,7 @@ async function main() {
       `moodVote=${moodVoteThreshold} confidence=${confidenceThreshold} ` +
       `audioFusion=${audioFusionWeight}`,
   );
-  if (audioFusionWeight > 0) {
+  if (audioFusionWeight > 0 && acousticGeneration(db.requireDb()).kind === 'legacy') {
     const audioVecs = db.audioVectorCount();
     if (audioVecs > 0) {
       logEvent(

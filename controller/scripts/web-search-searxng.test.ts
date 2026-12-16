@@ -99,15 +99,15 @@ async function main() {
   // with nothing, where omitting the param uses the instance defaults.
   await test('omits engines= entirely when the pin is unset', () => {
     for (const engines of [undefined, '', '   ']) {
-      const url = buildSearxngUrl({ baseUrl: 'http://searx.lan:8888', query: 'Aphex Twin', engines });
+      const url = buildSearxngUrl({ baseUrl: 'http://search.example.invalid:8888', query: 'Aphex Twin', engines });
       assert.equal(url.searchParams.has('engines'), false, `engines=${JSON.stringify(engines)}`);
-      assert.equal(url.toString(), 'http://searx.lan:8888/search?q=Aphex+Twin&format=json');
+      assert.equal(url.toString(), 'http://search.example.invalid:8888/search?q=Aphex+Twin&format=json');
     }
   });
 
   await test('sends the pin verbatim, spaces and commas intact', () => {
     const url = buildSearxngUrl({
-      baseUrl: 'http://searx.lan:8888',
+      baseUrl: 'http://search.example.invalid:8888',
       query: 'Aphex Twin',
       engines: '  google, duckduckgo web, wikipedia  ',
     });
@@ -118,7 +118,7 @@ async function main() {
 
   await test('the pin rides alongside time_range, not instead of it', () => {
     const url = buildSearxngUrl({
-      baseUrl: 'http://searx.lan:8888',
+      baseUrl: 'http://search.example.invalid:8888',
       query: 'Aphex Twin',
       recency: 'week',
       engines: 'wikipedia',
@@ -129,7 +129,7 @@ async function main() {
   });
 
   await test('a base URL with a path still resolves to /search', () => {
-    const url = buildSearxngUrl({ baseUrl: 'http://searx.lan:8888/', query: 'x' });
+    const url = buildSearxngUrl({ baseUrl: 'http://search.example.invalid:8888/', query: 'x' });
     assert.equal(url.pathname, '/search');
   });
 }

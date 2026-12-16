@@ -2,6 +2,9 @@
 // embeddings, and the 2-D sound-map projection derived from them.
 
 import { requireDb } from './handle.js';
+import { acousticGeneration } from './acoustic-generation.mjs';
+import { queryKnn } from './knn-query.mjs';
+export { queryKnn } from './knn-query.mjs';
 
 export interface KnnHit {
   id: string;
@@ -33,23 +36,24 @@ export function knnByVector(vec: number[] | Float32Array, k: number, opts: KnnOp
 // Audio (CLAP) KNN. [] when the seed has no audio vector.
 export function knnAudioById(id: string, k: number, opts: KnnOpts = {}): KnnHit[] {
   const d = requireDb();
-  const row = d.prepare(`SELECT embedding FROM track_audio_vectors WHERE id = ?`).get(id) as
-    | { embedding: Buffer }
-    | undefined;
-  if (!row) return [];
-  return knnByBuffer(row.embedding, k, id, 'track_audio_vectors', opts.excludeIds);
+  return d.transaction(() => {
+    const active = acousticGeneration(d);
+    if (!active.table) return [];
+    const row = d.prepare(`SELECT embedding FROM ${active.table} WHERE id = ?`).get(id) as
+      { embedding: Buffer } | undefined;
+    if (!row) return [];
+    return knnByBuffer(row.embedding, k, id, active.table as 'track_audio_vectors' | 'clap2_identity_vectors', opts.excludeIds);
+  })();
 }
 
 export function knnByAudioVector(vec: number[] | Float32Array, k: number, opts: KnnOpts = {}): KnnHit[] {
+  // Untagged vectors belong to the legacy API only.
+  if (acousticGeneration(requireDb()).kind !== 'legacy') return [];
   const buf = Buffer.from(
     vec instanceof Float32Array ? vec.buffer : new Float32Array(vec).buffer,
   );
   return knnByBuffer(buf, k, null, 'track_audio_vectors', opts.excludeIds);
 }
-
-// How far past k the first pass widens for the exclusion set, as a multiple of k.
-// Sizing by the raw set size over-reads; the exact pass below covers the rest.
-const EXCLUDE_WIDEN_K_FACTOR = 3;
 
 // `table` is a hardcoded vec0 table name, never user input, so interpolating it
 // is safe; the MATCH buffer is still bound.
@@ -57,38 +61,17 @@ function knnByBuffer(
   buf: Buffer,
   k: number,
   excludeId: string | null,
-  table: 'track_vectors' | 'track_audio_vectors',
+  table: 'track_vectors' | 'track_audio_vectors' | 'clap2_identity_vectors',
   excludeIds?: ReadonlySet<string> | null,
 ): KnnHit[] {
-  const base = excludeId ? k + 1 : k;
-  const want = excludeIds ? excludeIds.size : 0;
-  const stmt = requireDb().prepare(
-    `SELECT id, distance FROM ${table} WHERE embedding MATCH ? ORDER BY distance LIMIT ?`,
-  );
-  const run = (limit: number): KnnHit[] => {
-    const rows = stmt.all(buf, limit) as Array<{ id: string; distance: number }>;
-    const hits: KnnHit[] = [];
-    for (const r of rows) {
-      if (excludeId && r.id === excludeId) continue;
-      if (excludeIds && excludeIds.has(r.id)) continue;
-      hits.push({ id: r.id, similarity: 1 - r.distance });
-      if (hits.length === k) break;
-    }
-    return hits;
-  };
-
-  const widened = Math.min(want, k * EXCLUDE_WIDEN_K_FACTOR);
-  const hits = run(base + widened);
-  // Short of k means the overlap is larger than assumed; pay for full widening.
-  if (hits.length < k && widened < want) return run(base + want);
-  return hits;
+  return queryKnn(requireDb(), buf, k, excludeId, table, excludeIds);
 }
 
 // Cheap gate: does this track have a CLAP vector, without decoding the blob.
 export function hasAudioVector(id: string): boolean {
-  return !!requireDb()
-    .prepare(`SELECT 1 FROM track_audio_vectors WHERE id = ? LIMIT 1`)
-    .get(id);
+  const d = requireDb();
+  const { table } = acousticGeneration(d);
+  return !!table && !!d.prepare(`SELECT 1 FROM ${table} WHERE id = ? LIMIT 1`).get(id);
 }
 
 export function vectorCount(): number {
@@ -109,8 +92,11 @@ export function getVector(id: string): Float32Array | null {
 
 // A copy, not a view into the DB buffer.
 export function getAudioVector(id: string): Float32Array | null {
-  const row = requireDb()
-    .prepare(`SELECT embedding FROM track_audio_vectors WHERE id = ?`)
+  const d = requireDb();
+  const { table } = acousticGeneration(d);
+  if (!table) return null;
+  const row = d
+    .prepare(`SELECT embedding FROM ${table} WHERE id = ?`)
     .get(id) as { embedding: Buffer } | undefined;
   if (!row) return null;
   const b = row.embedding;
@@ -118,7 +104,10 @@ export function getAudioVector(id: string): Float32Array | null {
 }
 
 export function audioVectorCount(): number {
-  return (requireDb().prepare('SELECT COUNT(*) AS n FROM track_audio_vectors').get() as {
+  const d = requireDb();
+  const { table } = acousticGeneration(d);
+  if (!table) return 0;
+  return (d.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
     n: number;
   }).n;
 }
@@ -126,8 +115,11 @@ export function audioVectorCount(): number {
 // Every stored CLAP vector in one pass (the sound-map projection's input). Copies,
 // safe to hold across further DB work (~18MB at 9k x 512).
 export function allAudioVectors(): { id: string; vector: Float32Array }[] {
-  const rows = requireDb()
-    .prepare('SELECT id, embedding FROM track_audio_vectors')
+  const d = requireDb();
+  const { table } = acousticGeneration(d);
+  if (!table) return [];
+  const rows = d
+    .prepare(`SELECT id, embedding FROM ${table}`)
     .all() as { id: string; embedding: Buffer }[];
   return rows.map((r) => ({
     id: r.id,
@@ -175,5 +167,3 @@ export function setMapProjectionMeta(algo: string, space: string, count: number)
     )
     .run(algo, space, count, new Date().toISOString());
 }
-
-

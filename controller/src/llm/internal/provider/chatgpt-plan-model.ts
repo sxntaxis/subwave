@@ -144,6 +144,7 @@ export function createPlanModel(
   fetchImpl: typeof fetch = fetch,
   onUnauthorized?: (rejectedToken: string) => Promise<void>,
   onBlock?: (rejectedToken: string, reason: 'subscription_sharing_usage_limit_exceeded' | 'admission_denied') => Promise<void>,
+  onSuccess?: (completedToken: string) => Promise<void>,
 ): LanguageModelV4 {
   let quotaUntil = 0;
   let unavailableUntil = 0;
@@ -187,7 +188,9 @@ export function createPlanModel(
     }
     if (!response.body) throw new PlanStreamError('missing_stream');
     try {
-      return planResult(await readPlanCompletion(response.body, signal));
+      const result = planResult(await readPlanCompletion(response.body, signal));
+      await onSuccess?.(token).catch(() => {});
+      return result;
     } catch (error) {
       if (error instanceof PlanStreamError && error.code === 'subscription_sharing_usage_limit_exceeded') {
         let persisted = false;

@@ -215,7 +215,7 @@ export async function checkNavidrome(): Promise<Finding[]> {
   // CPU/NAS box. Deterministic + name-based (no probe), so it only ever warns.
   try {
     const adv = embeddings.embeddingPerfAdvisory();
-    const flag = adv.heavy && adv.local;
+    const flag = adv.heavy && advisory.example.invalid;
     out.push({
       label: 'embedding model',
       status: flag ? 'warn' : 'ok',

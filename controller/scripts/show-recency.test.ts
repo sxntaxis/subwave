@@ -121,7 +121,7 @@ assert.equal(
 // The shared policy only fixes the live station if both selection paths call
 // it. Pin that wiring so a later picker refactor cannot silently restore the
 // library-wide clamp in one path while leaving the helper tests green.
-for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent.ts']) {
+for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent/catalogue-scope.ts']) {
   const source = readFileSync(new URL(file, import.meta.url), 'utf8');
   assert.match(source, /showNoRepeatGuard\(/,
     `${file} must scope its hard no-repeat window through the shared show policy`);
@@ -129,4 +129,14 @@ for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent.ts']) {
     `${file} must use its resolved genre lock for show capacity`);
 }
 
+// The extracted scope must actually feed the agent's hard exclusions and audit.
+const agent = readFileSync(new URL('../src/broadcast/dj-agent.ts', import.meta.url), 'utf8');
+assert.match(agent, /const \{[^}]*hardRecentIds, hardRecentKeys, hardNoRepeatWindow: effN[^}]*\}\s*=\s*await resolveAutonomousCatalogueScope\(queue,/s);
+const agentScope = agent.match(/const scope = pickerScope\(\{[\s\S]*?\n  \}\);/)?.[0];
+assert.ok(agentScope, 'agent must construct its PickerScope');
+assert.match(agentScope, /\bhardRecentIds,\s*hardRecentKeys,/);
+const resolver = readFileSync(new URL('../src/broadcast/dj-agent/catalogue-scope.ts', import.meta.url), 'utf8');
+assert.match(resolver, /const effN = showNoRepeatGuard\([\s\S]*?\)\.window;/);
+assert.match(resolver, /queue\.recentlyPlayedByCount\(effN\)/);
+assert.match(resolver, /return \{[^}]*hardNoRepeatWindow:effN,[^}]*hardRecentIds, hardRecentKeys,/);
 console.log('show recency checks passed');

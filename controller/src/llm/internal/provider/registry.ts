@@ -134,7 +134,7 @@ export function ollamaBaseUrl(cfg: any): string {
 
 // Chat default for the `locca` provider (llama.cpp on the host). settings
 // `llm.baseUrl` overrides.
-export const DEFAULT_LOCCA_BASE_URL = 'http://checkpoint-host.invalid:8080/v1';
+export const DEFAULT_LOCCA_BASE_URL = 'http://host.docker.internal:8080/v1';
 
 // Used by the builder and the cache signature, so a blank field and the
 // resolved default key to the same client.
@@ -145,7 +145,7 @@ export function loccaBaseUrl(cfg: any): string {
 // locca runs embeddings on a separate server (`locca embed`, port 8090) — a
 // chat llama.cpp server can't also serve embeddings, so this default is
 // distinct from the chat one. settings.embedding.baseUrl overrides.
-export const DEFAULT_LOCCA_EMBED_BASE_URL = 'http://checkpoint-host.invalid:8090/v1';
+export const DEFAULT_LOCCA_EMBED_BASE_URL = 'http://host.docker.internal:8090/v1';
 
 export function loccaEmbedBaseUrl(cfg: any): string {
   return cfg.baseUrl || DEFAULT_LOCCA_EMBED_BASE_URL;

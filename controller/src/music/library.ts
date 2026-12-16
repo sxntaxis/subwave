@@ -20,6 +20,9 @@ export async function load() {
   // populated index on boot (#319). resolveEmbeddingDim() is only the fallback
   // for a never-tagged DB; a deliberate model swap goes via --reseed.
   await db.open({ embeddingDim: resolveEmbeddingDim(), adoptStoredDim: true });
+  await db.warmStats().catch(error => {
+    console.warn(`[library] initial stats worker failed; counts will retry in the background: ${error.message}`);
+  });
   loaded = true;
 }
 
@@ -535,6 +538,13 @@ export function artistPlayStatsFor(artist: string | null | undefined): db.Artist
   return artistPlayStats().get(artist.toLowerCase().trim()) ?? null;
 }
 
+// Read the already-warmed snapshot without running a SQLite refresh. Used by
+// the asynchronous experimental collector so scoring never adds a DB read on
+// the event loop; stale/absent history is only a soft freshness signal.
+export function cachedLastAiredInfo(): AiredIndex {
+  return loaded ? airedIndexCache?.val ?? EMPTY_AIRED_INDEX : EMPTY_AIRED_INDEX;
+}
+
 export function lastAiredInfo(): AiredIndex {
   if (!loaded) return EMPTY_AIRED_INDEX;
   if (airedIndexCache && Date.now() - airedIndexCache.at < AIRED_INDEX_TTL_MS) {
@@ -572,7 +582,7 @@ export function stats() {
   if (!loaded) {
     return { total: 0, mirrorTotal: 0, distinctArtists: 0, byMood: {}, byEnergy: {}, byGenre: {}, updatedAt: null, embeddingMeta: null };
   }
-  const s = db.stats();
+  const s = db.stats({ backgroundOnly: true });
   return {
     total: s.total,
     // Every row, tagged or not — NOT `total`, which counts only what the

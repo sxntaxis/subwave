@@ -150,7 +150,7 @@ export function createPlanModel(
   let unavailableUntil = 0;
   let unavailableStatus = 404;
   let unavailableCode = 'model_unavailable';
-  const generate = async (options: LanguageModelV4CallOptions): Promise<LanguageModelV4GenerateResult> => {
+  const generateOnce = async (options: LanguageModelV4CallOptions): Promise<LanguageModelV4GenerateResult> => {
     if (Date.now() < quotaUntil) throw new PlanStreamError('subscription_sharing_usage_limit_exceeded');
     if (Date.now() < unavailableUntil) throw new PlanStreamError(unavailableCode, unavailableStatus);
     const body = planRequest(modelId, options);
@@ -159,6 +159,11 @@ export function createPlanModel(
     options.abortSignal?.throwIfAborted();
     const timeout = AbortSignal.timeout(90_000);
     const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
+    const providerStartedAt = Date.now();
+    const toolCallCount = Math.min(1000, options.prompt.reduce((count, message) =>
+      count + (Array.isArray(message.content)
+        ? message.content.filter(part => part.type === 'tool-call').length
+        : 0), 0));
     const response = await fetchImpl('https://api.openai.com/v1/responses', {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal,
@@ -192,6 +197,26 @@ export function createPlanModel(
       await onSuccess?.(token).catch(() => {});
       return result;
     } catch (error) {
+      if (error instanceof PlanStreamError && error.terminalEventKind) {
+        error.providerDiagnostic = {
+          provider: 'chatgpt-plan',
+          model: /^[A-Za-z0-9._:/-]{1,100}$/.test(modelId) ? modelId : 'unknown',
+          classification: error.terminalEventKind === 'response.incomplete'
+            ? 'provider_response_incomplete'
+            : error.terminalEventKind === 'response.failed'
+              ? 'provider_response_failed'
+              : error.terminalEventKind === 'error'
+                ? 'provider_error'
+                : 'stream_ended_without_terminal',
+          terminalEventKind: error.terminalEventKind,
+          incompleteReason: error.incompleteReason,
+          providerErrorCode: error.providerErrorCode,
+          providerStatus: error.statusCode ?? null,
+          elapsedMs: Math.min(600_000, Math.max(0, Date.now() - providerStartedAt)),
+          toolCallCount,
+          retryRecoveryAttempted: false,
+        };
+      }
       if (error instanceof PlanStreamError && error.code === 'subscription_sharing_usage_limit_exceeded') {
         let persisted = false;
         if (onBlock) {
@@ -210,6 +235,34 @@ export function createPlanModel(
         }
       } else if (error instanceof PlanStreamError && error.code === 'subscription_sharing_usage_unavailable') quotaUntil = Date.now() + 15 * 60_000;
       throw error;
+    }
+  };
+  // A terminal response.incomplete with NO declared reason may be a temporary
+  // provider failure. Retry only the affected model *step*, using the exact
+  // same prompt and preserved tool results. Do not rerun the whole DJ agent:
+  // doing so could repeat discovery tools and lose grounded evidence.
+  // Explicit token exhaustion, filtering, quota/auth, and deadline failures
+  // are not retryable by replaying the identical request.
+  const generate = async (options: LanguageModelV4CallOptions): Promise<LanguageModelV4GenerateResult> => {
+    try {
+      return await generateOnce(options);
+    } catch (error) {
+      if (!(error instanceof PlanStreamError)
+        || error.terminalEventKind !== 'response.incomplete'
+        || error.incompleteReason !== 'unknown'
+        || error.code !== 'response.incomplete'
+        || options.abortSignal?.aborted) throw error;
+      // The caller's shared phase deadline owns this recovery. A provider
+      // timeout is not an invitation to extend its allowed wall-clock time.
+      console.warn('[chatgpt-plan] incomplete model step without declared reason; retrying once');
+      try {
+        return await generateOnce(options);
+      } catch (retryError) {
+        if (retryError instanceof PlanStreamError && retryError.providerDiagnostic) {
+          retryError.providerDiagnostic.retryRecoveryAttempted = true;
+        }
+        throw retryError;
+      }
     }
   };
   return {

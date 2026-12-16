@@ -57,12 +57,16 @@ import {
   SKIP_POLL_INTERVAL_MS,
 } from './skip-policy.js';
 import * as stemBlend from './stem-blend.js';
+import { publicNowPlaying } from './queue/now-playing-public.js';
+import { exactV2StartToken, queueItemForPersistence } from './queue/v2-attribution.js';
+import { observeV2QueueStart } from '../observability/picker-audit.js';
 import type {
   DjLogEntry,
   NowPlaying,
   Persona,
   PickTarget,
   QueueItem,
+  QueueInsertionReceipt,
   QueuePushArgs,
   RecentPlay,
   Track,
@@ -85,6 +89,12 @@ import {
   voiceChannelFor,
 } from './queue/pure.js';
 import { pickTargetValid } from './queue/pick-target.js';
+import { choosePendingMusic, newReservation, verifiedHumanStart, type ListenerReservation } from './queue/human-priority.js';
+import { musicDirection, musicalDirectionEnabled, musicalDirectorV2Enabled, directorV3Enabled } from './dj-agent/music-direction.js';
+import { observeDirectorV3 } from './dj-agent/director-v3.js';
+import { takeListenerExpression } from './dj-agent/listener-expression.js';
+import { trajectoryEnabled, inspectVerifiedTrajectory } from '../music/trajectory-runtime.js';
+import { verifiedMixerStartFacts } from './dj-agent/verified-airplay-facts.js';
 import {
   PUSH_PROBE_INTERVAL_MS,
   PUSH_PROBE_MAX_READS,
@@ -193,6 +203,10 @@ class Queue {
   _nowPlayingFresh = false;            // true once the watcher's first tick has landed
   senderBusy = false;          // drain-to-Liquidsoap mutex
   pendingForceDrain = false;   // a forced drain arrived while senderBusy — re-run on release
+  pendingHumanDrain = false;   // high-priority request landed while the sender was busy
+  authorityEpoch = 0;         // fences asynchronous autonomous picks
+  requestSequence = 0;
+  listenerReservations: ListenerReservation[] = [];
   pickerBusy = false;          // prevent concurrent LLM picks
   autoPick = true;             // toggle: should we ask Ollama for next track when idle
   autoLink = true;             // toggle: random DJ links between auto tracks
@@ -229,9 +243,16 @@ class Queue {
       this._persistTimer = null;
       try {
         await writeFileAtomic(config.queue.file, JSON.stringify({
-          upcoming: this.upcoming,
-          current: this.current,
-          history: this.history,
+          // Insertion tokens are process-local correlation only. A restart must
+          // not retain them or reconstruct attribution from a recovered queue.
+          upcoming: this.upcoming.map(queueItemForPersistence),
+          current: this.current ? queueItemForPersistence(this.current) : null,
+          ...(musicalDirectionEnabled() ? {
+            authorityEpoch: this.authorityEpoch,
+            requestSequence: this.requestSequence,
+            listenerReservations: this.listenerReservations,
+          } : {}),
+          history: this.history.map(queueItemForPersistence),
           airMessages: this.airMessages,
           // The rotate's boundary count (#1619). Snapshotted for the same
           // reason the queue itself is — a controller restart is routine, every
@@ -277,9 +298,27 @@ class Queue {
       // so a stale snapshot can't resurrect permanent "Up next" zombies.
       const cutoff = Date.now() - 2 * 60 * 60 * 1000;
       this.upcoming = (Array.isArray(stored.upcoming) ? stored.upcoming : [])
-        .filter((i: QueueItem) => i?.track?.title && new Date(i.queuedAt || 0).getTime() > cutoff);
+        .filter((i: QueueItem) => i?.track?.title && new Date(i.queuedAt || 0).getTime() > cutoff)
+        .map((item: QueueItem) => { delete item.queueToken; return item; });
+      if (musicalDirectionEnabled()) {
+        this.authorityEpoch = Number.isSafeInteger(stored.authorityEpoch) && stored.authorityEpoch >= 0
+          ? stored.authorityEpoch : 0;
+        this.requestSequence = Number.isSafeInteger(stored.requestSequence) && stored.requestSequence >= 0
+          ? stored.requestSequence : 0;
+        const queued = new Set(this.upcoming.map(i => i.humanRequestId).filter(Boolean));
+        this.listenerReservations = (Array.isArray(stored.listenerReservations) ? stored.listenerReservations : [])
+          .filter((r: ListenerReservation) => r && typeof r.id === 'string'
+            && Number.isSafeInteger(r.sequence) && r.sequence >= 0
+            && r.status === 'queued' && queued.has(r.id))
+          .sort((a: ListenerReservation, b: ListenerReservation) => a.sequence - b.sequence).slice(0, 32);
+        // Unresolved resolvers were killed by restart. Recover only queued
+        // identities, which are already represented in the queue snapshot.
+      }
       this.current = stored.current || null;
-      this.history = Array.isArray(stored.history) ? stored.history.slice(0, AIR_HISTORY_TRACKS) : [];
+      if (this.current) delete this.current.queueToken;
+      this.history = Array.isArray(stored.history)
+        ? stored.history.slice(0, AIR_HISTORY_TRACKS).map((item: QueueItem) => { delete item.queueToken; return item; })
+        : [];
       const historySince = this.airHistorySince();
       this.airMessages = Array.isArray(stored.airMessages)
         ? retainAirMessages(stored.airMessages, historySince)
@@ -546,6 +585,69 @@ class Queue {
     };
   }
 
+  // MI v2.3: listener admission establishes arrival order BEFORE the LLM
+  // resolves the request. Never use a display name as a request identity.
+  reserveListenerRequest(id: string) {
+    if (!musicalDirectionEnabled()) return;
+    if (this.listenerReservations.some(r => r.id === id)) return;
+    this.authorityEpoch++;
+    this.listenerReservations.push(newReservation(id, ++this.requestSequence));
+    // The unresolved request might only be a chat message. Fence in-flight
+    // picks, but do not erase a real movement until music is actually admitted.
+    this.persist();
+  }
+
+  finishListenerRequest(id: string) {
+    if (!musicalDirectionEnabled()) return;
+    const idx = this.listenerReservations.findIndex(r => r.id === id);
+    if (idx < 0 || this.listenerReservations[idx].status === 'queued') return;
+    this.listenerReservations.splice(idx, 1);
+    this.persist();
+    void this.drainToLiquidsoap();
+  }
+
+  private retireListenerReservation(id: string | undefined) {
+    if (!id || !musicalDirectionEnabled()) return;
+    const idx = this.listenerReservations.findIndex(r => r.id === id);
+    if (idx >= 0) this.listenerReservations.splice(idx, 1);
+  }
+
+  private lockedBlockAwaitingStart(): boolean {
+    // A current block may not be split; once its last member starts, the next
+    // physical seam is free for the listener request.
+    return this.upcoming.some(i => i.block?.locked)
+      || !!(this.current?.block?.locked && this.current.block.index < this.current.block.size);
+  }
+
+  // AI picks that are still pending in Liquidsoap can be revoked. A prefetched
+  // request is NOT_FOUND and remains tracked: the mixer owns the physical seam.
+  // Never assume removal succeeded based on a queue reordering alone.
+  private async supersedePendingAi() {
+    if (!musicalDirectionEnabled()) return;
+    for (const item of [...this.upcoming]) {
+      if (!item.aiPicked) continue;
+      if (!item.sent) {
+        this.upcoming.splice(this.upcoming.indexOf(item), 1);
+        this.log('steering', 'uncommitted AI successor superseded by human priority');
+        continue;
+      }
+      if (!item.track?.id) continue;
+      try {
+        const { rid, lane } = await liquidsoapControl.resolveDjQueueRidWithBed(item.track.id, 'dj_queue');
+        if (rid && await liquidsoapControl.removeFromDjQueue(rid, lane)) {
+          const idx = this.upcoming.indexOf(item);
+          if (idx >= 0) this.upcoming.splice(idx, 1);
+          this.log('steering', 'pending AI successor removed from mixer');
+        } else {
+          this.log('steering', 'AI successor already prefetched; human next at next feasible seam');
+        }
+      } catch (err) {
+        this.log('error', `AI successor cancellation unconfirmed: ${(err as Error).message}`);
+      }
+    }
+    this.persist();
+  }
+
   // Add a track to `upcoming` and kick off the Liquidsoap sender.
   //
   // `introScript` is rendered to a WAV by the drain and aired by airIntro() only
@@ -561,7 +663,21 @@ class Queue {
   // the line if the real seam lands too far from it — the forecast is made from
   // the on-air track's remaining play and goes badly wrong when the pick misses
   // that seam and auto.m3u fills the slot.
-  async push({ track, requestedBy = null, operator = false, block = null, intent = null, why = null, introScript = null, introKind = 'dj-speak', introPersona = null, aiPicked = false, allowDuplicate = false, linkPrev = null, linkClockAt = null }: QueuePushArgs) {
+  async push(
+    { track, requestedBy = null, operator = false, block = null, intent = null, why = null, introScript = null, introKind = 'dj-speak', introPersona = null, aiPicked = false, allowDuplicate = false, linkPrev = null, linkClockAt = null, priorityLane = null, humanRequestId }: QueuePushArgs,
+    onAccepted?: (receipt: QueueInsertionReceipt) => void,
+  ) {
+    // An explicit owner queue action fences a speculative Agent pick before
+    // any asynchronous mixer probe can surrender the event loop.
+    if (musicalDirectionEnabled() && operator) this.authorityEpoch++;
+    // Negotiate the physical handoff contract BEFORE the synchronous dedup +
+    // append point. A controller-only rollout must not claim physical priority
+    // when broadcast still runs an older Liquidsoap script.
+    const lane = musicalDirectionEnabled() && priorityLane && await liquidsoapControl.musicPrioritySupported()
+      ? priorityLane : null;
+    if (musicalDirectionEnabled() && priorityLane && !lane) {
+      this.log('steering', 'priority mixer unavailable; request joins legacy FIFO (not guaranteed next)');
+    }
     // The blocklist is absolute, so it sits above `allowDuplicate`.
     const blockHit = blocklist.hitOf(track);
     if (blockHit) {
@@ -577,15 +693,26 @@ class Queue {
     // song are both visible (#619) — no await between here and upcoming.push()
     // below, so it closes the race. `allowDuplicate` opts an operator action out.
     if (!allowDuplicate && track?.id) {
-      const dominated = this.upcoming.some(i => i.track?.id === track.id)
+      // A human may legitimately request a song the speculative AI already
+      // queued. Admit the HUMAN copy; the old AI copy is retired best-effort.
+      // Do not bypass duplicate HUMAN requests or repeat the current song.
+      const dominated = this.upcoming.some(i => i.track?.id === track.id
+        && !(musicalDirectionEnabled() && humanRequestId && i.aiPicked))
         || (this.current?.track?.id === track.id);
       if (dominated) {
         this.log('dedup-skip', `${track.title} -- ${track.artist} (already queued)`);
         return -1;
       }
     }
+    // Persist the authoritative reroute before exposing an item in upcoming.
+    // If private state cannot be saved, the queue remains unchanged.
+    if (musicalDirectionEnabled() && (operator || humanRequestId)) musicDirection.humanAdmitted();
     const item = {
       track, requestedBy, operator, intent, why, introScript, introKind, introPersona, aiPicked,
+      ...(lane ? { priorityLane: lane } : {}),
+      ...(humanRequestId && musicalDirectionEnabled() ? { humanRequestId } : {}),
+      ...(onAccepted || (musicalDirectionEnabled() && (humanRequestId || operator || lane))
+        ? { queueToken: randomBytes(16).toString('hex') } : {}),
       block: block ?? undefined,
       // Only stamp a back-announce target when there's actually an intro/link to
       // air against it; a bare track carries no claim about what preceded it.
@@ -603,6 +730,14 @@ class Queue {
       confirmedInLiquidsoap: false,
     };
     this.upcoming.push(item);
+    if (musicalDirectionEnabled() && humanRequestId) {
+      const reservation = this.listenerReservations.find(r => r.id === humanRequestId);
+      if (reservation) reservation.status = 'queued';
+    }
+    if (lane) this.pendingHumanDrain = true;
+    if (onAccepted && item.queueToken) {
+      try { onAccepted({ item, token: item.queueToken }); } catch { /* audit cannot affect queue acceptance */ }
+    }
     // A block's members are deliberately SILENT here and the route logs one
     // summary line instead (#1622 FR 4). The booth log is a 200-entry ring the
     // operator reads back through, and thirty consecutive "queued" lines off a
@@ -613,16 +748,18 @@ class Queue {
     }
     this.warnIfSwallowedByCrossfade(item);
     this.persist();
-    this.drainToLiquidsoap();  // fire-and-forget
+    if (lane && musicalDirectionEnabled()) void this.supersedePendingAi();
+    void this.drainToLiquidsoap();  // priority handoff must not wait on RID cleanup
     return this.upcoming.length;
   }
 
-  async pushAiPick(args: QueuePushArgs, target: PickTarget): Promise<number | 'stale'> {
-    if (!pickTargetValid(target, this.current, this.upcoming)) {
+  async pushAiPick(args: QueuePushArgs, target: PickTarget, onAccepted?: (receipt: QueueInsertionReceipt) => void): Promise<number | 'stale'> {
+    if ((musicalDirectionEnabled() && target.authorityEpoch !== this.authorityEpoch)
+        || !pickTargetValid(target, this.current, this.upcoming)) {
       this.log('stale-pick', `stale pick dropped: ${args.track.title} was selected for ${target.item.track.title}, but that successor slot changed before commit`);
       return 'stale';
     }
-    return this.push(args);
+    return this.push(args, onAccepted);
   }
 
   // A request whose whole playable span is under the crossfade is buffered into
@@ -838,11 +975,27 @@ class Queue {
   }
 
   applyMixTransition(item: QueueItem) {
-    const persona: Persona | null = settings.getEffectivePersona();
     if (!item?.track) return;
-    // Persona flipped out of DJ mode between pick and drain: no flag may survive.
-    if (!persona?.djMode) {
+    // One bounded record of the effective transition policy. Logging never
+    // supplies evidence that Liquidsoap actually rendered an effect.
+    const requestedEffects = TRANSITION_EFFECTS.filter(kind => !!item.track[kind]);
+    const rejectionReasons: Record<string, string> = {};
+    const observe = (stage: string, reason: string | null = null) => {
+      if (!settings.musicMixingEnabled()) return;
+      const admitted = TRANSITION_EFFECTS.filter(kind => !!item.track[kind]);
+      logEvent('mix.transition.policy', {
+        trackId: item.track.id || null, stage, reason,
+        requested: requestedEffects, admitted,
+        rejected: requestedEffects.filter(kind => !admitted.includes(kind))
+          .map(kind => ({ kind, reason: rejectionReasons[kind] ?? reason ?? 'validation' })),
+        exitCrossSec: item.track.crossSec ?? null,
+      });
+    };
+    // The persona may flip between pick and drain; only the audio-mixing gate
+    // decides whether the queued treatment survives. Voice remains separate.
+    if (!settings.effectsActive()) {
       if (item.track.sweep || item.track.washout || item.track.blend || item.track.dissolve || item.track.chop || item.track.loop) this.stripEffect(item.track, 'dj mode off');
+      observe('disabled', 'music_effects_disabled');
       return;
     }
 
@@ -852,6 +1005,7 @@ class Queue {
     for (const kind of TRANSITION_EFFECTS) {
       if (item.track[kind] && !settings.effectEnabled(kind)) {
         delete item.track[kind];
+        rejectionReasons[kind] = 'operator_effect_switch_off';
         this.log('mix', `${kind} dropped (switched off in settings)`);
       }
     }
@@ -861,6 +1015,7 @@ class Queue {
     if (!prevTrack) {
       // Nothing on-air to validate against: an effect would garnish silence.
       if (item.track.sweep || item.track.washout || item.track.blend || item.track.dissolve || item.track.chop || item.track.loop) this.stripEffect(item.track, 'no predecessor');
+      observe('no_predecessor', 'no_predecessor');
       return;
     }
 
@@ -929,6 +1084,7 @@ class Queue {
       for (const k of ['sweep', 'blend', 'dissolve', 'chop'] as const) {
         if (item.track[k]) {
           delete item.track[k];
+          rejectionReasons[k] = 'rendered_stem_seam';
           this.log('mix', `${k} dropped (the seam into this pick is a rendered stem blend)`);
         }
       }
@@ -947,6 +1103,7 @@ class Queue {
         : item.track.washoutAuto ? null : 'normal';
     const last2 = this._recentEffects.slice(-2);
     if (choice && choice !== 'normal' && last2.length >= 2 && last2.every(k => k === choice)) {
+      rejectionReasons[choice] = 'third_identical_effect';
       this.stripEffect(item.track, `variety — third ${choice} in a row`);
     }
     if (choice) {
@@ -958,10 +1115,12 @@ class Queue {
     // stripping here keeps the pick log honest.
     if (item.track.sweep && prevTrack.loop) {
       delete item.track.sweep;
+      rejectionReasons.sweep = 'prior_exit';
       this.log('mix', 'sweep dropped (previous track already exits through a loop)');
     }
     if (item.track.sweep && !mix.effectAllowedFor('sweep', cur, next)) {
       delete item.track.sweep;
+      rejectionReasons.sweep = 'incompatible_pair';
       this.log('mix', 'sweep dropped (tracks too compatible — beat-blend beats a sweep)');
     }
     if (item.track.sweep) this.log('mix', `sweep armed → ${item.track.title}`);
@@ -969,10 +1128,12 @@ class Queue {
     // since the handover exposes a clash rather than hiding it.
     if (item.track.blend && prevTrack.loop) {
       delete item.track.blend;
+      rejectionReasons.blend = 'prior_exit';
       this.log('mix', 'blend dropped (previous track already exits through a loop)');
     }
     if (item.track.blend && !mix.effectAllowedFor('blend', cur, next)) {
       delete item.track.blend;
+      rejectionReasons.blend = 'incompatible_pair';
       this.log('mix', 'blend dropped (tracks clash — a handover needs a compatible pair)');
     }
     if (item.track.blend) this.log('mix', `blend armed → ${item.track.title}`);
@@ -981,10 +1142,12 @@ class Queue {
     // both shape the same outgoing ending.
     if (item.track.dissolve && (prevTrack.washout || prevTrack.loop)) {
       delete item.track.dissolve;
+      rejectionReasons.dissolve = 'prior_exit';
       this.log('mix', `dissolve dropped (previous track already exits through a ${prevTrack.washout ? 'washout' : 'loop'})`);
     }
     if (item.track.dissolve && !mix.effectAllowedFor('dissolve', cur, next)) {
       delete item.track.dissolve;
+      rejectionReasons.dissolve = 'incompatible_pair';
       this.log('mix', 'dissolve dropped (tracks too compatible — a blend keeps the groove a wash would kill)');
     }
     if (item.track.dissolve) this.log('mix', `dissolve armed → ${item.track.title}`);
@@ -993,10 +1156,12 @@ class Queue {
     // been sent. Yields to a previous-track washout, same as the dissolve.
     if (item.track.chop && (prevTrack.washout || prevTrack.loop)) {
       delete item.track.chop;
+      rejectionReasons.chop = 'prior_exit';
       this.log('mix', `chop dropped (previous track already exits through a ${prevTrack.washout ? 'washout' : 'loop'})`);
     }
     if (item.track.chop && !mix.effectAllowedFor('chop', cur, next)) {
       delete item.track.chop;
+      rejectionReasons.chop = 'incompatible_pair';
       this.log('mix', 'chop dropped (tracks too compatible — a beat-blend beats a cut)');
     }
     if (item.track.chop) {
@@ -1008,6 +1173,7 @@ class Queue {
     // tempo. Hard data gate: it needs a measured BPM for a bar length.
     if (item.track.loop && !(next.bpm && next.bpm > 0)) {
       delete item.track.loop;
+      rejectionReasons.loop = 'missing_tempo';
       this.log('mix', 'loop dropped (no measured tempo — a loop needs a bar length)');
     }
     if (item.track.loop) {
@@ -1035,6 +1201,7 @@ class Queue {
         this.log('mix', `transition stinger armed (${fx}) → ${item.track.title}`);
       }
     }
+    observe('validated');
   }
 
   // Seconds before the on-air track's EFFECTIVE end (min of tagged duration
@@ -1153,12 +1320,11 @@ class Queue {
     return cut.cueOutSec;
   }
 
-  // Whether pair-aware drains are in effect. DJ-mode only: both consumers of
-  // the hold no-op without djMode, so holding would cost dj_queue visibility
-  // for nothing. Non-DJ personas keep the eager drain byte-for-byte.
+  // Pair-aware mixing is music policy, not voice policy. Default OFF for
+  // non-DJ personas unless explicitly opted in (v2.5.1 parity).
   pairDrainActive(): boolean {
     return settings.get().transitions?.pairDrain !== false
-      && !!settings.getEffectivePersona()?.djMode;
+      && settings.effectsActive();
   }
 
   // Basenames of rendered transition clips that haven't AIRED yet. A clip rides
@@ -1180,7 +1346,7 @@ class Queue {
   // ending-aware canvas is narrowed, never widened (the pair value wins only
   // when SHORTER).
   applyPairStamps(item: QueueItem, successor: QueueItem) {
-    if (!settings.getEffectivePersona()?.djMode) return;
+    if (!settings.effectsActive()) return;
     if (item.track.washout || item.track.loop) return;
     const cur = this.mixAnalysisFor(item.track);
     const next = this.mixAnalysisFor(successor.track);
@@ -1198,6 +1364,10 @@ class Queue {
     item.track.crossSec = existing != null ? Math.min(existing, secs) : secs;
     this.log('mix', `pair blend ${item.track.crossSec}s: ${item.track.title} → ${successor.track.title}`
       + (existing != null && existing < secs ? ' (ending canvas kept)' : ''));
+    if (settings.musicMixingEnabled()) logEvent('mix.transition.pair_stamped', {
+      outgoingId: item.track.id || null, incomingId: successor.track.id || null,
+      crossSec: item.track.crossSec, source: existing != null && existing < secs ? 'ending_canvas' : 'pair_analysis',
+    });
   }
 
   // Walk `upcoming` and feed unsent items to Liquidsoap one at a time, spaced
@@ -1209,6 +1379,7 @@ class Queue {
   // deadline the item drains with track-intrinsic stamps only.
   async drainToLiquidsoap(force = false) {
     if (this.senderBusy) {
+      if (musicalDirectionEnabled()) this.pendingHumanDrain = true;
       // A forced drain must not vanish into a busy sender (a render or slow TTS
       // can hold the mutex for tens of seconds). Flag it and the in-flight
       // drain re-runs forced on release.
@@ -1217,17 +1388,21 @@ class Queue {
     }
     this.senderBusy = true;
     try {
+      const priorityAvailable = musicalDirectionEnabled() && await liquidsoapControl.musicPrioritySupported();
       while (true) {
-        const item = this.upcoming.find(i => !i.sent);
+        const item = priorityAvailable
+          ? choosePendingMusic(this.upcoming, this.listenerReservations, this.lockedBlockAwaitingStart())
+          : this.upcoming.find(i => !i.sent) ?? null;
         if (!item) break;
 
         const idx = this.upcoming.indexOf(item);
-        const hasSuccessor = idx >= 0 && idx + 1 < this.upcoming.length;
+        const hasSuccessor = idx >= 0 && idx + 1 < this.upcoming.length
+          && !item.priorityLane && !this.upcoming[idx + 1]?.priorityLane;
         // The clock governing this item's drain is the end of the track it will
         // FOLLOW — the on-air clock extended past sent-but-unaired items ahead,
         // or every other seam loses its pair stamps. `force` (clip-as-track
         // recovery) never holds, but a known successor still earns its stamps.
-        const action = force
+        const action = item.priorityLane ? 'send-intrinsic' : force
           ? (hasSuccessor ? 'send-pair' : 'send-intrinsic')
           : drainAction({
               pairDrain: this.pairDrainActive(),
@@ -1282,15 +1457,15 @@ class Queue {
         if (!this.upcoming.includes(item)) continue;
 
         // Shape the transition INTO this track from its compatibility with the
-        // one it follows. Gated on djMode and on both tracks being analysed.
+        // one it follows. Gated on eligible music mix policy and both tracks being analysed.
         this.applyMixTransition(item);
 
         // Loudness normalisation, on EVERY track, not just DJ mode.
         await this.applyLoudnessGain(item.track);
 
-        // The bed, if wanted. dj_queue is FIFO, so it goes over BEFORE the
-        // track URI below.
-        await this.maybePushBed(item);
+        // Priority lanes have no associated bed lane. Never strand a bed in
+        // normal dj_queue ahead of a human-authorized track.
+        if (!item.priorityLane) await this.maybePushBed(item);
 
         const maxDurationSec = item.requestedBy ? null : settings.effectiveMaxTrackSec();
         const itemDurSec = knownDurationSec(item.track);
@@ -1382,6 +1557,7 @@ class Queue {
           cueOutSec: cueOutCandidates.length ? Math.min(...cueOutCandidates) : null,
           cueInSec: item.cueInSec ?? null,
           resolveProbeId: item.resolveProbeId,
+          queueToken: item.queueToken,
         });
         if (trim.cueInSec != null || trim.cueOutSec != null) {
           this.log('mix', `silence trimmed on "${item.track.title}"${trim.cueInSec != null ? ` head ${trim.cueInSec}s` : ''}${trim.cueOutSec != null ? ` tail from ${trim.cueOutSec}s` : ''}`);
@@ -1389,7 +1565,19 @@ class Queue {
         // Longer than the default 1.5s wait: with a clip following, two
         // back-to-back writes are normal and a missed 1.0s poll must not
         // overwrite an unconsumed handoff.
-        await writeHandoff(config.liquidsoap.queueFile, uri, { maxWaitMs: 5000 });
+        // Cancellation or a newer human request may have invalidated an AI
+        // item during a slow gain/trim/intro await. Never hand it off anyway.
+        if (!this.upcoming.includes(item)) continue;
+        const handoffFile = item.priorityLane === 'listener'
+          ? config.liquidsoap.listenerPriorityFile
+          : item.priorityLane === 'operator' ? config.liquidsoap.operatorPriorityFile
+          : config.liquidsoap.queueFile;
+        await writeHandoff(handoffFile, uri, { maxWaitMs: 5000 });
+        if (settings.musicMixingEnabled()) logEvent('mix.transition.handoff', {
+          trackId: item.track.id || null, outgoingCrossSec: item.track.crossSec ?? null,
+          entryEffects: TRANSITION_EFFECTS.filter(kind => !!item.track[kind]),
+          hasKnownSuccessor: !!successor, stemClipPrepared: !!item.stemBlend,
+        });
         if (item.stemBlend) {
           // The clip rides behind its outgoing track, annotated as the INCOMING
           // one so now-playing flips at the blend. Reuse the successor the blend
@@ -1420,7 +1608,11 @@ class Queue {
       this.senderBusy = false;
       if (this.pendingForceDrain) {
         this.pendingForceDrain = false;
+        this.pendingHumanDrain = false;
         void this.drainToLiquidsoap(true);
+      } else if (this.pendingHumanDrain) {
+        this.pendingHumanDrain = false;
+        void this.drainToLiquidsoap();
       }
     }
   }
@@ -1670,6 +1862,24 @@ class Queue {
   // airPendingVoice so no second matcher can drift out of step.
   matchUpcomingIndex(np: NowPlaying | null): number {
     if (!np) return -1;
+    // A rendered stem seam IS the first audible portion of the incoming AI
+    // track. Its clip intentionally carries no queue token; bind only the
+    // already-sent exact successor explicitly stamped stemSeam, never a
+    // queued human copy with the same Subsonic id.
+    if (musicalDirectionEnabled() && (np.subwave_clip === true || np.subwave_clip === '1')) {
+      return this.upcoming.findIndex(u => u.sent && u.aiPicked && u.stemSeam
+        && u.track.id && u.track.id === np.subsonic_id);
+    }
+    // When a token is present it is authoritative. A stale/rescinded track
+    // with the same Subsonic id must never steal the later request's identity.
+    if (typeof np.subwave_queue_token === 'string' && /^[0-9a-f]{32}$/.test(np.subwave_queue_token)) {
+      const byToken = this.upcoming.findIndex(u => u.sent && u.queueToken === np.subwave_queue_token);
+      if (byToken >= 0) return byToken;
+      // A recovered item has no token by design; permit legacy fallback only
+      // for these un-attributable recovered items, not any live tokened item.
+      const recovered = this.upcoming.findIndex(u => u.sent && !u.queueToken && u.track.id === np.subsonic_id);
+      return recovered;
+    }
     let idx = -1;
     if (np.subsonic_id) {
       idx = this.upcoming.findIndex(u => u.track.id && u.track.id === np.subsonic_id);
@@ -1678,6 +1888,14 @@ class Queue {
       idx = this.upcoming.findIndex(
         u => u.track.title === np.title && (u.track.artist || '') === (np.artist || '')
       );
+    }
+    if (musicalDirectionEnabled() && idx >= 0) {
+      // Never borrow a live, tokened HUMAN request's identity from a merely
+      // matching auto/older-AI play. A post-restart item has no token and may
+      // be reconciled for queue progress, but is not a verified human anchor.
+      return this.upcoming.findIndex(u => u.sent && !u.queueToken
+        && ((np.subsonic_id && u.track.id === np.subsonic_id)
+          || (u.track.title === np.title && (u.track.artist || '') === (np.artist || ''))));
     }
     return idx;
   }
@@ -2031,14 +2249,46 @@ class Queue {
   // Called by the now-playing watcher when Liquidsoap reports a new track.
   onTrackStarted(np: NowPlaying | null) {
     if (!np || !np.title) return;
-    const key = `${np.subsonic_id || ''}|${np.title}|${np.artist || ''}`;
+    // Audit attribution is token-only and deliberately independent of the
+    // legacy id/title playback matcher below. Stem clips carry the incoming
+    // song identity but never this token.
+    const queueToken = exactV2StartToken(np, this.current, this.upcoming);
+    if (queueToken) observeV2QueueStart(queueToken);
+    // Use the mixer's stable start stamp, not the controller's watcher clock.
+    // After a process restart, the same currently-airing track must NOT be
+    // counted a second time as a fresh human anchor or movement advance.
+    const mixerStamp = typeof np.timestamp === 'number' && Number.isSafeInteger(np.timestamp) && np.timestamp > 0
+      ? String(np.timestamp) : null;
+    const key = `${np.subsonic_id || ''}|${np.title}|${np.artist || ''}`
+      + (musicalDirectionEnabled()
+        ? `|${np.subwave_queue_token || ''}|${mixerStamp ?? ''}` : '');
     if (key === this.lastSeenKey) return;
+    // A full track beginning at the cue-in after its stem-blend clip is the
+    // SAME audible song, not a second track start. The clip's source item and
+    // token are still on `current`; require that exact token to suppress the
+    // continuation, not just a matching title or Subsonic ID.
+    if (musicalDirectionEnabled() && np.subwave_clip !== true && np.subwave_clip !== '1'
+        && this.current?.stemClipStarted && np.subsonic_id === this.current.track.id
+        && (typeof np.timestamp === 'number' && Number.isSafeInteger(np.timestamp))
+        && Number.isFinite(Date.parse(this.current.startedAt ?? ''))
+        && Math.abs(np.timestamp * 1000 - Date.parse(this.current.startedAt!)) <= 120_000
+        && (!this.current.queueToken || np.subwave_queue_token === this.current.queueToken)) {
+      this.lastSeenKey = key;
+      return;
+    }
+    if (musicalDirectionEnabled() && mixerStamp && musicDirection.alreadyObservedStart(key)
+        && this.current?.track?.id === np.subsonic_id && this.current?.track?.title === np.title) {
+      this.lastSeenKey = key;
+      return;
+    }
 
     // Metadata matching a NOT-YET-SENT item means a rendered clip annotated as
     // that track is airing while the track never reached Liquidsoap. Consuming
     // it as played would orphan the track, so force-drain (bypassing the pair
     // hold) and leave lastSeenKey unset for the track's real fire.
-    if (np.subsonic_id && this.upcoming.some(u => !u.sent && u.track.id === np.subsonic_id)) {
+    if (np.subsonic_id && this.upcoming.some(u => !u.sent && u.track.id === np.subsonic_id)
+        && (!musicalDirectionEnabled() || np.subwave_clip === true || np.subwave_clip === '1')
+        && !this.upcoming.some(u => u.sent && u.queueToken && u.queueToken === np.subwave_queue_token)) {
       this.log('scheduler', `"${np.title}" fired while its queue item was still unsent — force-draining it (clip-as-track guard)`);
       void this.drainToLiquidsoap(true);
       return;
@@ -2093,18 +2343,25 @@ class Queue {
 
     // Same matcher airPendingVoice used above, so the two agree on the item.
     const idx = this.matchUpcomingIndex(np);
+    let verifiedEditorialSource: 'listener' | 'admin' | 'auto' = 'auto';
 
     if (idx >= 0) {
       // FIFO, so `idx > 0` means Liquidsoap already consumed those items (a
       // restart missed their transitions). Splice them or they linger forever.
-      const consumed = this.upcoming.splice(0, idx + 1);
-      if (idx > 0) {
+      const consumed = musicalDirectionEnabled()
+        ? this.upcoming.splice(idx, 1)
+        : this.upcoming.splice(0, idx + 1);
+      if (idx > 0 && !musicalDirectionEnabled()) {
         this.log('scheduler',
           `Dropped ${idx} queue item(s) Liquidsoap played during the downtime`);
       }
       const item = consumed[consumed.length - 1];
+      if (musicalDirectionEnabled()) verifiedEditorialSource = verifiedHumanStart(item, typeof np.subwave_queue_token === 'string' ? np.subwave_queue_token : null);
+      this.retireListenerReservation(item.humanRequestId);
       const source = item.aiPicked ? 'ai' : 'request';
-      this.current = { ...item, startedAt: new Date().toISOString(), source };
+      this.current = { ...item, startedAt: new Date().toISOString(), source,
+        ...(musicalDirectionEnabled() && (np.subwave_clip === true || np.subwave_clip === '1')
+          ? { stemClipStarted: true } : {}) };
       // A pre-render is keyed by the queued item and `current` is a spread
       // clone, so carry the lifecycle across before airIntro reuses it.
       this._introRenders.transfer(item, this.current);
@@ -2139,6 +2396,27 @@ class Queue {
         source: 'auto',
       };
       this.log('playing', `${np.title} — ${np.artist}`, { source: 'auto' });
+    }
+
+    // A mixer start confirms WHICH pair occurred, not that any particular
+    // Liquidsoap FX branch was audible. Avoid an invented effect-success claim.
+    if (settings.musicMixingEnabled() && outgoingPrev?.track) {
+      // Capture the synchronously established current track so TypeScript keeps
+      // the same narrowing inside the filter callback below.
+      const currentTrack = this.current.track;
+      const idMatches = !!np.subsonic_id && np.subsonic_id === currentTrack.id;
+      logEvent('mix.transition.mixer_start', {
+        outgoingId: outgoingPrev.track.id || null,
+        incomingId: np.subsonic_id || null,
+        identityMatchesQueue: idMatches,
+        plannedOutgoingCrossSec: outgoingPrev.track.crossSec ?? null,
+        outgoingExitEffects: TRANSITION_EFFECTS.filter(kind =>
+          (kind === 'washout' || kind === 'loop') && !!outgoingPrev.track[kind]),
+        incomingEntryEffects: idMatches ? TRANSITION_EFFECTS.filter(kind =>
+          kind !== 'washout' && kind !== 'loop' && !!currentTrack[kind]) : [],
+        // No audible duration/FX confirmation is available without mixer instrumentation.
+        audibleEffectConfirmed: false,
+      });
     }
 
     // Record the play into the live session's chat history.
@@ -2225,6 +2503,63 @@ class Queue {
       },
     });
 
+    if (musicalDirectionEnabled()) {
+      try {
+        // An insertion token may identify a queue item even when a malformed
+        // mixer marker names a different song. That can preserve queue recovery,
+        // but it cannot prove musical identity or authorize a human music anchor.
+        // Flag-off preserves the existing v2.3/v2.4 behavior exactly.
+        const exactMixerIdentity = !!np.subsonic_id && this.current.track?.id === np.subsonic_id;
+        const verifiedFacts = trajectoryEnabled() && exactMixerIdentity
+          ? verifiedMixerStartFacts(np.subsonic_id, this.current.track) : null;
+        const listenerExpression = directorV3Enabled() && exactMixerIdentity
+          && verifiedEditorialSource === 'listener'
+          ? takeListenerExpression(this.current.humanRequestId) : null;
+        musicDirection.onTrackStarted({
+          eventId: key,
+          trackId: trajectoryEnabled() && !exactMixerIdentity ? null : this.current.track?.id ?? null,
+          title: trajectoryEnabled() && !exactMixerIdentity ? np.title : this.current.track?.title ?? np.title,
+          artist: trajectoryEnabled() && !exactMixerIdentity ? np.artist ?? null : this.current.track?.artist ?? np.artist ?? null,
+          source: trajectoryEnabled() && !exactMixerIdentity ? 'auto' : verifiedEditorialSource,
+          showId: onAirShow?.id ?? null,
+          at: Date.parse(this.current.startedAt ?? '') || Date.now(),
+          ...(listenerExpression ? { listenerExpression } : {}),
+          ...(musicalDirectorV2Enabled() ? {
+            queueToken: queueToken ?? null,
+            energy: trajectoryEnabled() ? verifiedFacts?.energy ?? null
+              : typeof this.current.track.energy === 'string' ? this.current.track.energy : null,
+            moods: trajectoryEnabled() ? verifiedFacts?.moods ?? null
+              : Array.isArray(this.current.track.moods) ? this.current.track.moods : null,
+            genre: trajectoryEnabled() ? verifiedFacts?.genre ?? null
+              : typeof this.current.track.genre === 'string' ? this.current.track.genre : null,
+          } : {}),
+        });
+        // Separate low-frequency editorial work never blocks the mixer watcher
+        // or the immediate next-track pick. Exact mixer ID + a durable start
+        // are mandatory; missing/mismatched identity is not an LLM seed.
+        if (directorV3Enabled() && exactMixerIdentity) {
+          const showId = onAirShow?.id ?? null;
+          // Refresh acoustics from verified history independently of LLM picks.
+          // This read never queues audio, commits a direction or blocks playback.
+          const snap = musicDirection.snapshot(showId);
+          if (snap?.movement && !snap.steering) {
+            void inspectVerifiedTrajectory(showId,
+              musicDirection.recentVerifiedStarts(showId, 8, snap.movement.startedAt),
+              snap.movement.energy, snap.movement.startedAt).catch(() => null);
+          }
+          void observeDirectorV3({ eventId: key, trackId: np.subsonic_id!, showId,
+            at: Date.parse(this.current.startedAt ?? '') || Date.now(),
+            source: verifiedEditorialSource,
+            ...(listenerExpression ? { listenerExpression } : {}) });
+        }
+      } catch (err) {
+        this.log('error', `musical direction update failed: ${(err as Error).message}`);
+      }
+      // A newly started human track releases the next reserved request; the
+      // end of a locked block releases the priority lane at this boundary.
+      void this.drainToLiquidsoap();
+    }
+
     this.persist();  // upcoming/current/history all just changed
 
     // Auto-DJ: with nothing queued, hand a track-started event to the session
@@ -2245,8 +2580,8 @@ class Queue {
   // Fire-and-forget; pickerBusy is the reentry guard.
   runPickCycle({ isAutonomous, predecessorItem = null }: { isAutonomous: boolean; predecessorItem?: QueueItem | null }) {
     const pickTarget: PickTarget = predecessorItem
-      ? { kind: 'held-tail', item: predecessorItem }
-      : { kind: 'current', item: this.current! };
+      ? { kind: 'held-tail', item: predecessorItem, ...(musicalDirectionEnabled() ? { authorityEpoch: this.authorityEpoch } : {}) }
+      : { kind: 'current', item: this.current!, ...(musicalDirectionEnabled() ? { authorityEpoch: this.authorityEpoch } : {}) };
     let wantLink = false;
     if (this.autoLink && isAutonomous && this.history[0]) {
       this.tracksUntilLink--;
@@ -2518,8 +2853,10 @@ class Queue {
     const trackId = item.track?.id || '';
 
     if (item.sent) {
-      const { rid, bedRid } = await liquidsoapControl.resolveDjQueueRidWithBed(trackId);
-      if (!rid || !(await liquidsoapControl.removeFromDjQueue(rid))) {
+      const { rid, bedRid, lane } = await liquidsoapControl.resolveDjQueueRidWithBed(
+        trackId, item.priorityLane === 'listener' ? 'listener_priority_queue'
+          : item.priorityLane === 'operator' ? 'operator_priority_queue' : 'dj_queue');
+      if (!rid || !(await liquidsoapControl.removeFromDjQueue(rid, lane))) {
         return { ok: false, reason: 'already-playing' };
       }
       // The bed ahead of this track is its own dj_queue entry with no
@@ -2577,6 +2914,8 @@ class Queue {
 
     const idx = this.upcoming.indexOf(item);
     if (idx !== -1) this.upcoming.splice(idx, 1);
+    this.retireListenerReservation(item.humanRequestId);
+    if (musicalDirectionEnabled()) this.authorityEpoch++;
     this.log('scheduler', `operator removed from queue: ${item.track.title} — ${item.track.artist}`);
     this.persist();
     return { ok: true };
@@ -2908,7 +3247,7 @@ class Queue {
   // touches disk.
   startWatcher() {
     const tick = async () => {
-      this._nowPlaying = await this.readNowPlayingFromDisk();
+      this._nowPlaying = await this.readNowPlayingInternalFromDisk();
       this._nowPlayingFresh = true;
       this.onTrackStarted(this._nowPlaying);
       // Beds ride this tick rather than a poller of their own: 1.5s is already
@@ -2946,9 +3285,8 @@ class Queue {
       // Keep each airing's reason with that airing, not a session/track-id join
       // that loses old comments or assigns a later repeat's reason to this play.
       reason: i.aiPicked ? i.intent || undefined : undefined,
-      // Structured facts behind a pick with no prose (the fallback receipt the
-      // AIR log prints). Absent for a listener request or a manual push, which
-      // have no picker decision behind them.
+      // Preserve the facts behind a fallback on this airing rather than
+      // trying to reconstruct them from a later picker state.
       why: i.why || undefined,
       sent: i.sent,
       // The operator block this row belongs to (#1622 FR 4), or absent. Carries
@@ -2981,15 +3319,15 @@ class Queue {
   // copy; a direct read until the first tick lands (or with no watcher, e.g.
   // one-off scripts). Returns a COPY: callers enrich the object in place and
   // must not leak those fields into the shared cache.
-  async getNowPlaying() {
+  async getNowPlaying(): Promise<any> {
     const np = this._nowPlayingFresh
       ? this._nowPlaying
-      : await this.readNowPlayingFromDisk();
-    return np ? { ...np } : null;
+      : await this.readNowPlayingInternalFromDisk();
+    return publicNowPlaying(np);
   }
 
   // Read the now-playing JSON Liquidsoap writes
-  async readNowPlayingFromDisk() {
+  async readNowPlayingInternalFromDisk() {
     try {
       const raw = await readFile(config.liquidsoap.nowPlayingFile, 'utf8');
       return JSON.parse(raw);

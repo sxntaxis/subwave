@@ -1,5 +1,6 @@
 // Subsonic API client for Navidrome. Salt+token auth, never plaintext.
 
+import { normalizeNavidromeLyrics, type DisplayLyrics } from './lyrics-display.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { config } from '../config.js';
@@ -628,6 +629,16 @@ export async function getLyrics(songId) {
   }
 }
 
+// Full Navidrome lyric document for the current-airing listener view.
+// Keep provider credentials on the controller. Errors propagate to the endpoint
+// as unavailability, never as a misleading empty transcript.
+export async function getDisplayLyrics(songId: string): Promise<DisplayLyrics | null> {
+  // OpenSubsonic songLyrics v2 is opt-in; v1 sources still return their
+  // existing line/plain payload. Never fabricate cues when absent.
+  const raw = await call('getLyricsBySongId', { id: songId, enhanced: 'true' });
+  return normalizeNavidromeLyrics(songId, raw);
+}
+
 // Timed lyrics, preserving the per-line offsets getLyrics() drops (#1125) —
 // raw material for lyric-derived vocal ranges. null when none are indexed.
 // `startMs` is milliseconds from track start with the entry-level `offset`
@@ -833,13 +844,16 @@ export function getPlayableUri(song, resolveProbeId: string | null = null) {
 export function escAnnotate(s) {
   return String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
-export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cueOutSec?: number | null; cueInSec?: number | null; resolveProbeId?: string | null } = {}) {
+export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cueOutSec?: number | null; cueInSec?: number | null; resolveProbeId?: string | null; queueToken?: string | null } = {}) {
   const fields = [
     `title="${escAnnotate(song.title)}"`,
     `artist="${escAnnotate(song.artist)}"`,
     `album="${escAnnotate(song.album)}"`,
     `subsonic_id="${escAnnotate(song.id)}"`,
   ];
+  if (opts.queueToken != null) {
+    if (/^[0-9a-f]{32}$/.test(opts.queueToken)) fields.push(`subwave_queue_token="${opts.queueToken}"`);
+  }
   // Era year, never the raw `year` (#1418) — a reissue anthology carries the
   // reissue's date and every downstream surface inherits it. Unknown emits NO
   // year field rather than a wrong one.
@@ -905,6 +919,7 @@ export function getClipUri(song, clipPath: string, crossSec: number) {
     `album="${escAnnotate(song.album)}"`,
     `subsonic_id="${escAnnotate(song.id)}"`,
     'subwave_clip="1"',
+    'subwave_queue_token=""',
     `liq_cross_duration="${escAnnotate(crossSec)}"`,
   ];
   // No liq_amplify: the render already gain-matched both sources, so a stamp

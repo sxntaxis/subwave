@@ -19,7 +19,19 @@ import { resolveShowPlaylistPool, resolveExcludedPlaylistIds, type PlaylistPool 
 import { showNoRepeatGuard } from './show-recency.js';
 import * as likes from '../broadcast/likes.js';
 import { poolAnchor } from './picker-anchor.js';
-import { buildPickWhy, type PickWhy } from './pick-why.js';
+import { buildPickWhy } from './pick-why.js';
+import { composePoolSelection } from './pool-selection.js';
+import type { PickerSelectionObservation } from '../observability/picker-audit.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { getEssentiaReader, lookupV2WithStatus } from './essentia-evidence.js';
+import { attachCompleteMusicEvidence, attachMaximalMusicEvidence } from './music-evidence-profile.js';
+import { readVerifiedModelProfiles } from './music-evidence-reader.js';
+import { compareMusicalEvidence } from './musical-evidence-v2.js';
+import { orderByArousalDirection, type EnergyDirection } from './direction-rank.js';
+import { trajectoryEnabled, cachedPredecessor } from './trajectory-runtime.js';
+import { trajectoryRankCandidates } from './trajectory-rank.js';
+import { resolveEraYear } from './era-year.js';
+import { poolVerifiedHistory, type VerifiedAirplayContext } from '../broadcast/dj-agent/verified-airplay-context.js';
 
 // Raw Subsonic child, slimTrack library row, or Last.fm stub. A structural
 // superset of show-filter's FilterTrack and recency's CandidateLike.
@@ -33,6 +45,7 @@ interface Candidate {
   isCompilation?: boolean | null;
   yearUntrusted?: boolean | null;
   year?: number | string | null;
+  originalYear?: number | null;
   genre?: string | null;
   duration?: number | null;
   // Library rows spell it `durationSec`; both names must stay or the #1573
@@ -46,6 +59,9 @@ interface Candidate {
   structure?: unknown[] | null;
   _source?: string | null;
   _similarity?: number | null;
+  musical_evidence?: unknown;
+  predecessor_comparison?: unknown;
+  musical_evidence_status?: string;
 }
 
 export interface PickTelemetry {
@@ -76,6 +92,14 @@ interface QueueEntry {
 }
 
 const CANDIDATE_CAP = 18;
+type PoolFixture = {
+  build: typeof buildCandidates;
+  pick: typeof dj.pickNextTrack;
+};
+const poolFixture = new AsyncLocalStorage<PoolFixture>();
+export function withPoolPickerFixtureForTest<T>(fixture: PoolFixture, fn: () => T): T {
+  return poolFixture.run(fixture, fn);
+}
 const HISTORY_DEPTH = 4;
 
 // Per-source caps so the LLM sees a balanced mix rather than 15 similar songs.
@@ -154,21 +178,13 @@ function analysisFor(t: Candidate): { bpm: number | null; key: string | null; ke
   return library.bpmKeyFor(t);
 }
 
-// The AIR log's machine line: the tempo/key/CLAP/freshness facts the soft rank
-// itself scored, for a pick that carries no prose. Pure composition lives in
-// music/pick-why.ts; this only gathers. Every input is already on hand — the
-// anchor is the track the pick follows — so nothing extra is measured or
-// fetched except two audio vectors (a compare the library already holds).
-// Degrades by omission: an un-analysed track prints fewer chips, never zeros.
-function pickWhyFor(chosen: Candidate, anchor: Candidate | null): { why: PickWhy; text: string } {
+function pickWhyFor(chosen: Candidate, anchor: Candidate | null) {
   const own = analysisFor(chosen);
   const cur = anchor ? analysisFor(anchor) : { bpm: null, key: null };
   const aired = library.lastAiredInfo();
   const lastAiredMs = lastAiredMsOf(chosen, aired);
   return buildPickWhy({
     anchorBpm: cur.bpm,
-    // The seam meets the outgoing track's ENDING key and the incoming track's
-    // OPENING key — the same pair keyCompat scores in softRankByCompat.
     anchorKey: cur.keyEnd ?? cur.key,
     bpm: own.bpm,
     key: own.keyStart ?? own.key,
@@ -176,22 +192,6 @@ function pickWhyFor(chosen: Candidate, anchor: Candidate | null): { why: PickWhy
     daysSinceAired: lastAiredMs == null ? null : (Date.now() - lastAiredMs) / 86_400_000,
     neverAired: unairedFlag(chosen, aired) === true,
   });
-}
-
-export interface PoolPick {
-  song: Candidate;
-  // Prose on a successful pick; the machine line on a fallback.
-  reason: string | null;
-  source?: string | null;
-  decisionPath: string;
-  telemetry: PickTelemetry;
-  // Structured facts behind a pick with no prose (the fallback paths), so the
-  // player can print them as a receipt instead of a sentence. Absent on a real
-  // LLM pick, which has a reason of its own.
-  why?: PickWhy | null;
-  // Present only when the model chose a transition effect; applyMixTransition
-  // validates it.
-  transition?: string | null;
 }
 
 // Soft re-rank, never a filter: random base nudged up for tempo/harmonic
@@ -681,7 +681,7 @@ function slimAlbum(album: string | null | undefined, title: string | null | unde
 // genuinely holds no other artist is the RIGHT answer there: the caller then
 // keeps its own pick and logs the relaxation. Unset on every other call, which
 // leaves the ordinary pool byte-identical.
-export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; onAuditCandidates?: (ids: Array<string | undefined>) => void } = {}, explicitCurrent?: Candidate | null): Promise<PoolPick | null> {
+export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; directionEnergy?: EnergyDirection | null; editorialDirection?: { source: 'human'; kind: string; intent: string } | { source: 'autonomous'; movement: string; destination: string; next: string; energy: string | null } | null; verifiedHistory?: VerifiedAirplayContext | null; movementIntent?: 'build' | 'release' | 'hold' | 'contrast' | null; trajectoryActive?: boolean; trajectoryShowId?: string | null; trajectoryMovementStartedAt?: string | null; onAuditCandidates?: (ids: Array<string | undefined>) => void; poolVnext?: boolean; selection?: { predecessorId: string; recentAiredIds: string[] }; selectionAudit?: (observation: PickerSelectionObservation) => void } = {}, explicitCurrent?: Candidate | null) {
   await library.load();
   const stats = library.stats();
   // Sized off the MIRROR, not `stats.total`, which counts only tagged tracks.
@@ -745,12 +745,72 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     const key = artistRootKey({ artist: opts.avoidArtist });
     if (key) blockedArtists.add(key);
   }
-  const { candidates: rawCandidates, sources, strictInfo, playlistInfo } = await buildCandidates(ctx.dominantMood, recentIds, recentKeys, recentArtists, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, minTrackSec, noRepeat.exhaustive);
+  const build = poolFixture.getStore()?.build ?? buildCandidates;
+  const { candidates: rawCandidates, sources, strictInfo, playlistInfo } = await build(ctx.dominantMood, recentIds, recentKeys, recentArtists, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, minTrackSec, noRepeat.exhaustive);
 
   // Excluded playlists: hard drop, no never-starve fallback.
-  const candidates = excludedIds
+  const eligibleCandidates = excludedIds
     ? rawCandidates.filter((t) => t?.id && !excludedIds.has(t.id))
     : rawCandidates;
+  const composed = opts.poolVnext
+    ? await composePoolSelection(eligibleCandidates, opts.selection, opts.selectionAudit,
+        trajectoryEnabled() ? { coverageAware: true, movementIntent: opts.movementIntent ?? null } : undefined)
+    : eligibleCandidates;
+  // MI v3 maximizes verified evidence for EVERY eligible Pool shortlist,
+  // even before the Director has seeded a movement. Never admits a new ID.
+  const maximalV3 = trajectoryEnabled() && process.env.SUBWAVE_MI_DIRECTOR_V3 === '1';
+  const directionRanking = process.env.SUBWAVE_MUSIC_DIRECTOR_V2 === '1'
+    && (opts.directionEnergy || (trajectoryEnabled() && opts.trajectoryActive));
+  let candidates: Candidate[] = composed;
+  if ((directionRanking && composed.length > 1) || (maximalV3 && composed.length > 0)) {
+    try {
+      const reader = getEssentiaReader();
+      if (reader?.lookupV2) {
+        const ids = [...new Set<string>(composed.map(c => c.id)
+          .filter((id): id is string => typeof id === 'string' && !!id))].slice(0, 24);
+        const rows = new Map<string, any>();
+        if (maximalV3) {
+          const found = await readVerifiedModelProfiles(ids, reader);
+          for (const [id, row] of found.profiles) rows.set(id, row);
+        } else {
+          for (let offset = 0; offset < ids.length; offset += 12) {
+            const result = await lookupV2WithStatus(reader, ids.slice(offset, offset + 12));
+            if (result.status === 'ok') for (const [id, evidence] of result.rows) rows.set(id, evidence);
+          }
+        }
+        let enriched = maximalV3 ? attachMaximalMusicEvidence(composed, rows)
+          : attachCompleteMusicEvidence(composed, rows);
+        if (maximalV3) {
+          // The predecessor can be a held-tail, NOT-YET-AIRED track; compare
+          // the intended pair but never claim it was verified on air.
+          const predecessorId = currentTrack?.id;
+          const predecessor = predecessorId
+            ? (await readVerifiedModelProfiles([predecessorId], reader)).profiles.get(predecessorId) : null;
+          enriched = enriched.map(track => {
+            const evidence = rows.get(track?.id);
+            return {
+              ...track,
+              ...(!evidence ? { musical_evidence_status: 'missing_or_unavailable' } : {}),
+              ...(predecessor && evidence ? { predecessor_comparison: {
+                ...compareMusicalEvidence(predecessor, evidence,
+                  { sameShow: true, predecessorReliable: true, request: false }),
+                provenance: 'intended_next_pair_not_verified_airplay',
+              } } : {}),
+            };
+          });
+        }
+        if (directionRanking && composed.length > 1) {
+          const predecessorPoint = trajectoryEnabled() && opts.trajectoryActive
+            ? cachedPredecessor(opts.selection?.predecessorId,
+              opts.trajectoryShowId ?? null, opts.trajectoryMovementStartedAt) : null;
+          candidates = predecessorPoint
+            ? trajectoryRankCandidates(enriched, predecessorPoint, opts.directionEnergy ?? null, false,
+                opts.movementIntent === 'contrast' ? 'contrast' : null)
+            : orderByArousalDirection(enriched, opts.directionEnergy ?? null);
+        } else candidates = enriched;
+      }
+    } catch { /* optional acoustic reader never interrupts music */ }
+  }
   // Observe precisely the final list, immediately before its existing model
   // boundary. The callback is best-effort and performs no candidate work.
   try { opts.onAuditCandidates?.(candidates.map((c) => c?.id)); } catch {}
@@ -810,7 +870,14 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
 
   const airedNow = library.lastAiredInfo();
 
-  const recentPlays = summariseRecent(queue);
+  const verifiedInput = trajectoryEnabled() && opts.verifiedHistory?.entries.length
+    ? currentTrack === queue.current?.track
+      ? poolVerifiedHistory(opts.verifiedHistory, queue.current?.track?.id, queue.current?.startedAt)
+      // A held-tail predecessor has not aired. Keep the real on-air song in
+      // history and never assign its H-ref to the speculative predecessor.
+      : { recentPlays: opts.verifiedHistory.entries, currentHistoryRef: undefined }
+    : null;
+  const recentPlays = verifiedInput ? verifiedInput.recentPlays : summariseRecent(queue);
   // Guarded: picker-test.mjs uses a stub queue with no such method.
   const recentTransitions = typeof queue.recentTransitionChoices === 'function'
     ? queue.recentTransitionChoices()
@@ -819,7 +886,8 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   let pickRaw;
   try {
     // Same show-brief plumbing as the agent picker, whose fallback this is.
-    pickRaw = await dj.pickNextTrack({
+    const pick = poolFixture.getStore()?.pick ?? dj.pickNextTrack;
+    pickRaw = await pick({
       show: activeShow
         ? {
             name: activeShow.name,
@@ -846,7 +914,10 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
           artist: c.artist,
           // Absent-when-empty throughout; nulls cost hundreds of tokens.
           album: slimAlbum(c.album, c.title),
-          year: c.year || undefined,
+          year: trajectoryEnabled()
+            ? resolveEraYear(c.year ?? rec?.year, c.originalYear ?? rec?.originalYear,
+                c.yearUntrusted ?? rec?.yearUntrusted ?? c.isCompilation ?? rec?.isCompilation) ?? undefined
+            : c.year || undefined,
           // All genre tags comma-joined, not just the primary one.
           genre: subsonic.songGenres(c).join(', ') || undefined,
           moods: moods.length ? moods : undefined,
@@ -858,6 +929,13 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
           key: a.key ?? undefined,
           // Perceptual energy 0..1 (mean pace), decoupled from BPM.
           pace: c.paceMean ?? rec?.paceMean ?? undefined,
+          ...(maximalV3 ? {
+            audio_moods: Array.isArray(rec?.audioMoods) ? rec.audioMoods.slice(0, 12) : undefined,
+            lastfm_tags: Array.isArray(rec?.lastfmTags) ? rec.lastfmTags.slice(0, 24) : undefined,
+            loudness_lufs: rec?.loudnessLufs ?? undefined,
+            peak_db: rec?.peakDb ?? undefined,
+            key_ranges: Array.isArray(rec?.keyRanges) ? rec.keyRanges : undefined,
+          } : {}),
           // Mirrors the agent picker's `sections`.
           sections: library.sectionCount(c) ?? library.sectionCount(rec) ?? undefined,
           // Instrumental flag from measured vocal ranges ([] = no vocals).
@@ -868,9 +946,15 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
           source: c._source || null,
           // Cosine similarity to the current track, KNN sources only.
           similarity: c._similarity != null ? Math.round(c._similarity * 100) / 100 : undefined,
+          // Evidence was used to order the shortlist; do not discard it before
+          // the final LLM sees the candidates and the intended-pair comparisons.
+          ...(maximalV3 && c.musical_evidence ? { musical_evidence: c.musical_evidence } : {}),
+          ...(maximalV3 && c.predecessor_comparison ? { predecessor_comparison: c.predecessor_comparison } : {}),
+          ...(maximalV3 && c.musical_evidence_status ? { musical_evidence_status: c.musical_evidence_status } : {}),
         };
       }),
       recentPlays,
+      ...(trajectoryEnabled() && opts.editorialDirection ? { editorialDirection: opts.editorialDirection } : {}),
       context: ctx,
       // The on-air anchor: the criteria ask the model to match its tempo.
       current: currentTrack ? (() => {
@@ -879,6 +963,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
         return {
           title: currentTrack.title,
           artist: currentTrack.artist,
+          ...(verifiedInput?.currentHistoryRef ? { historyRef: verifiedInput.currentHistoryRef } : {}),
           bpm: ca.bpm ?? undefined,
           key: ca.key ?? undefined,
           pace: currentTrack.paceMean ?? crec?.paceMean ?? undefined,
@@ -890,9 +975,6 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     // Top candidate rather than null: null drops the stream to auto.m3u.
     queue.log('error', `picker LLM failed: ${err.message} — falling back to first pool candidate`);
     if (candidates[0]?.id) offered.delete(candidates[0].id);
-    // No prose exists for this pick, so the reason becomes the machine line:
-    // it is what /admin/debug, the booth log and state/picks.log record, and it
-    // is truthful in a token-outage week where every pick lands here.
     const why = pickWhyFor(candidates[0], currentTrack);
     return {
       song: candidates[0],

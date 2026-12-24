@@ -5,6 +5,7 @@ import { isIOSDevice } from '@/lib/platform';
 import { useStationOrigin } from '@/lib/stationOrigin';
 import { withStreamAuth } from '@/lib/stationAuth';
 import { loadVolumePref, saveVolumePref } from '@/lib/volume';
+import { positionToGain } from '@/lib/volumeTaper';
 import { createPausedMediaUrl } from '@/lib/pausedMedia';
 import { useStationClient } from '@/lib/stationClient';
 import { SKIP_CUSHION_SECONDS } from '@/lib/idleSkip';
@@ -34,6 +35,7 @@ export interface Player {
   tunedIn: boolean;
   playbackState: MediaSessionPlaybackState;
   status: PlayerStatus;
+  /** Slider position 0..1, not amplitude; see lib/volumeTaper. */
   volume: number;
   setVolume: Dispatch<SetStateAction<number>>;
   tune: () => void;
@@ -166,7 +168,7 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, bufferSeconds
   }, [endIdleSkip]);
 
   useEffect(() => {
-    if (audioRef.current) audioRef.current.volume = volume;
+    if (audioRef.current) audioRef.current.volume = positionToGain(volume);
   }, [volume]);
 
   // Restore the listener's last-used volume (#783). Effect-only, so SSR and first paint
@@ -238,7 +240,7 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, bufferSeconds
       backoff.current = connectionStarted(backoff.current);
       audio.src = freshStreamUrl(streamUrlRef.current, myGen);
       startIdleSkip(audio);
-      audio.volume = volumeRef.current;
+      audio.volume = positionToGain(volumeRef.current);
       setStatus('connecting');
       const p = audio.play();
       Promise.resolve(p).catch((err: unknown) => {
@@ -408,7 +410,7 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, bufferSeconds
     el.load();
     startIdleSkip(el);
     releasePausedMedia();
-    el.volume = volume;
+    el.volume = positionToGain(volume);
     // Commands and event handlers read this synchronously, including repeated
     // media-session presses before React has committed the next render.
     tunedInRef.current = true;

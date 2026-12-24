@@ -33,7 +33,7 @@ test('plan settings cold-load and preserve inherited embedding configuration', a
 });
 
 test('plan quota is failover-worthy and not transient', () => {
-  const error = new PlanStreamError('subscription_sharing_usage_limit_exceeded');
+  const error = new PlanStreamError('subscription_sharing_usage_limit_exceeded') as InstanceType<typeof PlanStreamError> & { cause?: undefined };
   assert.equal(isPlanFailure(error), true);
   assert.equal(isQuotaOrAuthError(error), true);
   assert.equal(isTransient(error), false);

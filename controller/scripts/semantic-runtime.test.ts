@@ -25,6 +25,7 @@ import {
   semanticInputSha256,
   semanticRunFingerprint,
   validateFrozenRequest,
+  type SemanticTrackResult,
 } from '../src/music/semantic/contract-v2.js';
 import { PROMPT_STATIC } from '../src/music/semantic/prompt-v2.js';
 import { buildSemanticGenerationOptions, classifySemantic } from '../src/music/semantic/classify.js';
@@ -244,7 +245,7 @@ test('capture envelope preserves a Bittersweet-invalid raw object', () => {
   raw.m.Warm = ['Y', 'M'];
   raw.m.Melancholic = ['Y', 'M'];
   raw.m.Bittersweet = ['Y', 'M'];
-  const envelope = buildSemanticCaptureEnvelope(null, raw, 'SEMANTIC_CONTRACT_FAILURE: code=SEMANTIC_CONTRACT_BITTERSWEET_GATE; semantic_contract_valid=false');
+  const envelope = buildSemanticCaptureEnvelope(null, raw as unknown as SemanticTrackResult, 'SEMANTIC_CONTRACT_FAILURE: code=SEMANTIC_CONTRACT_BITTERSWEET_GATE; semantic_contract_valid=false');
   assert.strictEqual(envelope.raw_semantic_result, raw);
   assert.equal(envelope.structural_schema_valid, true);
   assert.equal(envelope.semantic_contract_valid, false);

@@ -16,9 +16,9 @@ test('tempo delta folds half/double time like the ranker does', () => {
   assert.equal(tempoDeltaPercent(144, 72), 0);
   assert.equal(tempoDeltaPercent(128, 64), 0);
   // Real pair from the station: 136 → 143.6 reads as a nudge up.
-  assert.ok(Math.abs(tempoDeltaPercent(136, 143.6) - 5.588) < 0.01);
+  assert.ok(Math.abs((tempoDeltaPercent(136, 143.6) ?? NaN) - 5.588) < 0.01);
   // The folded candidate must win over the raw one when it is nearer.
-  assert.equal(Math.round(tempoDeltaPercent(140, 71)), 1);
+  assert.equal(Math.round(tempoDeltaPercent(140, 71) ?? NaN), 1);
   assert.equal(tempoDeltaPercent(0, 120), null);
   assert.equal(tempoDeltaPercent(120, null), null);
 });

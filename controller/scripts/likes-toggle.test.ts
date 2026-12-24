@@ -25,7 +25,7 @@ test('listener unlike is idempotent and leaves other people, airings and operato
   assert.deepEqual(await likes.removeLike({ songId: track.id, startedAt: 'second', ip: 'listener-a' }), { removed: false, count: 3 });
   assert.equal((await likes.status({ songId: track.id, startedAt: 'first', ip: 'listener-a' })).liked, true);
   assert.equal((await likes.status({ songId: track.id, startedAt: 'second', ip: 'listener-b' })).liked, true);
-  assert.equal(likes.operatorLiked(track.id), true);
+  assert.equal(likes.index()[track.id]?.operator, true);
   assert.deepEqual(await likes.recordLike({ track, startedAt: 'second', ip: 'listener-a' }), { ok: true, duplicate: false, count: 4 });
 });
 
@@ -50,10 +50,10 @@ test('HTTP like → unlike → like works immediately, rejects a stale undo, and
     for (const [method, liked, count] of [['POST', true, 1], ['DELETE', false, 0], ['POST', true, 1]] as const) {
       const response = await request(method);
       assert.equal(response.status, 200);
-      const data = await response.json();
+      const data = await response.json() as { liked: boolean; count: number };
       assert.equal(data.liked, liked);
       assert.equal(data.count, count);
-      assert.equal((await (await request('GET')).json()).liked, liked);
+      assert.equal((await (await request('GET')).json() as { liked: boolean }).liked, liked);
     }
     const stale = await request('DELETE', 'ended-song', 'stale-listener');
     assert.equal(stale.status, 409);

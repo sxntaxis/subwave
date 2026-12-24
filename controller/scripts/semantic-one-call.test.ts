@@ -15,6 +15,7 @@ import {
   FROZEN_TEMPERATURE,
   SemanticTrackResultSchema,
   stableJson,
+  type SemanticTrackResult,
 } from '../src/music/semantic/contract-v2.js';
 import { validateSemanticContract } from '../src/music/semantic/canonical-contract.js';
 
@@ -168,7 +169,7 @@ test('recovery-only invalid text and contract failure are terminal', async () =>
     generate: async () => { calls += 1; return { text: '{"bad":true}', finishReason: 'stop' }; },
   }), /SCHEMA_FAILURE|invalid_type/);
   assert.equal(calls, 1);
-  const invalidContract = structuredClone(result);
+  const invalidContract: SemanticTrackResult = structuredClone(result);
   invalidContract.m.Bittersweet = ['Y', 'M'];
   invalidContract.b = ['Y', 'N', 'Y'];
   const verdict = validateSemanticContract(invalidContract);

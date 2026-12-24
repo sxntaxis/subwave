@@ -73,7 +73,7 @@ test('subscription quota prevents immediate repeated requests', async () => {
   };
   const model = createPlanModel('fixture', async () => 'session-fixture', fakeFetch);
   for (let i = 0; i < 2; i++) {
-    await assert.rejects(model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] }));
+    await assert.rejects(async () => model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] }));
   }
   assert.equal(calls, 1);
 });
@@ -100,7 +100,7 @@ test('permission refusal does not repeatedly contact the plan endpoint', async (
   };
   const model = createPlanModel('fixture', async () => 'session-fixture', fakeFetch);
   for (let i = 0; i < 2; i++) {
-    await assert.rejects(model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] }), { code: 'subscription_sharing_user_not_eligible', statusCode: 403 });
+    await assert.rejects(async () => model.doGenerate({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] }), { code: 'subscription_sharing_user_not_eligible', statusCode: 403 });
   }
   assert.equal(calls, 1);
 });
@@ -120,11 +120,11 @@ test('a persisted subscription limit blocks future requests until operator retry
     blocked = true;
   });
   const options = { prompt: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'test' }] }] };
-  await assert.rejects(model.doGenerate(options));
-  await assert.rejects(model.doGenerate(options), /session blocked/);
+  await assert.rejects(async () => model.doGenerate(options));
+  await assert.rejects(async () => model.doGenerate(options), /session blocked/);
   assert.equal(calls, 1);
   blocked = false;
-  await assert.rejects(model.doGenerate(options));
+  await assert.rejects(async () => model.doGenerate(options));
   assert.equal(calls, 2, 'explicit retry reopens the request');
 });
 

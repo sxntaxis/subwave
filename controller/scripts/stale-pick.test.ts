@@ -108,7 +108,6 @@ test('AI commit accepts a valid pair-drain successor and rejects interposition',
 
 test('a held predecessor that already started is stale', async () => {
   const { queue } = testQueue();
-  const x = item('X');
   const y = item('Y');
   queue.current = y;
   const stale = await queue.pushAiPick({ track: item('Z').track, aiPicked: true }, { kind: 'held-tail', item: y });

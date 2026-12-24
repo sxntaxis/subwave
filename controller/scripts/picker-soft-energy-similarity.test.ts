@@ -59,7 +59,7 @@ test('cosine evidence retains kind, reference and zero; invalid or unlabelled sc
   assert.match(prompt, /same kind and reference/);
 });
 
-test('an audio seed rescued by the text index labels its actual evidence as text', () => {
+test('an audio seed rescued by the text index labels its actual evidence as text', async () => {
   for (const [id, text, audio] of [['text-seed', true, false], ['both', true, true], ['text-neighbour', true, false]] as const) {
     db.upsertTrackMeta(id, { title: id === 'text-seed' ? 'Seed Title' : 'Neighbour Title', artist: 'Seed Artist' });
     db.upsertTrackTags(id, { moods: ['calm'], energy: 'low', source: 'manual' });
@@ -68,7 +68,7 @@ test('an audio seed rescued by the text index labels its actual evidence as text
   }
   db.invalidateStats();
   const ctx = buildPickerContext(pickerScope());
-  const rescued = ctx.seedSimilarity('text-seed', 'audio');
+  const rescued = await ctx.seedSimilarity('text-seed', 'audio');
   assert.equal(rescued.fellBack, true);
   assert.doesNotMatch(JSON.stringify(rescued.tracks.map(s => s.similarity)), /text-seed/);
   assert.ok(rescued.tracks.length > 0);

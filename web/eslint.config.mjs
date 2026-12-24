@@ -239,6 +239,16 @@ export default defineConfig([
     },
   },
 
+  // Exemption for the sxntax skin: its frame, meters, progress and spectrum
+  // positions are computed at runtime over the skin's own theme variables, the
+  // same dynamic-styling deal as the Observatory port above.
+  {
+    files: ['components/skins/sxntax/**/*.{ts,tsx}'],
+    rules: {
+      'react/forbid-dom-props': 'off',
+    },
+  },
+
   // Exemption for the Skill Edit Card — the /admin/skills "segment sheet" modal,
   // a faithful port of a Claude Design prototype (claude.ai/design "Skill Edit
   // Card"). Its styling is intrinsically state-driven: per-chip on/off fills,

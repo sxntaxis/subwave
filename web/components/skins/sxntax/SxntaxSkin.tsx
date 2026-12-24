@@ -771,7 +771,7 @@ export default function SxntaxSkin({ contained }: SkinProps) {
     nowPlaying,
     messages: session.messages,
     leadMs,
-    nowMs: clock?.getTime() ?? Date.now(),
+    nowMs: clock?.getTime() ?? 0,
   }), [state, nowPlaying, session.messages, leadMs, clock]);
   const upNext = air.next;
 

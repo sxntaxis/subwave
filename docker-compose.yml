@@ -194,9 +194,10 @@ services:
       - *state-mount
       - *stems-mount
       - ${COYOTE_IPC_HOST_PATH:-/mnt/California/Discoteca/Coyote/state/ipc}:/coyote-ipc:ro,z
-    # curl is in the controller image; /ready includes authenticated Navidrome.
+    # curl is in the controller image. Liveness only: caddy and web wait on this,
+    # so a dead Navidrome must not keep the edge down (GET /ready reports that).
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://localhost:7701/ready > /dev/null"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:7701/health > /dev/null"]
       interval: 10s
       timeout: 5s
       retries: 6

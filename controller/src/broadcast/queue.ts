@@ -638,6 +638,7 @@ class Queue {
   senderBusy = false;          // drain-to-Liquidsoap mutex
   pendingForceDrain = false;   // a forced drain arrived while senderBusy — re-run on release
   pickerBusy = false;          // prevent concurrent LLM picks
+  _stalePickDropped = false;   // this cycle's pick was dropped because its slot moved on
   autoPick = true;             // toggle: should we ask Ollama for next track when idle
   autoLink = true;             // toggle: random DJ links between auto tracks
   tracksUntilLink = pickLinkInterval();
@@ -1475,6 +1476,7 @@ class Queue {
 
   async pushAiPick(args: Parameters<Queue['push']>[0], target: PickTarget): Promise<number | 'stale'> {
     if (!pickTargetValid(target, this.current, this.upcoming)) {
+      this._stalePickDropped = true;
       this.log('stale-pick', `stale pick dropped: ${args.track.title} was selected for ${target.item.track.title}, but that successor slot changed before commit`);
       return 'stale';
     }
@@ -6254,6 +6256,8 @@ class Queue {
     const pickTarget: PickTarget = pickAnchorItem
       ? { kind: 'held-tail', item: pickAnchorItem }
       : { kind: 'current', item: this.current! };
+    const onAirAtStart = this.current;
+    this._stalePickDropped = false;
     let wantLink = false;
     if (this.autoLink && isAutonomous && this.history[0]) {
       this.tracksUntilLink--;
@@ -6380,6 +6384,15 @@ class Queue {
         if (this.upcoming.length === 0) {
           const stopped = outcome === 'capped' ? 'token-cap' : this.pickGateClosed();
           if (stopped) this.handOverToCoast(stopped);
+        }
+        // The track changed under a slow pick, and pickerBusy kept the watcher
+        // from starting one for the new track. Pick for it now, or a model slower
+        // than the deadline window loses every pick to auto.m3u. Needs a track
+        // change, so it re-fires at most once per track.
+        if (this._stalePickDropped && this.current && this.current !== onAirAtStart
+          && this.upcoming.length === 0 && !this.pickGateClosed()) {
+          this._deadlinePickAt = Date.now();
+          this.runPickCycle({ isAutonomous: this.current.source === 'auto' || this.current.source === 'ai' });
         }
       }
     })();

@@ -98,13 +98,13 @@ export async function semanticTagIds(
   let systemicTimeout = false;
   let usageLimitPaused = false;
   const batches = Array.from({ length: Math.ceil(ids.length / 24) }, (_, index) => ids.slice(index * 24, index * 24 + 24));
-  await runBoundedWorkers(batches, config.semantic.concurrency, async (batch) => {
+  await runBoundedWorkers(batches, config.semantic.concurrency, async (cohort) => {
     if (systemicTimeout) return;
+    // A track missing from the walk costs only itself, never its batch.
+    const batch = cohort.filter((id) => songs.has(id));
+    for (const id of cohort) if (!songs.has(id)) { stats.failures += 1; stats.processed += 1; logEvent('warning', `Semantic mood tagging skipped ${id}: locator was not present in the live walk`); }
+    if (!batch.length) return;
     const locators = batch.map((id) => ({ id, song: songs.get(id) }));
-    if (locators.some(({ song }) => !song)) {
-      for (const { id, song } of locators) if (!song) { stats.failures += 1; stats.processed += 1; logEvent('warning', `Semantic mood tagging skipped ${id}: locator was not present in the live walk`); }
-      return;
-    }
     try {
       const response = await coyote.semanticRetagBatch(locators.map(({ song }) => coyote.locatorFromSong(song!, { providerCallBudget: options.providerCallBudget })));
       if (response.tracks.length !== batch.length || JSON.stringify(response.expectedIds) !== JSON.stringify(response.returnedIds) || response.tracks.some((result, index) => result.coyoteTrackId !== response.expectedIds[index])) {

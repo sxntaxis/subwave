@@ -56,8 +56,8 @@ test('a normal tag run embeds a new track into the existing index', async () => 
   }));
   await db.open({ embeddingDim: 4 });
   db.upsertTrackMeta('old', { title: 'old', artist: 'X' } as any);
-  db.upsertTrackVector('old', [1, 0, 0, 0]);
-  db.setEmbeddingMeta('openai-compatible:test-embed', 4, 'plain');
+  db.upsertTrackVector('old', [1, 0, 0, 0], null);
+  db.setEmbeddingMeta('openai-compatible:test-embed', 4, 'plain', 1);
   db.close();
 
   const child = spawn('npx', ['tsx', 'src/music/tag-library.ts', '--skip-enrich', '--skip-analyze'], {

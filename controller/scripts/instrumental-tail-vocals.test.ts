@@ -15,6 +15,7 @@ import express from 'express';
 import { z } from 'zod';
 import { chatCompletion } from './test-utils/llm.js';
 import { removeTempDir } from './test-utils/temp-dir.js';
+import { startFakeCoyote } from './test-utils/fake-coyote.js';
 
 const root = mkdtempSync(join(tmpdir(), 'subwave-tail-vocals-'));
 const song = (id: string) => ({ id, title: id, artist: `Artist ${id}`, album: `Album ${id}`, genre: 'Ambient', duration: 240 });
@@ -75,6 +76,7 @@ const baseUrl = `http://127.0.0.1:${address.port}`;
 const authHeaders = { authorization: `Basic ${Buffer.from('test:test').toString('base64')}` };
 
 process.env.STATE_DIR = root;
+await startFakeCoyote(root);
 process.env.NAVIDROME_URL = baseUrl;
 process.env.NAVIDROME_USER = 'test';
 process.env.NAVIDROME_PASS = 'test';

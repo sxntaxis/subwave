@@ -17,6 +17,7 @@ import type { BlockRule } from '../src/music/blocklist-rules.js';
 import { chatCompletion } from './test-utils/llm.js';
 import { coldLoadSettings } from './test-utils/settings.js';
 import { removeTempDir } from './test-utils/temp-dir.js';
+import { startFakeCoyote } from './test-utils/fake-coyote.js';
 
 const root = await mkdtemp(join(tmpdir(), 'subwave-lastfm-tracks-'));
 
@@ -99,6 +100,7 @@ globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
 }) as typeof fetch;
 
 process.env.STATE_DIR = root;
+await startFakeCoyote(root);
 process.env.NAVIDROME_URL = base;
 process.env.NAVIDROME_USER = 'test';
 process.env.NAVIDROME_PASS = 'test';
@@ -1102,7 +1104,6 @@ test('retag with track tags off keeps the stored list and its stamp when the art
   assert.deepEqual(row('a').lastfmTags, ['shoegaze', 'rock']);
   assert.equal(row('a').lastfmTrackTagsAt, stamp, 'a failure stamps nothing and clears nothing');
   assert.match(embedded.at(-1)!, /Last\.fm: shoegaze, rock/);
-  assert.match(tagPrompts.at(-1)!, /Last\.fm: shoegaze, rock$/m, 'the tagger hears the kept tags');
 });
 
 test('retag with track tags on keeps the list through an answer with no tags, and stamps it (#2295)', async () => {
@@ -1114,7 +1115,6 @@ test('retag with track tags on keeps the list through an answer with no tags, an
   assert.deepEqual(methods().sort(), ['artist.getTopTags', 'track.getTopTags']);
   assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
   assert.ok(row('a').lastfmTrackTagsAt, 'a genuine answer stamps, even one with nothing on it');
-  assert.match(tagPrompts.at(-1)!, /Last\.fm: rock, indie$/m);
 });
 
 test('retag with Last.fm enrichment off keeps the stored list (#2295)', async () => {
@@ -1126,33 +1126,18 @@ test('retag with Last.fm enrichment off keeps the stored list (#2295)', async ()
     assert.deepEqual(methods(), [], 'no Last.fm call is made');
     assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
     assert.match(embedded.at(-1)!, /Last\.fm: rock, indie/);
-    assert.match(tagPrompts.at(-1)!, /Last\.fm: rock, indie$/m, 'Off stops the fetching, not what was fetched');
   } finally {
     await coldLoadSettings({});
   }
 });
 
-// ---- the retag route's evidence line (#2281) ----
-
-test('retag hands the model the stored measurements and the tags it just fetched, and stamps it measured', async () => {
+// Upstream's route also hands the LLM tagger the stored measurements (#2281).
+// Here the moods come from Coyote, so the click must never reach that tagger.
+test('retag asks Coyote for the moods, never the LLM tagger', async () => {
   await retagReady();
-  trackReplies.set('Act|Song', tagReply('shoegaze'));
-  seed('a', 'Act', 'Song');
-  db.upsertTrackAnalysis('a', { bpm: 74, musicalKey: '8A', loudnessLufs: -17, vocalRanges: [{ startMs: 0, endMs: 60_000 }] });
-  await retag('a', 'Act', 'Song');
-  const prompt = tagPrompts.at(-1)!;
-  assert.match(prompt, /\n {3}Sound: slow tempo, minor key, vocals \| Last\.fm: shoegaze, rock, indie$/m);
-  assert.doesNotMatch(prompt, /74|-17|LUFS/, 'no raw BPM and no loudness');
-  assert.equal(row('a').taggedMeasured, true);
-});
-
-test('retag of an unmeasured track still gives its tags, and stamps it blind', async () => {
-  await retagReady();
-  await setTrackTags(false);
+  tagPrompts.length = 0;
   seed('a', 'Act', 'Song');
   await retag('a', 'Act', 'Song');
-  const prompt = tagPrompts.at(-1)!;
-  assert.doesNotMatch(prompt, /Sound:/);
-  assert.match(prompt, /\n {3}Last\.fm: rock, indie$/m);
-  assert.equal(row('a').taggedMeasured, false);
+  assert.equal(tagPrompts.length, 0);
+  assert.deepEqual(row('a').moods, ['warm']);
 });

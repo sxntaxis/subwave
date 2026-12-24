@@ -16,7 +16,9 @@ async function withServer(
   reply: (request: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>,
   run: () => Promise<void>,
 ): Promise<void> {
+  const open = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    open.add(socket);
     let data = '';
     socket.on('data', (chunk) => {
       data += chunk.toString('utf8');
@@ -33,6 +35,8 @@ async function withServer(
   try {
     await run();
   } finally {
+    // The runner unrefs accepted sockets, so a half-closed one can't be waited on.
+    for (const socket of open) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }

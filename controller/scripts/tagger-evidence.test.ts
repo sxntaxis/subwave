@@ -23,8 +23,6 @@
 //   - the column is added by name, so a user_version another change claimed
 //     can't leave it missing.
 //
-// The /library/retag route's half is in lastfm-track-tags.test.ts, beside that
-// route's other cases.
 // Run: `npm test -- tagger-evidence`.
 
 import assert from 'node:assert/strict';

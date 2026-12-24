@@ -62,8 +62,8 @@ test('re-embed then tag rebuilds the vectors', async () => {
 
   await db.open({ embeddingDim: 4 });
   db.upsertTrackMeta('t1', { title: 'T1', artist: 'X' } as any);
-  db.upsertTrackVector('t1', [1, 0, 0, 0]);
-  db.setEmbeddingMeta('old-model', 4, 'plain');
+  db.upsertTrackVector('t1', [1, 0, 0, 0], null);
+  db.setEmbeddingMeta('old-model', 4, 'plain', 1);
   db.close();
 
   const child = spawn('npx', ['tsx', 'src/music/tag-library.ts', '--reseed', '--skip-enrich', '--skip-analyze'], {

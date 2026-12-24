@@ -267,7 +267,7 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   // ── llm provider ───────────────────────────────────────────────────────────
   { label: 'Source', section: 'llm', card: 'Provider', keywords: 'dj brain hosted own provider one key' },
   { label: 'DJ Brain key', section: 'llm', card: 'Provider', keywords: 'dj brain studio hosted access token subwave getsubwave plan' },
-  { label: 'Provider', section: 'llm', card: 'Provider', keywords: LLM_PROVIDER_IDS.join(' ') },
+  { label: 'Provider', section: 'llm', card: 'Provider', keywords: [...LLM_PROVIDER_IDS, 'chatgpt-plan'].join(' ') },
   { label: 'Ollama server URL', section: 'llm', card: 'Provider', keywords: 'host docker internal 11434 local' },
   { label: 'API key', section: 'llm', card: 'Provider', keywords: 'token secret credential sk-' },
   { label: 'Model', section: 'llm', card: 'Provider', keywords: 'llama claude gpt gemini model id' },

@@ -9,6 +9,7 @@ import express from 'express';
 import { chatCompletion } from './test-utils/llm.js';
 import type { PickerScope } from '../src/llm/internal/tools/picker/scope.js';
 import { removeTempDir } from './test-utils/temp-dir.js';
+import { startFakeCoyote } from './test-utils/fake-coyote.js';
 
 const root = await mkdtemp(join(tmpdir(), 'subwave-instrumental-lock-'));
 const song = (id: string) => ({ id, title: id, artist: `Artist ${id}`, genre: 'Ambient', duration: 180 });
@@ -70,6 +71,7 @@ await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
 const address = server.address();
 assert.ok(address && typeof address !== 'string');
 process.env.STATE_DIR = root;
+await startFakeCoyote(root);
 process.env.NAVIDROME_URL = `http://127.0.0.1:${address.port}`;
 process.env.NAVIDROME_USER = 'test';
 process.env.NAVIDROME_PASS = 'test';

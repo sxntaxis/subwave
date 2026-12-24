@@ -5,7 +5,6 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { z } from 'zod';
 
 const root = mkdtempSync(join(tmpdir(), 'audit-plan-'));
 const dir = join(root, 'credentials');
@@ -26,7 +25,7 @@ const local = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (url, init) => realFetch(`${local}${new URL(String(url)).pathname}`, init);
 const settings = await import('../src/settings.js');
-const { djText, djObject } = await import('../src/llm/sdk.js');
+const { djText } = await import('../src/llm/sdk.js');
 await settings.load();
 await settings.update({ llm: { provider: 'chatgpt-plan', model: 'fixture-model', fallback: { enabled: false } } });
 const text = (value: string) => ({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: value }] }], usage: { input_tokens: 5, output_tokens: 4 } } });
@@ -40,7 +39,6 @@ test.after(() => {
 test('one 401 on a session with a valid refresh token refreshes; it does not demand a new sign-in', async () => {
   const { exportJWK, generateKeyPair, SignJWT } = await import('jose');
   const { planSession } = await import('../src/llm/internal/provider/chatgpt-plan.js');
-  assert.ok(djObject && z);
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const jwk = { ...await exportJWK(publicKey), kid: 'k1', alg: 'RS256', use: 'sig' };
   const idToken = await new SignJWT({}).setProtectedHeader({ alg: 'RS256', kid: 'k1' })

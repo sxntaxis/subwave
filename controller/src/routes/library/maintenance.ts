@@ -20,6 +20,7 @@ import * as settings from '../../settings.js';
 import * as embeddings from '../../music/embeddings.js';
 import { resolveEraYear } from '../../music/show-filter.js';
 import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
+import { persistCanonicalSemanticResult } from '../../music/tag-library/semantic.js';
 import * as coyote from '../../coyote/client.js';
 import { queue } from '../../broadcast/queue.js';
 import {
@@ -653,22 +654,20 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
         reused: semantic.reused,
       });
     }
-    const moods = semantic.moods;
-    const energy = db.getTrack(id)?.energy ?? null;
     library.set(id, {
       title: song.title,
       artist: song.artist,
       album: song.album,
       year: song.year,
       genres: subsonic.songGenres(song),
-      moods,
-      energy,
-      source: 'llm',
-      promptHash: semantic.metadata?.prompt_static_sha256 || undefined,
-      model: semantic.metadata?.actual_model || semantic.metadata?.model || 'coyote-semantic-v1',
+    });
+    // Same writer as the bulk run, so the row reads as current and is not billed again.
+    persistCanonicalSemanticResult(id, {
+      outcome: semantic.moods.length ? 'SEMANTIC_LABELS' : 'SEMANTIC_NONE',
+      moods: semantic.moods,
     });
     const tagged = library.get(id);
-    res.json({ id, moods, energy, taggedAt: tagged?.taggedAt, outcome: semantic.outcome, resultId: semantic.resultId, proposalId: semantic.proposalId, reused: semantic.reused });
+    res.json({ id, moods: tagged?.moods ?? [], energy: tagged?.energy ?? null, taggedAt: tagged?.taggedAt, outcome: semantic.outcome, resultId: semantic.resultId, proposalId: semantic.proposalId, reused: semantic.reused });
   } catch (err) {
     queue.log('error', `/library/retag failed: ${(err as Error).message}`);
     res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });

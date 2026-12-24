@@ -37,6 +37,8 @@ export interface PlanSessionRecord {
   blockedReason?: 'subscription_sharing_usage_limit_exceeded' | 'admission_denied';
   blockedUntil?: number;
   quotaFailures?: number;
+  // A 401 already forced one refresh and no request has succeeded since.
+  refreshedAfterUnauthorized?: boolean;
 }
 type VerifyIdentity = (token: string, clientId: string, receivedAt?: number) => Promise<string>;
 
@@ -73,6 +75,7 @@ function parseRecord(value: unknown): PlanSessionRecord {
   if (v.pending && (typeof v.pendingReceivedAt !== 'number' || !Number.isSafeInteger(v.pendingReceivedAt) ||
       v.pendingReceivedAt <= 0 || v.pendingReceivedAt > Date.now() + 5_000)) throw new PlanStreamError('invalid_session');
   if (v.reauthRequired !== undefined && typeof v.reauthRequired !== 'boolean') throw new PlanStreamError('invalid_session');
+  if (v.refreshedAfterUnauthorized !== undefined && typeof v.refreshedAfterUnauthorized !== 'boolean') throw new PlanStreamError('invalid_session');
   if (v.blockedReason !== undefined && v.blockedReason !== 'subscription_sharing_usage_limit_exceeded' && v.blockedReason !== 'admission_denied') throw new PlanStreamError('invalid_session');
   if (v.blockedUntil !== undefined && (!Number.isSafeInteger(v.blockedUntil) || v.blockedUntil <= 0 ||
       v.blockedReason !== 'subscription_sharing_usage_limit_exceeded')) throw new PlanStreamError('invalid_session');
@@ -85,6 +88,7 @@ function parseRecord(value: unknown): PlanSessionRecord {
     ...(v.reauthRequired ? { reauthRequired: true } : {}),
     ...(v.blockedReason ? { blockedReason: v.blockedReason } : {}),
     ...(v.blockedUntil !== undefined ? { blockedUntil: v.blockedUntil } : {}),
+    ...(v.refreshedAfterUnauthorized ? { refreshedAfterUnauthorized: true } : {}),
     ...(v.quotaFailures !== undefined ? { quotaFailures: v.quotaFailures } : {}),
   };
 }
@@ -266,6 +270,21 @@ export class PlanSession {
     });
   }
 
+  // A 401 on an unexpired access token: spend the refresh token once before
+  // asking a human to sign in. A second 401 with no success between is final.
+  async noteUnauthorized(rejectedToken: string): Promise<void> {
+    await this.#locked(async () => {
+      const saved = await this.#read();
+      if (saved.credentials.accessToken !== rejectedToken) return;
+      if (saved.refreshedAfterUnauthorized) saved.reauthRequired = true;
+      else {
+        saved.refreshedAfterUnauthorized = true;
+        saved.credentials.expiresAt = 1;
+      }
+      await this.#write(saved);
+    });
+  }
+
   async blockRequests(rejectedToken: string, reason: 'subscription_sharing_usage_limit_exceeded' | 'admission_denied'): Promise<void> {
     await this.#locked(async () => {
       const saved = await this.#read();
@@ -299,6 +318,7 @@ export class PlanSession {
     await this.#locked(async () => {
       const saved = await this.#read();
       if (saved.credentials.accessToken !== completedToken) return;
+      delete saved.refreshedAfterUnauthorized;
       if (saved.blockedReason === 'subscription_sharing_usage_limit_exceeded') delete saved.blockedReason;
       delete saved.blockedUntil;
       delete saved.quotaFailures;

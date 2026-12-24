@@ -470,7 +470,7 @@ export function languageModel(cfg: any = llmCfg(), opts: { forceNoThink?: boolea
     }
     case 'chatgpt-plan': {
       model = createPlanModel(id, () => planSession().getAuthorizedCredential(), fetch,
-        token => planSession().markReauthRequired(token),
+        token => planSession().noteUnauthorized(token),
         (token, reason) => planSession().blockRequests(token, reason),
         token => planSession().clearQuotaFailure(token));
       break;

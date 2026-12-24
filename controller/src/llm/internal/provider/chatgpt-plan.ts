@@ -18,7 +18,7 @@ export async function planModels(signal?: AbortSignal): Promise<string[]> {
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    if (response.status === 401) await session.markReauthRequired(token).catch(() => {});
+    if (response.status === 401) await session.noteUnauthorized(token).catch(() => {});
     throw new PlanStreamError('model_discovery_failed', response.status);
   }
   const data = await response.json() as { models?: unknown };

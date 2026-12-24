@@ -209,19 +209,17 @@ for (const s of SUPERVISORS) {
     for (const d of SUBDIRS) assert.ok(existsSync(join(dir, d)), `${d} skipped`);
   });
 
-  // 7. The state ROOT is 1777, not 777. It holds root's icecast-secrets.env
-  //    and is shared with containers running as other uids; in a world-
-  //    writable dir WITHOUT the sticky bit any of them can rename or replace
-  //    that file. Sticky keeps every uid able to create files (the point of
-  //    the chmod) while only an owner can replace one. A single-station
-  //    install passes the root as both arguments, so the second, plain-777
-  //    prepare of the same path must not strip the bit again.
-  await test('a single-station root is sticky and still world-writable', () => {
+  // 7. The state ROOT is plain 777. Upstream makes it sticky; here the
+  //    controller runs as uid 1000 and must rename over files root
+  //    bootstrapped. A root that was sticky before loses the bit.
+  await test('a single-station root is world-writable and not sticky', () => {
     const { root, dir } = scratch();
+    mkdirSync(root, { recursive: true });
+    chmodSync(root, 0o1777);
     const r = bootstrap(s.path, s.lib, root, dir);
     assert.equal(r.status, 0, `exited ${r.status}: ${r.out}`);
     assert.equal(r.out.trim(), '', `expected silence, got: ${r.out}`);
-    assert.equal(statSync(root).mode & 0o7777, 0o1777, `root mode ${(statSync(root).mode & 0o7777).toString(8)}`);
+    assert.equal(statSync(root).mode & 0o7777, 0o777, `root mode ${(statSync(root).mode & 0o7777).toString(8)}`);
     // Subdirs keep plain 777: only the root holds install-level files, and
     // the sidecars' own working dirs are not this change's to tighten.
     for (const d of SUBDIRS) {
@@ -229,14 +227,13 @@ for (const s of SUPERVISORS) {
     }
   });
 
-  // 8. Multi-station: the station dir is not the root, gets plain 777, and
-  //    the root keeps its sticky bit.
-  await test('a station dir gets 777 while the root stays sticky', () => {
+  // 8. Multi-station: the station dir is not the root, and both get 777.
+  await test('a station dir and its root both get 777', () => {
     const { root } = scratch();
     const dir = join(root, 'stations', 'second');
     const r = bootstrap(s.path, s.lib, root, dir);
     assert.equal(r.status, 0, `exited ${r.status}: ${r.out}`);
-    assert.equal(statSync(root).mode & 0o7777, 0o1777, 'root lost its sticky bit');
+    assert.equal(statSync(root).mode & 0o7777, 0o777, 'root is sticky');
     assert.equal(statSync(dir).mode & 0o7777, 0o777, `station dir mode ${(statSync(dir).mode & 0o7777).toString(8)}`);
   });
 }

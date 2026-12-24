@@ -112,12 +112,9 @@ bootstrap_state_dirs() {
 	local root=$1
 	local dir=$2
 	local sub
-	# The root is 1777, not 777 — see the entrypoint: the sticky bit keeps
-	# every uid able to create files there, but only a file's owner can
-	# rename or delete it, so no other uid can replace icecast-secrets.env.
-	state_prepare_dir "$root" 1777
-	# A single-station install serves from the root itself; a second plain
-	# 777 would strip the sticky bit again.
+	# The root is plain 777, not upstream's sticky 1777 — see the entrypoint:
+	# the controller runs as uid 1000 here and must rename over root's files.
+	state_prepare_dir "$root" 777
 	[ "$dir" = "$root" ] || state_prepare_dir "$dir"
 	# stems + transitions are the analyzer's, and the only two dirs worth
 	# relocating to a bigger disk — a bind mount there lands root-owned 755,
@@ -1014,8 +1011,7 @@ prepare_broadcast_state() {
 
 	# Bootstrap the resolved station dir's subdirs (the root case is covered
 	# by init_state at boot; a non-root station dir needs its own here). The
-	# root is passed as the root so a station dir gets 777, not the root's
-	# 1777, exactly as the entrypoint does.
+	# root is passed as the root, exactly as the entrypoint does.
 	bootstrap_state_dirs "$STATE_ROOT" "$STATE_DIR"
 
 	# Re-make <root>/logs and re-point /var/log/liquidsoap at it before

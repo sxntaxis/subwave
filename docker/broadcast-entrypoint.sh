@@ -10,9 +10,9 @@ set -eu
 
 # Shared state bootstrap. Mode 777 because the controller, analyzer and
 # liquidsoap write here as OTHER uids; without it an operator must chown every
-# bind-mount source by hand. The state ROOT is 1777 instead: the sticky bit
-# still lets every uid create files there, but only a file's owner can rename or
-# delete it, so a sidecar's uid cannot replace root's icecast-secrets.env.
+# bind-mount source by hand. The state ROOT is plain 777 too: upstream makes it
+# sticky (1777), but this fork's compose runs the controller as uid 1000, and a
+# sticky root stops it renaming its own writes over files root left there.
 #
 # NOTHING in here is fatal (#1300 bug 10): under `set -eu` a bulk mkdir/chmod
 # makes every state path load-bearing, and one unwritable mount aborts this
@@ -65,9 +65,8 @@ bootstrap_state_dirs() {
     local root=$1
     local dir=$2
     local sub
-    state_prepare_dir "$root" 1777
-    # A single-station install serves from the root itself; a second plain 777
-    # would strip the sticky bit again.
+    # An install whose root was sticky under upstream's script loses the bit here.
+    state_prepare_dir "$root" 777
     [ "$dir" = "$root" ] || state_prepare_dir "$dir"
     # stems + transitions are the analyzer's (uid 10001); a fresh bind mount
     # lands root-owned 755, which it cannot write without the same 777.

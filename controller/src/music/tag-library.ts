@@ -115,7 +115,30 @@ async function main() {
   // those features remain available to their independent consumers and the
   // existing re-scan path below.
   if (plan.forwardTag) {
-    await db.open({ embeddingDim: embeddings.resolveEmbeddingDim(), adoptStoredDim: true });
+    // "Re-embed, then continue tagging": forward scope plus --reseed. Resolve
+    // the new model before the old vectors are dropped.
+    let reseed: { ids: string[]; textMode: embeddings.IndexTextMode } | null = null;
+    if (flags.reseed) {
+      const probe = await embeddings.ensureReady();
+      if (probe.code !== 'ok') {
+        logEvent('error', `Embedding preflight failed (${probe.code}): ${probe.message}`);
+        process.exit(1);
+      }
+      const embeddingDim = probe.dim ?? embeddings.resolveEmbeddingDim();
+      await db.open({ embeddingDim, reseed: true });
+      const textMode = embeddings.preferredTextMode();
+      const textFormat = embeddings.resolveIndexTextFormat(
+        db.getEmbeddingMeta()?.textFormat, db.vectorCount(), true,
+      );
+      db.setEmbeddingMeta(embeddings.activeModelLabel(), embeddingDim, textMode, textFormat);
+      let ids = db.embeddedIds();
+      db.dropVectors();
+      // A dimension change already dropped them inside open().
+      if (!ids.length) ids = db.unembeddedIds();
+      reseed = { ids, textMode };
+    } else {
+      await db.open({ embeddingDim: embeddings.resolveEmbeddingDim(), adoptStoredDim: true });
+    }
     lap('setup');
     console.log('[tag] walking Navidrome library for semantic mood tagging...');
     const { walked, liveIds, songs } = await walkNavidrome();
@@ -145,6 +168,11 @@ async function main() {
       console.log('[tag] --skip-enrich: not fetching Last.fm tags or lyrics');
     }
     lap('enrich');
+    if (reseed) {
+      const batchSize = flags.batchSize ?? Math.max(1, Math.min(50, (settings.get() as any).embedding?.batchSize ?? 25));
+      await phaseEmbed(reseed.ids, batchSize, reseed.textMode);
+      lap('embed');
+    }
 
     logEvent('info', `${forwardSemanticCohort.length.toLocaleString('en-GB')} tracks selected for the shared V1.21 forward cohort`);
     if (plan.analyze) {

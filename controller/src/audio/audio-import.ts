@@ -1,9 +1,5 @@
-// Shared helpers for operator-imported audio (jingles + sound effects).
-// Imports go through ffmpeg so the library stays uniform with the generated
-// assets (jingles WAV, effects MP3); ffmpeg also validates the upload by exiting
-// non-zero on undecodable audio. Without ffmpeg (a bare-host dev box) the raw
-// bytes are stored under their original extension instead; preview routes pick
-// the content type off the extension either way.
+// ffmpeg validates and normalizes uploads to WAV jingles or MP3 effects.
+// Without ffmpeg, preserve raw bytes and their original extension for previews.
 
 import { spawn } from 'node:child_process';
 import { writeFile, mkdir, unlink } from 'node:fs/promises';
@@ -90,7 +86,7 @@ type TranscodeFormat = 'wav' | 'mp3';
 
 // ffmpeg's atempo filter only accepts 0.5–2.0 per instance; factors outside
 // that range are reached by chaining instances (e.g. 4.0 → atempo=2.0,atempo=2.0).
-export function atempoChain(factor: number): string {
+function atempoChain(factor: number): string {
   const steps: string[] = [];
   let f = factor;
   while (f > 2.0) { steps.push('atempo=2.0'); f /= 2.0; }
@@ -116,13 +112,17 @@ function runFfmpeg(args: string[]): Promise<void> {
 // piped) so seek-dependent containers like m4a/mp4 decode correctly. `loudnorm`
 // is EBU R128 levelling, on for speech-length jingles and off for short
 // transient effects where one-pass loudnorm under 2s is unreliable.
-// `sampleRate`/`channels` pin the output shape.
+// `loudnormLufs` is its integrated target, -16 unless a caller levels to
+// another (a voice drop sits at the voice levelling target).
+// `sampleRate`/`channels` pin the output shape. With loudnorm, set sampleRate:
+// its dynamic mode upsamples to 192 kHz, including the output unless -ar is set.
 export async function transcodeAudio(
   input: Buffer,
-  { outPath, format, loudnorm = false, atempo, sampleRate, channels }: {
+  { outPath, format, loudnorm = false, loudnormLufs = -16, atempo, sampleRate, channels }: {
     outPath: string;
     format: TranscodeFormat;
     loudnorm?: boolean;
+    loudnormLufs?: number;
     atempo?: number;
     sampleRate?: number;
     channels?: number;
@@ -136,7 +136,11 @@ export async function transcodeAudio(
   try {
     const args = ['-hide_banner', '-loglevel', 'error', '-i', tmp];
     const filters: string[] = [];
-    if (loudnorm) filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+    // A mono output is downmixed before it is levelled: `-ac 1` runs after the
+    // filters, and folding a levelled stereo take to mono lands it 3 dB under
+    // the target (measured: a -18 target came out at -21 LUFS).
+    if (loudnorm && channels === 1) filters.push('aformat=channel_layouts=mono');
+    if (loudnorm) filters.push(`loudnorm=I=${loudnormLufs}:TP=-1.5:LRA=11`);
     if (atempo && Number.isFinite(atempo) && atempo > 0 && atempo !== 1.0) filters.push(atempoChain(atempo));
     if (filters.length) args.push('-af', filters.join(','));
     if (format === 'wav') args.push('-c:a', 'pcm_s16le');

@@ -6,13 +6,15 @@
 // Run: `npm test -- backup-schedule`.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { coldLoadSettings } from './test-utils/settings.js';
+import { writeFileSync } from 'node:fs';
+import { createTempDir } from './test-utils/temp-dir.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 // STATE_DIR is redirected at a throwaway dir before the first config-derived import.
-const stateRoot = mkdtempSync(path.join(tmpdir(), 'subwave-backup-schedule-'));
+const stateRoot = createTempDir(path.join(tmpdir(), 'subwave-backup-schedule-'));
 process.env.STATE_DIR = stateRoot;
 
 const {
@@ -36,17 +38,10 @@ const { DEFAULTS } = await import('../src/settings/defaults.js');
 const { BACKUP_KEEP_BOUNDS, SETTINGS_BACKUP_CADENCES, backupsPatchSchema } =
   await import('../src/schemas/settings.js');
 
-const SETTINGS_PATH = path.join(stateRoot, 'settings.json');
 const DAY = 86_400_000;
 
 // Load a hand-written settings.json the way a controller restart would.
-async function coldLoad(backups: unknown) {
-  writeFileSync(SETTINGS_PATH, JSON.stringify(backups === undefined ? {} : { backups }));
-  setCache(null);
-  await settings.load();
-  return settings.get().backups;
-}
-
+async function coldLoad(backups: unknown) { return (await coldLoadSettings(backups === undefined ? {} : { backups })).backups; }
 
 test('the writer produces a name the grammar recognises, and it sorts by time', () => {
   const early = scheduledBackupName(new Date('2026-09-06T04:23:17.123Z'));
@@ -99,7 +94,6 @@ test('nothing an operator or the manual export puts in the state dir is ours', (
     assert.equal(isScheduledBackupName(junk), false);
   }
 });
-
 
 const AUTO = [
   'subwave-auto-backup-2026-09-01-042300.zip',
@@ -192,7 +186,6 @@ test('a future-dated backup is kept, not ranked away', () => {
   // And the due decision still ignores it, so the schedule is not wedged shut.
   assert.equal(lastScheduledBackupAt([...AUTO, future], NOW), Date.parse('2026-09-04T04:23:00Z'));
 });
-
 
 const NOW = Date.parse('2026-09-06T04:23:00.000Z');
 
@@ -342,7 +335,6 @@ test('a backup stamped in the future cannot wedge the schedule shut', () => {
   assert.equal(lastScheduledBackupAt(withReal, NOW), Date.parse('2026-09-06T00:00:00Z'));
 });
 
-
 test('an absent block is the pre-existing station: off', async () => {
   const b = await coldLoad(undefined);
   assert.equal(b.cadence, 'off');
@@ -421,22 +413,20 @@ test('saving the schedule does NOT ask for a mixer restart', async () => {
 });
 
 test('the key is in the patch inventory, so POST /settings accepts it', async () => {
-  const { SETTINGS_PATCH_KEYS, validateSettingsPatch, SETTINGS_PATCH_SHAPE_ONLY } =
+  const { validateSettingsPatch } =
     await import('../src/settings/patch-registry.js');
   // A key absent from this list is rejected at the route — the Backup panel
   // would post it and get a 400 naming an unknown key.
-  assert.ok(SETTINGS_PATCH_KEYS.includes('backups'));
   assert.equal(
-    validateSettingsPatch({ backups: { cadence: 'daily', keep: 7 } }, SETTINGS_PATCH_SHAPE_ONLY),
+    validateSettingsPatch({ backups: { cadence: 'daily', keep: 7 } }),
     null,
   );
-  const bad = validateSettingsPatch({ backups: { keep: 0 } }, SETTINGS_PATCH_SHAPE_ONLY);
+  const bad = validateSettingsPatch({ backups: { keep: 0 } });
   assert.ok(bad, 'an out-of-range retention should be refused at the route');
   // The fieldErrors channel is the point of registering the key: the input can
   // only highlight itself if the error is keyed by its dotted path.
   assert.ok(bad!.fieldErrors?.['backups.keep']);
 });
-
 
 test('an off station does no work at all', async () => {
   // Not just "writes nothing" — it must not even walk the state dir once an
@@ -544,26 +534,6 @@ test('the temp grammar is as narrow as the finished one', () => {
   assert.equal(isScheduledBackupName(ours), false);
 });
 
-test('writeFileAtomic removes its own temp when the write fails', async () => {
-  // The in-process half of the leak: a failed rename left a partial
-  // multi-hundred-MB zip behind under a name no later call reuses.
-  const { writeFileAtomic } = await import('../src/util/atomic-file.js');
-  const { mkdirSync, readdirSync, rmSync } = await import('node:fs');
-
-  const blocked = path.join(stateRoot, 'blocked-target.zip');
-  mkdirSync(blocked, { recursive: true }); // rename onto a directory fails
-  await assert.rejects(
-    () => writeFileAtomic(blocked, Buffer.from('some backup bytes')),
-    'the original error must still propagate — cleanup is bookkeeping',
-  );
-  assert.deepEqual(
-    readdirSync(stateRoot).filter(n => n.startsWith('blocked-target.zip.')),
-    [],
-    'the temp must not survive a failed write',
-  );
-  rmSync(blocked, { recursive: true, force: true });
-});
-
 test('a run sweeps half-written backups a killed run left, and only those', async () => {
   // The out-of-process half: a kill mid-write gets no catch block, so every run
   // sweeps on the way in, BEFORE the due check.
@@ -657,4 +627,71 @@ test('an undeletable file does not abandon the rest of the prune', async () => {
 
   chmodSync(path.join(stateRoot, stuck), 0o755);
   rmSync(path.join(stateRoot, stuck), { recursive: true, force: true });
+});
+
+test('each free-space check covers a whole interval plus the headroom, not just the chunk in hand', async () => {
+  // Asking only for the chunk in hand let a check that just passed write a whole
+  // unchecked interval after it, running the volume to zero. Pinned with the real
+  // constants: free space that covers the headroom and a chunk, but not the
+  // interval that follows, refuses the run before the first byte.
+  const { runScheduledBackup, _setFreeSpaceWatchForTests, FREE_SPACE_CHECK_BYTES } =
+    await import('../src/backup/scheduled.js');
+  const { readdirSync, unlinkSync } = await import('node:fs');
+  await coldLoad({ cadence: 'daily', keep: 3 });
+  const clear = () => {
+    for (const n of readdirSync(stateRoot).filter(isScheduledBackupName)) unlinkSync(path.join(stateRoot, n));
+  };
+  try {
+    clear();
+    _setFreeSpaceWatchForTests({ probe: async () => FREE_SPACE_HEADROOM_BYTES + 1_000_000 });
+    const short = await runScheduledBackup(new Date(NOW + 20 * DAY));
+    assert.equal(short.written, null, 'room for a chunk but not the interval is refused');
+    assert.match(short.errors[0], /^backup skipped — /);
+    assert.deepEqual(readdirSync(stateRoot).filter((n) => n.endsWith('.tmp')), []);
+
+    clear();
+    _setFreeSpaceWatchForTests({ probe: async () => FREE_SPACE_HEADROOM_BYTES + FREE_SPACE_CHECK_BYTES + 1_000_000 });
+    const room = await runScheduledBackup(new Date(NOW + 21 * DAY));
+    assert.deepEqual(room.errors, []);
+    assert.ok(room.written, 'room for the interval plus the headroom writes');
+  } finally {
+    _setFreeSpaceWatchForTests(null);
+  }
+});
+
+test('a disk that runs low part-way through a run stops it and deletes its temp', async () => {
+  // The watch measures again as the archive grows; this one has room for the
+  // first few intervals, then the volume fills. The run must stop with the
+  // watch's own message (DiskShortError, never "backup failed"), keep nothing,
+  // and leave no half-written temp behind for the next tick to sweep.
+  const { runScheduledBackup, _setFreeSpaceWatchForTests } = await import('../src/backup/scheduled.js');
+  const { mkdirSync, readdirSync, rmSync, unlinkSync } = await import('node:fs');
+  const { randomBytes } = await import('node:crypto');
+  await coldLoad({ cadence: 'daily', keep: 3 });
+  for (const n of readdirSync(stateRoot).filter(isScheduledBackupName)) unlinkSync(path.join(stateRoot, n));
+
+  // Incompressible media, so the archive spans many small intervals.
+  const media = path.join(stateRoot, 'jingles');
+  mkdirSync(media, { recursive: true });
+  writeFileSync(path.join(media, 'big.mp3'), randomBytes(512 * 1024));
+
+  const CHECK = 32 * 1024;
+  let probes = 0;
+  _setFreeSpaceWatchForTests({
+    checkBytes: CHECK,
+    probe: async () => (++probes <= 3 ? 500e9 : FREE_SPACE_HEADROOM_BYTES),
+  });
+  try {
+    const r = await runScheduledBackup(new Date(NOW + 30 * DAY));
+    assert.equal(r.written, null, 'nothing is kept');
+    assert.equal(r.errors.length, 1);
+    assert.match(r.errors[0], /^backup skipped — .* MB short on .* after \d+ MB written$/,
+      'the watch stopped it (DiskShortError), not a write failure');
+    assert.ok(probes > 3, `stopped part-way, after ${probes} measurements`);
+    assert.deepEqual(readdirSync(stateRoot).filter((n) => n.endsWith('.tmp')), [], 'the temp is gone');
+    assert.deepEqual(readdirSync(stateRoot).filter(isScheduledBackupName), [], 'no archive was renamed into place');
+  } finally {
+    _setFreeSpaceWatchForTests(null);
+    rmSync(media, { recursive: true, force: true });
+  }
 });

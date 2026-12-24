@@ -44,6 +44,8 @@ export interface DraftTrack {
   energy: string | null;
   moods: string[];
   instrumental: boolean | null;
+  bpm: number | null;
+  key: string | null;
 }
 
 // low 0, medium 1, high 2. Unknown sorts as medium so an un-analysed track
@@ -259,11 +261,6 @@ export function filterByArtists(pool: PoolTrack[], artists: string[]): PoolTrack
     const credit = (t.artist || '').toLowerCase();
     return credit !== '' && wanted.some((w) => credit.includes(w));
   });
-}
-
-// Running total in seconds, for the builder's live tape counter.
-export function totalDurationSec(tracks: Array<{ durationSec?: number | null }>): number {
-  return tracks.reduce((sum, t) => sum + (t.durationSec ?? 0), 0);
 }
 
 const VIBE_SOURCES = new Set(['theme', 'sound', 'seed', 'seed-similar']);

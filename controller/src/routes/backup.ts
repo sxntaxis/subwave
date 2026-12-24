@@ -1,15 +1,20 @@
-// Admin-gated backup / restore of station config + the tag DB (#404).
-// Export excludes host-specific and secret files (Navidrome creds, icecast
-// secrets, live session/queue/logs); settings are written from the redacted view.
-// Two restore entry points share `applyBackupZip()`: the upload route and the
-// disk route, which exists because a big backup exceeds edge proxy upload caps
-// (#612). Export assembly is shared with the scheduled backup (#1570).
+// Exports omit host secrets and live state, using redacted settings (#404).
+// Upload and disk restore share applyBackupZip; disk restore bypasses proxy caps (#612).
+// Scheduled exports share the assembly path (#1570).
+// Nothing here may hold library.db as one Buffer or read/write it in one call:
+// Node refuses a file read or a single write past 2 GiB, and a station's DB
+// passes that. The export streams, a stored file is sent as a stream, and the
+// DB member is inflated into its temp file chunk by chunk (extractDbMember).
 import express from 'express';
 import AdmZip from 'adm-zip';
-import { existsSync } from 'node:fs';
-import { mkdtemp, rm, readdir, stat, readFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdtemp, open, rm, readdir, stat } from 'node:fs/promises';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { crc32, createInflateRaw } from 'node:zlib';
 import { STATE_DIR } from '../config.js';
 import * as settings from '../settings.js';
 import * as library from '../music/library.js';
@@ -19,11 +24,27 @@ import {
   BACKUP_VERSION,
   INCLUDE_DIRS,
   INCLUDE_FILES,
-  buildBackupZip,
+  PLAYLISTS_MEMBER,
+  writeBackupZip,
 } from '../backup/zip.js';
 import { isScheduledBackupName } from '../backup/pure.js';
-import { clearUserThemeCache } from '../themes.js';
+import { clearUserThemeCache, themeIdsAfterImport } from '../themes.js';
+import { migrateImportedPersona } from '../personas/import-migration.js';
 import { requireAdmin } from '../middleware/auth.js';
+import * as jingles from '../broadcast/jingles.js';
+import * as sfx from '../broadcast/sfx.js';
+import * as blocklist from '../music/blocklist.js';
+import * as stationPlaylists from '../music/station-playlists.js';
+import { clearWalk } from '../music/library-walk.js';
+import {
+  SKILL_BUNDLE_MAX_BYTES,
+  restoreSkillMembers,
+  skillMemberOf,
+  type SkillMember,
+} from '../skills/install.js';
+import { isSafeZipEntry, readZipEntryCapped } from '../util/zip-entry.js';
+import { stripManagedSettings } from '../setup/hosted.js';
+import { forgetLibraryReport } from '../music/db-maintenance-state.js';
 
 export const router = express.Router();
 
@@ -31,36 +52,146 @@ export const router = express.Router();
 // are handled separately).
 const RESTORABLE = new Set<string>([...INCLUDE_FILES, ...INCLUDE_DIRS]);
 
+// Members that are never extracted as-is. The sidecars go through the module
+// that owns them (jingles.restoreMeta / sfx.restoreMeta) — the same name rules
+// those modules apply to a bundled or uploaded file — and jingles.m3u is not
+// read at all: it is regenerated from the restored jingles.json. skills/** goes
+// through the skill import's guards, so any tool.mjs arrives quarantined.
+// blocklist.json goes through blocklist.restore (the boot parser, and the live
+// in-memory list, which a file copy would leave stale until a restart).
+const ROUTED_FILES = new Set<string>(['jingles.json', 'jingles.m3u', 'sfx.json', 'blocklist.json']);
+
+// manifest.json, settings.json, a theme and a sidecar are read into memory, so
+// each is bounded by its DECLARED size before it is inflated. Generous: a
+// settings.json is tens of kilobytes.
+const JSON_MEMBER_MAX_BYTES = 16 * 1024 * 1024;
+// About 200 bytes a track, and too large a member refuses the whole restore.
+const PLAYLISTS_MEMBER_MAX_BYTES = 128 * 1024 * 1024;
+
 function topSegment(entryName: string): string {
   return entryName.replace(/\\/g, '/').split('/')[0];
 }
 
-// Reject absolute paths and '..' traversal so a zip can't write outside STATE_DIR.
-function isSafeEntry(entryName: string): boolean {
-  const n = entryName.replace(/\\/g, '/');
-  if (n.startsWith('/') || /^[a-zA-Z]:/.test(n)) return false;
-  return !n.split('/').includes('..');
+// Parse a JSON member, or say why it can't be. `null` data = absent.
+function readJsonMember(zip: AdmZip, name: string, maxBytes = JSON_MEMBER_MAX_BYTES): { data: unknown } | { error: string } | null {
+  const entry = zip.getEntry(name);
+  if (!entry) return null;
+  const buf = readZipEntryCapped(entry, maxBytes);
+  if (!buf) return { error: `${name} is too large` };
+  try {
+    return { data: JSON.parse(buf.toString('utf8')) };
+  } catch {
+    return { error: `corrupt ${name}` };
+  }
+}
+
+// A sidecar's one structural requirement, checked before anything is written.
+function isSidecar(data: unknown): boolean {
+  const items = (data as any)?.items;
+  return !!items && typeof items === 'object' && !Array.isArray(items);
+}
+
+// A sink that writes into a response, waiting on back-pressure. A client that
+// goes away rejects the next write, which stops the archive.
+//
+// Each wait races 'drain' against 'close', then aborts the loser: a bare
+// once() keeps its listener (and its 'error' listener) until the event fires,
+// so every back-pressured chunk of a large export left two on the response,
+// tens of thousands by the end, and a MaxListenersExceededWarning in the log.
+export function responseSink(
+  res: Pick<express.Response, 'headersSent' | 'destroyed' | 'writableEnded' | 'write'> & NodeJS.EventEmitter,
+  onFirstChunk: () => void,
+) {
+  return async (chunk: Buffer) => {
+    if (!res.headersSent) onFirstChunk();
+    if (res.destroyed || res.writableEnded) throw new Error('the download was closed');
+    if (!res.write(chunk)) {
+      const settled = new AbortController();
+      const { signal } = settled;
+      try {
+        await Promise.race([
+          once(res, 'drain', { signal }),
+          once(res, 'close', { signal }).then(() => { throw new Error('the download was closed'); }),
+        ]);
+      } finally {
+        // The loser rejects with an AbortError the race has already observed.
+        settled.abort();
+      }
+    }
+  };
 }
 
 router.get('/backup/export', requireAdmin, async (req, res) => {
+  const stamp = new Date().toISOString().slice(0, 10);
   try {
-    const zip = await buildBackupZip();
-    const stamp = new Date().toISOString().slice(0, 10);
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="subwave-backup-${stamp}.zip"`,
-    );
-    res.send(zip.toBuffer());
+    await writeBackupZip(responseSink(res, () => {
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="subwave-backup-${stamp}.zip"`,
+      );
+    }));
+    res.end();
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    // Before the first byte the operator gets the reason; after it, the
+    // archive is already half sent and only a dropped connection is honest
+    // (a completed response would download as a corrupt zip).
+    if (!res.headersSent) res.status(500).json({ error: err.message });
+    else res.destroy(err);
   }
 });
+
+// The archive's DB member is unusable: the restore is refused (400). Anything
+// else extractDbMember throws (a full disk) is the station's, not the file's.
+class DamagedDbMember extends Error {}
+
+// The DB member, inflated into `dest` chunk by chunk and checked against the
+// CRC-32 and size its header declares. adm-zip's extractEntryTo inflates the
+// member into one Buffer and writes it with one call, which Node refuses past
+// 2 GiB. Throws DamagedDbMember when the member itself is at fault.
+async function extractDbMember(entry: AdmZip.IZipEntry, dest: string): Promise<void> {
+  const method = entry.header.method;
+  if (method !== 0 && method !== 8) throw new DamagedDbMember(`library.db in backup uses an unsupported compression (${method})`);
+  // A view of the archive's bytes, not a copy (adm-zip slices its input).
+  const raw = entry.getCompressedData();
+  let crc = 0;
+  let size = 0;
+  const source = Readable.from((function* () {
+    for (let at = 0; at < raw.length; at += 1 << 20) yield raw.subarray(at, Math.min(raw.length, at + (1 << 20)));
+  })());
+  const count = async function* (src: AsyncIterable<Buffer>) {
+    for await (const chunk of src) {
+      crc = crc32(chunk, crc);
+      size += chunk.length;
+      yield chunk;
+    }
+  };
+  try {
+    if (method === 8) await pipeline(source, createInflateRaw(), count, createWriteStream(dest));
+    else await pipeline(source, count, createWriteStream(dest));
+  } catch (err) {
+    // An inflate error names zlib's internals; the operator needs the member.
+    // A write failure (disk full) is said as it is.
+    const why = err instanceof Error ? err.message : String(err);
+    const zlibError = typeof (err as any)?.code === 'string' && (err as any).code.startsWith('Z_');
+    if (zlibError) throw new DamagedDbMember(`library.db in backup is damaged (${why})`);
+    throw new Error(`could not extract library.db: ${why}`);
+  }
+  if (size !== Number(entry.header.size) || (crc >>> 0) !== (Number(entry.header.crc) >>> 0)) {
+    throw new DamagedDbMember('library.db in backup is damaged (its size or checksum does not match)');
+  }
+}
 
 // Carries its own HTTP status so validation failures surface as 400s and only
 // genuine surprises fall through to a 500. Both restore routes return it verbatim.
 type RestoreOutcome =
-  | { ok: true; status: 200; restored: string[]; requiresRestart: boolean }
+  | {
+    ok: true; status: 200; restored: string[]; requiresRestart: boolean;
+    // Members left out by a guard, and skills whose code waits for review.
+    skipped: string[]; skillsAwaitingReview: string[];
+    // Hosted: settings paths the box agent owns, left as they were (setup/hosted.ts).
+    managed: string[];
+  }
   | { ok: false; status: number; error: string };
 
 // Shared restore core. Validates the manifest before touching any state.
@@ -76,16 +207,12 @@ async function applyBackupZip(body: Buffer): Promise<RestoreOutcome> {
     return { ok: false, status: 400, error: 'not a valid zip file' };
   }
 
-  const manifestEntry = zip.getEntry('manifest.json');
-  if (!manifestEntry) {
+  const manifestRead = readJsonMember(zip, 'manifest.json');
+  if (!manifestRead) {
     return { ok: false, status: 400, error: 'missing manifest.json — not a SUB/WAVE backup' };
   }
-  let manifest: any;
-  try {
-    manifest = JSON.parse(manifestEntry.getData().toString('utf8'));
-  } catch {
-    return { ok: false, status: 400, error: 'corrupt manifest.json' };
-  }
+  if ('error' in manifestRead) return { ok: false, status: 400, error: manifestRead.error };
+  const manifest: any = manifestRead.data;
   if (manifest?.format !== BACKUP_FORMAT) {
     return { ok: false, status: 400, error: 'not a SUB/WAVE backup' };
   }
@@ -93,10 +220,110 @@ async function applyBackupZip(body: Buffer): Promise<RestoreOutcome> {
     return { ok: false, status: 400, error: `unsupported backup version: ${manifest?.version}` };
   }
 
+  const settingsRead = readJsonMember(zip, 'settings.json');
+  let settingsPatch: Record<string, unknown> | null = null;
+  let managed: string[] = [];
+  if (settingsRead) {
+    if ('error' in settingsRead) return { ok: false, status: 400, error: `${settingsRead.error} in backup` };
+    const parsed = settingsRead.data;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, status: 400, error: 'settings.json must be a settings object' };
+    }
+    settingsPatch = { ...parsed };
+    if (Array.isArray(settingsPatch.personas)) {
+      settingsPatch.personas = settingsPatch.personas.map(migrateImportedPersona);
+    }
+    // Hosted: a backup from a self-hosted station carries its own LLM route,
+    // voice engine, embedding route, persona engine pins and listener ceiling.
+    // Those are the box agent's, so they stay as they are, as on any other save.
+    ({ patch: settingsPatch, dropped: managed } = stripManagedSettings(settingsPatch, {
+      defaultEngine: settings.get()?.tts?.defaultEngine,
+    }));
+    const themes = new Map<string, string>();
+    for (const entry of zip.getEntries()) {
+      const name = entry.entryName.replace(/\\/g, '/');
+      if (!entry.isDirectory && name === `themes/${basename(name)}` && name.endsWith('.json')) {
+        const buf = readZipEntryCapped(entry, JSON_MEMBER_MAX_BYTES);
+        if (!buf) return { ok: false, status: 400, error: `${name} is too large` };
+        themes.set(basename(name), buf.toString('utf8'));
+      }
+    }
+    const themeIds = await themeIdsAfterImport(themes);
+    try {
+      await settings.prepareUpdate(settingsPatch, { themeIds });
+    } catch (err) {
+      return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  // The routed members, read and checked before anything is written, so a bad
+  // one refuses the restore rather than landing half of it.
+  const sidecars: { file: 'jingles.json' | 'sfx.json'; data: unknown }[] = [];
+  for (const file of ['jingles.json', 'sfx.json'] as const) {
+    const read = readJsonMember(zip, file);
+    if (!read) continue;
+    if ('error' in read) return { ok: false, status: 400, error: `${read.error} in backup` };
+    if (!isSidecar(read.data)) return { ok: false, status: 400, error: `${file} in backup is not a sidecar` };
+    sidecars.push({ file, data: read.data });
+  }
+  // The never-play list, checked here for the same reason. A backup made
+  // before it was included has none, and the station's list is left alone.
+  let blocklistDoc: unknown = undefined;
+  const blocklistRead = readJsonMember(zip, 'blocklist.json');
+  if (blocklistRead) {
+    if ('error' in blocklistRead) return { ok: false, status: 400, error: `${blocklistRead.error} in backup` };
+    if (!blocklist.isStoreDocument(blocklistRead.data)) {
+      return { ok: false, status: 400, error: 'blocklist.json in backup is not a never-play list' };
+    }
+    blocklistDoc = blocklistRead.data;
+  }
+  // The station's own playlists, likewise.
+  let playlistsDoc: unknown = undefined;
+  const playlistsRead = readJsonMember(zip, PLAYLISTS_MEMBER, PLAYLISTS_MEMBER_MAX_BYTES);
+  if (playlistsRead) {
+    if ('error' in playlistsRead) return { ok: false, status: 400, error: `${playlistsRead.error} in backup` };
+    if (!stationPlaylists.isStoreDocument(playlistsRead.data)) {
+      return { ok: false, status: 400, error: `${PLAYLISTS_MEMBER} in backup is not a playlist list` };
+    }
+    playlistsDoc = playlistsRead.data;
+  }
+  const skillMembers: SkillMember[] = [];
+  const skipped: string[] = [];
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory || topSegment(entry.entryName) !== 'skills') continue;
+    if (!isSafeZipEntry(entry.entryName)) continue;
+    const member = skillMemberOf(entry.entryName);
+    if ('reason' in member) {
+      skipped.push(`${entry.entryName}: ${member.reason}`);
+      continue;
+    }
+    const data = readZipEntryCapped(entry, SKILL_BUNDLE_MAX_BYTES);
+    if (!data) return { ok: false, status: 400, error: `${entry.entryName} is too large for a skill file` };
+    skillMembers.push({ ...member, data });
+  }
+
   const restored: string[] = [];
   let requiresRestart = false;
   let tmpDir: string | null = null;
+  let blocklistRestored = false;
   try {
+    // 0) Tag DB, inflated to tmp and checked BEFORE anything is written, like
+    //    every other member above: a damaged or unreadable DB refuses the
+    //    restore rather than failing at step 3 with media and settings already
+    //    replaced. It is swapped in at step 3, after settings.
+    const dbEntry = zip.getEntry('library.db');
+    let dbTmp: string | null = null;
+    if (dbEntry) {
+      tmpDir = await mkdtemp(join(tmpdir(), 'subwave-restore-'));
+      dbTmp = join(tmpDir, 'library.db');
+      try {
+        await extractDbMember(dbEntry, dbTmp);
+      } catch (err) {
+        if (err instanceof DamagedDbMember) return { ok: false, status: 400, error: err.message };
+        throw err;
+      }
+    }
+
     // 1) Media — must run BEFORE settings.update(): settings validation resolves
     //    theme.active / shows[].themeId against themes read from state/themes/,
     //    so a custom theme not yet on disk aborts the whole restore (#917).
@@ -106,41 +333,79 @@ async function applyBackupZip(body: Buffer): Promise<RestoreOutcome> {
       if (entry.isDirectory) continue;
       const name = entry.entryName;
       if (name === 'manifest.json' || name === 'settings.json' || name === 'library.db') continue;
-      if (!isSafeEntry(name) || !RESTORABLE.has(topSegment(name))) continue;
+      if (!isSafeZipEntry(name) || !RESTORABLE.has(topSegment(name))) continue;
+      // Routed root files have no children; extraction collapses aliases like sfx.json/.
+      if (ROUTED_FILES.has(topSegment(name)) || topSegment(name) === 'skills') continue;
       zip.extractEntryTo(entry, STATE_DIR, true, true);
       touched.add(topSegment(name));
     }
     if (touched.has('themes')) clearUserThemeCache();
     for (const t of touched) restored.push(t);
 
+    // 1b) Sidecars through their owners; the playlist is rebuilt, never copied.
+    for (const { file, data } of sidecars) {
+      const { dropped } = file === 'jingles.json'
+        ? await jingles.restoreMeta(data)
+        : await sfx.restoreMeta(data);
+      for (const name of dropped) skipped.push(`${file}: "${name}" is not a usable entry`);
+      restored.push(file);
+    }
+    if (blocklistDoc !== undefined) {
+      const { dropped } = await blocklist.restore(blocklistDoc);
+      if (dropped) skipped.push(`blocklist.json: ${dropped} unusable record(s)`);
+      restored.push('blocklist.json');
+      blocklistRestored = true;
+    }
+
+    if (playlistsDoc !== undefined) {
+      await stationPlaylists.load();
+      const { dropped } = stationPlaylists.restore(playlistsDoc);
+      if (dropped) skipped.push(`${PLAYLISTS_MEMBER}: ${dropped} unusable record(s)`);
+      restored.push(PLAYLISTS_MEMBER);
+    }
+
+    // 1c) Skills through the import's guards: any tool.mjs not already live
+    //     (or shipped in this image) waits as tool.mjs.pending for review.
+    let skillsAwaitingReview: string[] = [];
+    if (skillMembers.length) {
+      const result = await restoreSkillMembers(skillMembers);
+      skipped.push(...result.skipped);
+      skillsAwaitingReview = result.quarantined;
+      if (result.restored.length) restored.push('skills');
+    }
+
     // 2) Settings — via update() so the 'set' apiKey sentinel keeps existing keys
     //    and liquidsoap_*.txt + schedule.json are regenerated.
-    const settingsEntry = zip.getEntry('settings.json');
-    if (settingsEntry) {
-      let parsed: any;
-      try {
-        parsed = JSON.parse(settingsEntry.getData().toString('utf8'));
-      } catch {
-        return { ok: false, status: 400, error: 'corrupt settings.json in backup' };
-      }
-      const result = await settings.update(parsed);
+    if (settingsPatch) {
+      const result = await settings.update(settingsPatch);
       requiresRestart = Boolean(result.requiresRestart);
       restored.push('settings.json');
     }
 
-    // 3) Tag DB — extract to tmp, swap the live file, reopen.
-    const dbEntry = zip.getEntry('library.db');
-    if (dbEntry) {
-      tmpDir = await mkdtemp(join(tmpdir(), 'subwave-restore-'));
-      const dbTmp = join(tmpDir, 'library.db');
-      zip.extractEntryTo(dbEntry, tmpDir, false, true);
+    // 3) Tag DB — swap in the copy step 0 extracted and checked, reopen.
+    if (dbTmp) {
+      // The restored table is not the walk the stamp describes: hearts wait for
+      // the next clean walk (music/library-walk.ts). Cleared before the swap, so
+      // a swap that fails half-way still reads as unsettled.
+      clearWalk();
       await libraryDb.restoreFromFile(dbTmp);
       await library.reload();
+      // The maintenance card's report described the file just replaced.
+      forgetLibraryReport(STATE_DIR);
       restored.push('library.db');
     }
 
-    return { ok: true, status: 200, restored, requiresRestart };
+    return { ok: true, status: 200, restored, requiresRestart, skipped, skillsAwaitingReview, managed };
   } finally {
+    // As after any list edit, the queue and the coast playlist drop what the
+    // restored list blocks. Last, so the coast rebuilds with the restored
+    // settings and library.db, and in `finally`, so a later step that throws
+    // cannot leave a restored list live with its blocked tracks still queued.
+    // Loaded here, not at the top: blocklist-effects reaches the queue and the
+    // scheduler, whose settings watcher rebuilds the coast on every policy
+    // change, and a process that only loads this route must not start it
+    // (scripts/backup-route-imports.test.ts). Boot loads both anyway.
+    if (blocklistRestored) (await import('../broadcast/blocklist-effects.js')).applyBlocklistChange();
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -156,7 +421,14 @@ router.post(
     try {
       const outcome = await applyBackupZip(req.body);
       if (!outcome.ok) return res.status(outcome.status).json({ error: outcome.error });
-      res.json({ ok: true, restored: outcome.restored, requiresRestart: outcome.requiresRestart });
+      res.json({
+        ok: true,
+        restored: outcome.restored,
+        requiresRestart: outcome.requiresRestart,
+        skipped: outcome.skipped,
+        skillsAwaitingReview: outcome.skillsAwaitingReview,
+        ...(outcome.managed.length ? { managed: outcome.managed } : {}),
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -211,13 +483,36 @@ router.get('/backup/file/:name', requireAdmin, async (req, res) => {
     if (!existsSync(path)) {
       return res.status(404).json({ error: `no such backup in state dir: ${name}` });
     }
+    const { size } = await stat(path);
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
-    res.send(await readFile(path));
+    res.setHeader('Content-Length', String(size));
+    // Streamed: a stored archive can be larger than one file read allows.
+    await pipeline(createReadStream(path), res);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent) res.status(500).json({ error: err.message });
+    else res.destroy(err);
   }
 });
+
+// A whole file into one Buffer, read in chunks: fs.readFile refuses a file
+// past 2 GiB, which an archive of a large station can reach.
+async function readWholeFile(path: string): Promise<Buffer> {
+  const fh = await open(path, 'r');
+  try {
+    const { size } = await fh.stat();
+    const buf = Buffer.allocUnsafe(size);
+    let at = 0;
+    while (at < size) {
+      const { bytesRead } = await fh.read(buf, at, Math.min(size - at, 1 << 30), at);
+      if (bytesRead === 0) break;
+      at += bytesRead;
+    }
+    return at === size ? buf : buf.subarray(0, at);
+  } finally {
+    await fh.close();
+  }
+}
 
 // Body is a tiny JSON `{ file }`; the zip is read off disk, sidestepping proxy
 // request-body caps (#612).
@@ -231,10 +526,17 @@ router.post('/backup/import-file', requireAdmin, async (req, res) => {
     if (!existsSync(path)) {
       return res.status(404).json({ error: `no such backup in state dir: ${file}` });
     }
-    const body = await readFile(path);
+    const body = await readWholeFile(path);
     const outcome = await applyBackupZip(body);
     if (!outcome.ok) return res.status(outcome.status).json({ error: outcome.error });
-    res.json({ ok: true, restored: outcome.restored, requiresRestart: outcome.requiresRestart });
+    res.json({
+      ok: true,
+      restored: outcome.restored,
+      requiresRestart: outcome.requiresRestart,
+      skipped: outcome.skipped,
+      skillsAwaitingReview: outcome.skillsAwaitingReview,
+      ...(outcome.managed.length ? { managed: outcome.managed } : {}),
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

@@ -10,30 +10,45 @@ import { useModelDiscovery } from '@/hooks/useModelDiscovery';
 import { useVoiceDiscovery } from '@/hooks/useVoiceDiscovery';
 import { CLOUD_VOICES, CLOUD_MODELS } from '../../../lib/cloudVoices';
 import {
-  buildCloudVoiceGroups, isKnownCloudVoice, providerSupportsDiscovery, CUSTOM_VOICE_ID,
+  buildCloudVoiceGroups, buildGeminiVoiceGroups, isKnownCloudVoice, providerSupportsDiscovery, CUSTOM_VOICE_ID,
 } from '../../../lib/cloudVoiceGroups';
 import { Input } from '../../ui/input';
 import { Label } from '../../ui/label';
+import { Textarea } from '../../ui/textarea';
 import {
-  Select, SelectTrigger, SelectValue, SelectContent, SelectItem, SelectGroup, SelectLabel,
+  Select, SelectTrigger, SelectValue, SelectContent, SelectItem, SelectGroup,
 } from '../../ui/select';
 import { Card, Btn, Pill, Seg } from '../ui';
 import { Advanced } from './section-chrome';
 import { EngineSelector } from '../tts/EngineSelector';
+import { DjBrainVoiceNote } from './DjBrainFields';
 import { CloudProviderSelector } from '../tts/CloudProviderSelector';
 import { cloudProviderLabel, resolveKeyPresence } from '../tts/cloudProviderMeta';
 import { EngineVoiceFields, ENGINE_UNAVAILABLE } from '../tts/EngineVoiceFields';
+import { PocketVoiceFields } from '../tts/PocketVoiceFields';
 import { VoicePreviewButton } from '../tts/VoicePreviewButton';
 import { defaultEngineVoice } from '../tts/defaultVoice';
-import { ENGINE_META } from '../tts/engineMeta';
+import { ENGINE_META, GEMINI_CLOUD_PROVIDER, engineCategory } from '../tts/engineMeta';
+import { GEMINI_TTS_MODELS, TTS_GAIN_CLAMP_DB, TTS_SPEED_MIN, TTS_SPEED_MAX } from '../../../lib/schemas.generated';
+// A bound on the engine's composed prompt, not a validated vocabulary, so it is
+// not in the generated mirror — see the note in geminiLimits.ts.
+import { GEMINI_PRONUNCIATION_MAX } from '../../../lib/geminiLimits';
+// From the generated mirror, not a hand-stated copy: the bound is declared beside
+// the BCP-47 validator that enforces it, so the form's maxLength and the route's
+// refusal cannot drift apart.
+import { GEMINI_LIBRARY_LANGUAGE_MAX } from '../../../lib/schemas.generated';
 import { VoicePicker } from '../tts/VoicePicker';
+import { buildGeminiSaveBlock } from './geminiSavePayload';
+import { ELEVENLABS_VS_DEFAULTS, FISH_TTS_DEFAULTS } from './form-state';
+import { compatCloudSaveFields, decideCloudSave } from './cloudSavePayload';
 import { ModelCombobox } from '../llm/ModelCombobox';
 import { cn } from '../../../lib/cn';
+import { fieldAria } from '../../../lib/form';
 import {
-  SectionHeader, SaveBar, KeyStatus, KeyTestResult, KEY_HINTS, ELEVENLABS_VS_DEFAULTS,
-  FISH_TTS_DEFAULTS,
+  SectionHeader, SaveBar, NowBanner,
+  KeyStatus, KeyTestResult, KEY_HINTS,
   type SectionProps, type FormState, type FormUpdater, type CloudTtsCfg,
-  type TtsFallbackForm,
+  type TtsFallbackForm, type TtsForm,
 } from './shared';
 
 // Kokoro phonemizer language labels, keyed by the controller's lang codes —
@@ -60,7 +75,8 @@ function envKeyForCloudProvider(provider: string): 'OPENAI_API_KEY' | 'ELEVENLAB
   return 'OPENAI_API_KEY';
 }
 
-// Small labelled rule that splits the Cloud panel into its three steps.
+// Small labelled rule that splits the Cloud panel into its three steps. Same
+// type treatment as the other in-card headings (HeavyEngineSetupGuide's).
 function GroupHead({ children }: { children: ReactNode }) {
   return (
     <div className="flex items-center gap-2.5">
@@ -73,10 +89,7 @@ function GroupHead({ children }: { children: ReactNode }) {
 }
 
 // Engine ids match the server contract exactly — note the hyphen in `pocket-tts`.
-// Range mirrors the server clamp (TTS_GAIN_CLAMP_DB=12).
 const TTS_GAIN_ENGINES = ['piper', 'kokoro', 'chatterbox', 'pocket-tts', 'cloud', 'remote'] as const;
-const TTS_GAIN_MIN = -12;
-const TTS_GAIN_MAX = 12;
 const TTS_GAIN_STEP = 0.5;
 
 // Signed one-decimal dB with a real minus sign; unity prints as a bare "0 dB".
@@ -105,8 +118,8 @@ function TtsGainField({
       </div>
       <input
         type="range"
-        min={TTS_GAIN_MIN}
-        max={TTS_GAIN_MAX}
+        min={-TTS_GAIN_CLAMP_DB}
+        max={TTS_GAIN_CLAMP_DB}
         step={TTS_GAIN_STEP}
         value={value}
         onChange={(e: ChangeEvent<HTMLInputElement>) => {
@@ -126,12 +139,10 @@ function TtsGainField({
   );
 }
 
-// Range mirrors the server clamp (clampTtsSpeed: 0.5–2.0×). Only Piper/Kokoro/
-// cloud honour speed — chatterbox/pocket-tts/remote ignore it.
-const TTS_SPEED_MIN = 0.5;
-const TTS_SPEED_MAX = 2;
+// Range mirrors the server clamp (clampTtsSpeed: 0.5–2.0×). Piper, Kokoro,
+// Cloud and Remote honour speed; chatterbox/pocket-tts ignore it.
 const TTS_SPEED_STEP = 0.05;
-const TTS_SPEED_UNSUPPORTED = new Set(['chatterbox', 'pocket-tts', 'remote']);
+const TTS_SPEED_UNSUPPORTED = new Set(['chatterbox', 'pocket-tts']);
 
 function formatSpeed(v: number): string {
   return `${v.toFixed(2)}×`;
@@ -173,15 +184,18 @@ function TtsSpeedField({
       />
       <div className="field-hint">
         {supported
-          ? <>Slow down or speed up this engine. <code>1.00×</code> = no change.</>
-          : <>Not supported by this engine: only Piper, Kokoro and cloud honour speed.</>}
+          ? engineId === 'remote'
+            ? <>Slow down or speed up this engine. <code>1.00×</code> = no change. Remote applies this base rate locally with ffmpeg when available; persona and programme pacing compose for persona-voiced speech on air. Without ffmpeg, it uses the original audio.</>
+            : <>Slow down or speed up this engine. <code>1.00×</code> = no change.</>
+          : <>Not supported by this engine: Piper, Kokoro, cloud and Remote honour speed.</>}
       </div>
     </div>
   );
 }
 
-// ElevenLabs voice_settings. Ranges match their native 0..1 plus the boolean
-// use_speaker_boost. Rendered only for the `elevenlabs` provider.
+// ElevenLabs voice_settings. Ranges match their native 0..1 (stability, style,
+// similarity_boost) plus the boolean use_speaker_boost. Rendered only for the
+// `elevenlabs` provider — every other provider ignores these fields.
 const ELEVENLABS_SLIDER_STEP = 0.01;
 
 function formatPct(v: number): string {
@@ -313,14 +327,42 @@ function FishAudioSettingsField({
         </div>
       </div>
       <div className="field-hint mt-4 max-w-[620px]">
-        Fish S2.1 understands sparse performance cues such as <code>[laughing]</code> or <code>[whispers]</code> when they appear in spoken text. Keep them intentional; SUB/WAVE’s existing prompt and cue pipeline is unchanged.
+        Fish S2.1 reads cues such as <code>[laughing]</code> or <code>[whispers]</code> in spoken
+        text. Use them sparingly.
       </div>
     </>
   );
 }
 
-// Quick-add names for the servers operators actually run. Hints, not a schema:
-// a compatibility server accepts whatever its own implementation defines (#1317).
+// openai-compatible only (tts.cloud.compatSendLanguage): the speaking DJ's
+// language as an ISO code in each request. The controller owns the mapping and
+// the mixed-language rule (deliveryHint in cloud-speech.ts).
+export function CompatLanguageField({ form, setForm }: { form: FormState; setForm: FormUpdater }) {
+  const aria = fieldAria('tts-compat-language', undefined, { hasDescription: true });
+  return (
+    <div className="field mt-4">
+      <Label {...aria.labelledByProps}>Send each DJ’s language</Label>
+      <Seg
+        {...aria.groupProps}
+        value={form.tts.cloud.compatSendLanguage ? 'on' : 'off'}
+        options={[{ id: 'off', label: 'Off' }, { id: 'on', label: 'On' }]}
+        onChange={v => setForm(f => ({
+          ...f,
+          tts: { ...f.tts, cloud: { ...f.tts.cloud, compatSendLanguage: v === 'on' } },
+        }))}
+      />
+      <p {...aria.descriptionProps} className="field-hint max-w-[620px]">
+        Adds the DJ’s on-air language as an ISO code (<code>language: fr</code>) to each request,
+        for multilingual servers such as Chatterbox. A line mixing languages sends none. Your own{' '}
+        <code>language</code> request parameter wins.
+      </p>
+    </div>
+  );
+}
+
+// Quick-add names for the servers operators actually run. These are hints, not
+// a schema — a compatibility server accepts whatever its own implementation
+// defines, which is exactly why the field is free-form (issue #1317).
 const COMPAT_PARAM_SUGGESTIONS: { key: string; value: string; note: string }[] = [
   { key: 'temperature', value: '0.8', note: 'Chatterbox · variation' },
   { key: 'seed', value: '0', note: 'Chatterbox · repeatability' },
@@ -339,13 +381,11 @@ function CompatParamsField({ form, setForm }: { form: FormState; setForm: FormUp
     <div className="field mt-4">
       <Label>Extra generation parameters</Label>
       <div className="field-hint mb-2 max-w-[620px]">
-        Sent as extra fields in every <code>/audio/speech</code> request, for
-        knobs your server supports but the OpenAI API doesn’t define —
-        Chatterbox’s <code>temperature</code> and <code>seed</code>, for
-        instance. Values are read as JSON when they look like it
-        (<code>0.8</code>, <code>42</code>, <code>true</code>) and sent as text
-        otherwise. <code>model</code>, <code>voice</code>, <code>input</code>{' '}
-        and <code>speed</code> are set by SUB/WAVE and can’t be overridden here.
+        Extra fields for every <code>/audio/speech</code> request, for knobs your server supports
+        beyond the OpenAI API, such as Chatterbox’s <code>temperature</code> and <code>seed</code>.
+        Values that look like JSON (<code>0.8</code>, <code>42</code>, <code>true</code>) are sent as
+        JSON, the rest as text. <code>model</code>, <code>voice</code>, <code>input</code>{' '}
+        and <code>speed</code> can’t be overridden.
       </div>
       <div className="flex flex-col gap-2">
         {rows.map((row, idx) => (
@@ -464,27 +504,35 @@ function HeavyEngineSetupGuide({ engine, buildArg }: { engine: 'Chatterbox' | 'P
 interface TtsSectionProps extends SectionProps {
   adminFetch: (path: string, init?: RequestInit) => Promise<Response>;
   refresh: () => Promise<void>;
+  // Run by SUB/WAVE Cloud: the engine (and each engine's provider config) is the
+  // box agent's, so only what the operator still owns is shown. The controller
+  // drops managed keys on save regardless (setup/hosted.ts).
+  hosted?: boolean;
 }
 
-export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch, refresh }: TtsSectionProps) {
+export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch, refresh, hosted = false }: TtsSectionProps) {
+  const levellingAria = fieldAria('tts-voice-levelling', undefined, { hasDescription: true });
   const [cloudKeyInput, setCloudKeyInput] = useState('');
   const [cloudKeyTest, setCloudKeyTest] = useState<{ ok: boolean; message: string; latencyMs: number } | null>(null);
   const [cloudKeyTesting, setCloudKeyTesting] = useState(false);
   // Compat servers don't use the OPENAI/ELEVENLABS env keys — their optional bearer
   // is settings.tts.cloud.compatApiKey, so it rides the settings payload.
   const [compatKeyInput, setCompatKeyInput] = useState('');
-
   useEffect(() => { setCloudKeyInput(''); setCompatKeyInput(''); }, [form.tts.cloud.provider]);
   useEffect(() => { setCloudKeyTest(null); }, [form.tts.cloud.provider]);
 
-  // The fallback's provider can differ from the default engine's, so key
-  // presence is checked per-provider, never off the global `available.cloud`
-  // flag. `openai-compatible` has no key-based entry and is trusted.
+  // The fallback's provider can differ from the default engine's, so key presence
+  // is checked per-provider, never off the global `available.cloud` flag.
+  // `openai-compatible` has no key-based entry and is trusted, as in engineUsable().
   const fallbackCloudUnconfigured = form.tts.fallback.engine === 'cloud'
     && form.tts.fallback.cloudProvider !== 'openai-compatible'
     && data.tts?.available?.cloudByProvider?.[form.tts.fallback.cloudProvider] === false;
 
   const isCloudEngine = form.tts.defaultEngine === 'cloud';
+  // Gemini is presented as a CLOUD PROVIDER card but keeps its own engine id,
+  // so both panels are live at once — this is what keeps them tied to one
+  // stored field instead of two that can disagree.
+  const geminiSelected = form.tts.defaultEngine === GEMINI_CLOUD_PROVIDER;
   const isCompat = form.tts.cloud.provider === 'openai-compatible';
   const isFish = form.tts.cloud.provider === 'fish-audio';
   const ttsKeyVar = envKeyForCloudProvider(form.tts.cloud.provider);
@@ -505,8 +553,9 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     adminFetch,
   });
 
-  // Voice list from the provider itself. Same readiness gate as model
-  // discovery: a URL for compat, a saved key otherwise.
+  // Voice list from the provider itself (compat /audio/voices, or the operator's
+  // ElevenLabs account). Same readiness gate as model discovery: a URL for
+  // compat, a saved key otherwise.
   const voiceDiscovery = useVoiceDiscovery({
     provider: form.tts.cloud.provider,
     baseUrl: form.tts.cloud.baseUrl,
@@ -560,7 +609,12 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
       setCloudKeyTesting(false);
     }
   };
-  const engines = data.tts?.engines || ['piper'];
+  // The engine grid is fed by the CONTROLLER's tts.engines, which is ENGINES and
+  // therefore includes gemini. Gemini is a PROVIDER card here, so it is filtered
+  // out at the point of use rather than removed from the shared list — that list
+  // also backs the fallback slot and the per-engine gainDb/speed maps, which all
+  // need the real engine id.
+  const engines = (data.tts?.engines || ['piper']).filter(e => e !== GEMINI_CLOUD_PROVIDER);
   const available = data.tts?.available || {};
   const providerCloudReady = isCompat
     ? !!(form.tts.cloud.baseUrl.trim() && form.tts.cloud.model.trim())
@@ -571,16 +625,17 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
   // engineMeta.ts is the one label table (it already backs EngineSelector).
   const engineLabelOf = (id: string) => ENGINE_META[id]?.label || id;
 
-  // Send (and dirty-check) what the controller will store: trimmed, with
-  // untouched blank rows dropped, or an added-then-saved empty row leaves the
-  // form permanently dirty.
-  const effectiveCompatParams = form.tts.cloud.compatParams
-    .map(p => ({ key: p.key.trim(), value: p.value.trim() }))
-    .filter(p => p.key || p.value);
+  // Send (and dirty-check) what the controller will actually store: trimmed,
+  // with untouched blank rows dropped. Otherwise an operator who presses "Add
+  // parameter" and saves leaves the form permanently dirty against a saved list
+  // that never contained the empty row.
+  const compatSave = compatCloudSaveFields(form.tts.cloud);
+  const effectiveCompatParams = compatSave.compatParams;
 
   const save = async () => {
-    // Managed-provider keys must land first: Fish voice discovery reads the
-    // saved process secret.
+    // Managed-provider keys must land first: Fish voice discovery reads the saved
+    // process secret, so an empty undiscovered Fish voice would fail the settings
+    // write before the key became usable.
     let managedKeySaved = false;
     if (!isCompat && cloudKeyInput.trim()) {
       const cloudKeyVar = envKeyForCloudProvider(form.tts.cloud.provider);
@@ -594,29 +649,47 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
       }
     }
 
+    // ONE decision, taken once. It used to be re-derived in three places — the
+    // payload's provider, the inline-key comparison, and the blank model/voice
+    // — which agreed on a healthy form and diverged on a stale one. See
+    // cloudSavePayload.ts: a stale provider id both erased the stored inline key
+    // and sent a blank `tts.cloud.model`, which the controller rejects for every
+    // provider, 400-ing the whole save.
     const savedCloudProvider = String(data.values?.tts?.cloud?.provider || '');
-    const clearInlineCloudKey = isFish
-      || (!!savedCloudProvider && savedCloudProvider !== form.tts.cloud.provider);
+    const cloudSave = decideCloudSave({
+      provider: form.tts.cloud.provider,
+      model: form.tts.cloud.model,
+      voice: form.tts.cloud.voice,
+      savedProvider: savedCloudProvider,
+      isFish,
+    });
+    const clearInlineCloudKey = cloudSave.clearInlineKey;
     // Redacted sentinel: 'set' means an inline key is on file in settings.json.
     const hadStoredInlineKey = data.values?.tts?.cloud?.apiKey === 'set';
     const settingsSaved = await saveSettings({
-      // Flat, like djSpeakClock: talk PLACEMENT is not engine config, it just
-      // shares the card with the voice switch.
-      djTalkOnlyBetweenTracks: form.djTalkOnlyBetweenTracks,
-      // Same one step further out. A block, because the controller key is one.
-      handover: { offsetMinutes: Number(form.handoverOffsetMinutes) },
       tts: {
         enabled: form.tts.enabled,
         defaultEngine: form.tts.defaultEngine,
         fallback: form.tts.fallback,
         kokoro: { voice: form.tts.kokoro?.voice, lang: form.kokoroLang },
         chatterbox: { referenceVoice: form.tts.chatterbox?.referenceVoice ?? '' },
-        pocketTts: { voice: form.tts.pocketTts?.voice ?? 'alba' },
+        pocketTts: {
+          voice: form.tts.pocketTts?.voice ?? 'alba',
+          lang: form.tts.pocketTts?.lang ?? '',
+        },
+        gemini: buildGeminiSaveBlock(form.tts.gemini),
         cloud: {
           enabled: true,
-          provider: form.tts.cloud.provider,
-          model: form.tts.cloud.model,
-          voice: form.tts.cloud.voice,
+          // Never send `gemini` here. selectCloudProvider routes it to
+          // defaultEngine instead, but a form hydrated from an older build could
+          // still carry it, and one stray value 400s the whole save — including
+          // the unrelated LLM and pool settings the operator was there to change.
+          provider: cloudSave.provider,
+          // Omitted rather than sent blank when the form has none: the
+          // controller rejects a blank model for every provider, and omitting
+          // leaves it holding the value it already has.
+          ...(cloudSave.model !== undefined ? { model: cloudSave.model } : {}),
+          ...(cloudSave.voice !== undefined ? { voice: cloudSave.voice } : {}),
           baseUrl: form.tts.cloud.baseUrl,
           voiceStability: form.tts.cloud.voiceStability,
           voiceStyle: form.tts.cloud.voiceStyle,
@@ -625,9 +698,11 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
           temperature: form.tts.cloud.temperature,
           topP: form.tts.cloud.topP,
           latency: form.tts.cloud.latency,
-          compatParams: effectiveCompatParams,
+          compatParams: compatSave.compatParams,
+          compatSendLanguage: compatSave.compatSendLanguage,
           // Compat servers use their own scoped slot; the legacy shared slot is
-          // cleared on Fish or any provider transition.
+          // cleared on Fish or any provider transition (managed credentials live
+          // in secrets.env).
           ...(isCompat && compatKeyInput.trim()
             ? { compatApiKey: compatKeyInput.trim() }
             : clearInlineCloudKey
@@ -635,9 +710,10 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
               : {}),
         },
         remote: { url: form.tts.remote.url },
-        // Always sent -- the server clamps and drops unknown keys. Keyed by
-        // engine id, `pocket-tts` with the hyphen.
+        // Always sent — the server clamps and drops unknown keys. Keyed by engine
+        // id, `pocket-tts` with the hyphen.
         gainDb: form.tts.gainDb,
+        voiceLevelling: form.tts.voiceLevelling,
         // Same contract as gainDb; inert for the engines that ignore speed.
         speed: form.tts.speed,
       },
@@ -646,14 +722,23 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
       await refresh();
       notify.info('API key saved; TTS settings were not changed.');
     }
-    // Clearing the legacy inline key is deliberate (keys are provider-scoped
-    // now) but must never be silent.
+    // Clearing the legacy inline key is deliberate (keys are provider-scoped now)
+    // but must never be silent — the operator may have relied on it.
     if (settingsSaved && clearInlineCloudKey && hadStoredInlineKey) {
       notify.info(`The API key stored in settings for ${cloudProviderLabel(savedCloudProvider)} was cleared — keys are provider-scoped. Re-enter it in Settings (or set its env key) if you switch back.`);
     }
   };
 
   const selectCloudProvider = (f: FormState, provider: string): FormState => {
+    // Gemini is SELECTED as a provider card but is an ENGINE, not a
+    // `tts.cloud.provider` value: the controller's TTS_CLOUD_PROVIDERS enum is
+    // the four real cloud providers and refuses `gemini`, so persisting it here
+    // made every save 400 with "tts.cloud.provider must be one of: …". Its
+    // identity is carried by `tts.defaultEngine` (GEMINI_CLOUD_PROVIDER is the
+    // engine id too), and its settings live under `tts.gemini`.
+    if (provider === GEMINI_CLOUD_PROVIDER) {
+      return { ...f, tts: { ...f.tts, defaultEngine: GEMINI_CLOUD_PROVIDER } };
+    }
     const provVoices = CLOUD_VOICES[provider as keyof typeof CLOUD_VOICES] || [];
     // Switching provider invalidates the old provider-specific ids; re-entering
     // the already-selected engine preserves manual/custom values.
@@ -689,13 +774,19 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     topP?: number;
     latency?: 'low' | 'normal' | 'balanced';
     compatParams?: { key?: string; value?: string }[];
+    compatSendLanguage?: boolean;
   };
   const savedTts: {
     enabled?: boolean;
+    voiceLevelling?: boolean;
     defaultEngine?: string;
     kokoro?: { voice?: string; lang?: string };
     chatterbox?: { referenceVoice?: string };
-    pocketTts?: { voice?: string };
+    pocketTts?: { voice?: string; lang?: string };
+    // The Gemini block, absent from this hand-written shape until now — which is
+    // why no Gemini field appeared in `ttsDirty`. Kept in step with the save
+    // payload in geminiSavePayload.ts.
+    gemini?: { model?: string; voice?: string; pronunciation?: string; libraryLanguage?: string };
     cloud?: SavedCloud;
     remote?: { url?: string };
     gainDb?: Record<string, number>;
@@ -707,6 +798,13 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
   const savedChatterboxVoice: string = savedTts.chatterbox?.referenceVoice || '';
   const savedPocketTtsVoice: string = savedTts.pocketTts?.voice || '';
   const savedCloud: SavedCloud = savedTts.cloud || {};
+  // The whole Gemini block, not just the newest field. `ttsDirty` drives the
+  // "Your edits below aren't live until you Save" banner, so a field missing from
+  // it is a field the operator can change and be told is already saved. Every
+  // Gemini control on this panel writes through `save()`; none of them were
+  // listed here, which is why libraryLanguage could be edited and described as
+  // live while the banner stayed clean.
+  const savedGemini = savedTts.gemini || {};
   const savedRemoteUrl: string = savedTts.remote?.url || '';
   const savedEngineLabel = engineLabelOf(savedEngine);
   const formEngineLabel = engineLabelOf(form.tts.defaultEngine);
@@ -730,15 +828,13 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     // Absent reads as ON, matching the controller's coercion — so an untouched
     // pre-upgrade settings.json never shows up as dirty.
     form.tts.enabled !== (savedTts.enabled !== false)
-    // Absent reads as OFF, for the same reason in the other direction.
-    || form.djTalkOnlyBetweenTracks !== (data.values?.djTalkOnlyBetweenTracks === true)
-    // Absent reads as the default, which is what the controller stores for it.
-    || form.handoverOffsetMinutes !== String(data.values?.handover?.offsetMinutes ?? 5)
+    || form.tts.voiceLevelling !== (savedTts.voiceLevelling === true)
     || form.tts.defaultEngine !== savedEngine
     || (form.tts.kokoro?.voice || '') !== savedKokoroVoice
     || (form.kokoroLang || '') !== savedKokoroLang
     || (form.tts.chatterbox?.referenceVoice || '') !== savedChatterboxVoice
     || (form.tts.pocketTts?.voice || '') !== savedPocketTtsVoice
+    || (form.tts.pocketTts?.lang || '') !== (savedTts.pocketTts?.lang || '')
     || form.tts.cloud.provider !== (savedCloud.provider || '')
     || (form.tts.cloud.model || '').trim() !== (savedCloud.model || '').trim()
     || (form.tts.cloud.voice || '').trim() !== (savedCloud.voice || '').trim()
@@ -748,9 +844,17 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     || form.tts.cloud.voiceSimilarityBoost !== (savedCloud.voiceSimilarityBoost ?? ELEVENLABS_VS_DEFAULTS.voiceSimilarityBoost)
     || form.tts.cloud.voiceUseSpeakerBoost !== (savedCloud.voiceUseSpeakerBoost ?? ELEVENLABS_VS_DEFAULTS.voiceUseSpeakerBoost)
     || compatParamsDirty
+    // Absent reads as off, like the controller's load().
+    || compatSave.compatSendLanguage !== (savedCloud.compatSendLanguage === true)
     || form.tts.cloud.temperature !== (savedCloud.temperature ?? FISH_TTS_DEFAULTS.temperature)
     || form.tts.cloud.topP !== (savedCloud.topP ?? FISH_TTS_DEFAULTS.topP)
     || form.tts.cloud.latency !== (savedCloud.latency ?? FISH_TTS_DEFAULTS.latency)
+    // `?? ''` on every side: an absent saved value and an empty control are the
+    // same state, so an untouched pre-upgrade settings.json is not dirty.
+    || (form.tts.gemini?.model || '') !== (savedGemini.model ?? '')
+    || (form.tts.gemini?.voice || '') !== (savedGemini.voice ?? '')
+    || (form.tts.gemini?.pronunciation || '') !== (savedGemini.pronunciation ?? '')
+    || (form.tts.gemini?.libraryLanguage || '') !== (savedGemini.libraryLanguage ?? '')
     || (form.tts.remote.url || '').trim() !== savedRemoteUrl
     || gainDirty
     || speedDirty;
@@ -766,7 +870,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     </>;
   } else if (savedEngine === 'pocket-tts') {
     activeDetail = <>
-      Voice <code>{savedPocketTtsVoice || 'alba'}</code>. CPU-only, ~6× real-time, multilingual built-in voices. Falls back to Piper if the worker isn’t installed.
+      Voice <code>{savedPocketTtsVoice || 'alba'}</code> · language <code>{savedTts.pocketTts?.lang || 'each DJ’s own'}</code>.
+      CPU-only; falls back to Piper if the worker isn’t installed.
     </>;
   } else if (savedEngine === 'cloud') {
     activeDetail = <>
@@ -784,8 +889,12 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
     <>
       <SectionHeader
         eyebrow="tts voice"
-        title="Pick a voice engine, then configure it."
-        sub={<>
+        title={hosted ? 'Your DJ’s voice.' : 'Pick a voice engine, then configure it.'}
+        sub={hosted ? <>
+          SUB/WAVE Cloud runs the voice engine for this station. Here you choose whether
+          the DJ speaks and tune how it sounds; each persona’s own voice is set on the
+          Personas page.
+        </> : <>
           Every spoken segment is voiced by the <strong>persona on air</strong>. Set each
           persona’s engine and voice on the Personas page. Here you pick the station’s
           default engine (used for jingles and as the fallback) and configure whichever
@@ -833,80 +942,24 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
           </p>
         </div>
 
-        <div className="field mt-6">
-          <Label>Talk placement</Label>
-          <Seg
-            value={form.djTalkOnlyBetweenTracks ? 'between' : 'any'}
-            options={[
-              { id: 'any', label: 'Any time', title: 'Scheduled segments air on the minute they are written' },
-              { id: 'between', label: 'Between tracks', title: 'Scheduled segments wait for the next track boundary' },
-            ]}
-            onChange={v => setForm(f => ({ ...f, djTalkOnlyBetweenTracks: v === 'between' }))}
-          />
-          <p className="mt-2 text-[13px] leading-[1.55] text-muted">
-            {form.djTalkOnlyBetweenTracks ? (
-              <>
-                Every <strong>scheduled</strong> segment — station IDs, the hourly time
-                check, banter, programme beats and between-track segments — is written
-                ahead of time and held for the <strong>next track boundary</strong>, so the
-                DJ never ducks a song mid-play. Two trades worth knowing: a segment can air
-                a track later than the minute it was written for, so an hourly check may
-                read the clock a little late (it is dropped outright if the part of the day
-                has moved on), and only <strong>one</strong> segment waits at a time — a
-                second one is postponed rather than queued, and skipped if its slot runs
-                out. Manual triggers on the DJ page still fire immediately.
-              </>
-            ) : (
-              <>
-                Scheduled segments air on the minute they are written, ducking the current
-                song. <strong>Station IDs are the exception</strong> and always wait for the
-                next track boundary — they have no reason to interrupt. Turn this on to
-                give every other segment the same treatment.
-              </>
-            )}
-          </p>
-        </div>
-
-        <div className="field mt-6">
-          <Label>Show handover</Label>
-          <Seg
-            value={form.handoverOffsetMinutes}
-            options={[
-              { id: '5', label: '5 min', title: 'The outgoing host signs off at :55' },
-              { id: '10', label: '10 min', title: 'The outgoing host signs off at :50' },
-              { id: '15', label: '15 min', title: 'The outgoing host signs off at :45' },
-              { id: '20', label: '20 min', title: 'The outgoing host signs off at :40' },
-            ]}
-            onChange={v => setForm(f => ({ ...f, handoverOffsetMinutes: v }))}
-          />
-          <p className="mt-2 text-[13px] leading-[1.55] text-muted">
-            How long before a show ends the outgoing host <strong>signs off</strong> — the
-            programme outro, at :{60 - Number(form.handoverOffsetMinutes)} of the show&apos;s
-            final hour. Whatever you pick, the incoming host waits for{' '}
-            <strong>one closing track</strong> before opening, so the changeover is never two
-            voices back to back. Only whole 5-minute steps: the sign-off is placed on the
-            station&apos;s clock and checked every five minutes, so anything in between
-            would be a slot that never comes round.
-          </p>
-        </div>
       </Card>
 
       <Card title="Voice engine" sub="active default">
         <div className="grid gap-[18px]">
-          <div className="flex items-start gap-2.5 border border-[var(--accent)] bg-[var(--ink-softer)] p-3">
-            <span className="mt-1 size-1.5 flex-none rounded-full bg-vermilion" />
-            <div className="grid min-w-0 gap-0.5">
-              <span className="text-[11px] font-bold tracking-[0.12em] text-vermilion uppercase">
-                Default engine now · {savedEngineLabel}
-              </span>
-              <span className="text-[14px] leading-[1.5] text-muted">
-                {activeDetail} {ttsDirty ? 'Your edits below aren’t live until you Save.' : 'This is the saved, running config.'}
-                {savedEngineMissing && (
-                  <span className="text-[var(--danger)]"> This engine isn’t installed in this build, so segments fall back to Piper. See the setup steps below.</span>
-                )}
-              </span>
-            </div>
-          </div>
+          {hosted ? (
+            <NowBanner label={<>Voice engine · {savedEngineLabel}</>}>
+              Managed by SUB/WAVE Cloud. The engine and its provider settings are set for you
+              and can’t be changed here.
+            </NowBanner>
+          ) : (<>
+          <NowBanner label={<>Default engine now · {savedEngineLabel}</>}>
+            {activeDetail} {ttsDirty ? 'Your edits below aren’t live until you Save.' : 'This is the saved, running config.'}
+            {savedEngineMissing && (
+              <span className="text-[var(--danger)]"> This engine isn’t installed in this build, so segments fall back to Piper. See the setup steps below.</span>
+            )}
+          </NowBanner>
+
+          <DjBrainVoiceNote data={data} busy={busy} saveSettings={saveSettings} refresh={refresh} />
 
           <div className="field">
             <div className="flex items-center gap-2">
@@ -914,11 +967,15 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
               {ttsDirty && <Pill tone="accent" dot>unsaved</Pill>}
             </div>
             <EngineSelector
-              value={form.tts.defaultEngine}
+              // Highlight through the CATEGORY, not the raw id: Gemini keeps its
+              // own engine id but has no card of its own, so passing the id
+              // straight through would light nothing and read as a missing
+              // engine. The persona slot does the same.
+              value={engineCategory(form.tts.defaultEngine)}
               engineIds={engines}
               available={selectorAvailable}
-              // This IS Settings -> Voice, so the default wording would send the
-              // operator in a circle.
+              // This IS Settings → Voice, so the default "go to Settings →
+              // Voice" wording would send the operator in a circle.
               statusOpts={{ cloudKeyAction: 'pick a provider below and add its key' }}
               onChange={selectEngine}
             />
@@ -928,8 +985,9 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                 : <>The station default. Renders jingles and is the fallback when a persona’s own engine fails. Per-segment voice still comes from the persona on air.</>}
             </div>
           </div>
+          </>)}
 
-        {form.tts.defaultEngine === 'piper' && (
+        {!hosted && form.tts.defaultEngine === 'piper' && (
           <>
             <div className="field mt-4">
               <div className="field-hint">
@@ -939,6 +997,17 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
             </div>
             <TtsGainField engineId="piper" form={form} setForm={setForm} />
             <TtsSpeedField engineId="piper" form={form} setForm={setForm} />
+          </>
+        )}
+
+        {/* Hosted: the engine's own panel is the box agent's, but its level and
+            pace stay the operator's (tts.gainDb / tts.speed aren't managed).
+            Kokoro's panel below carries them already. */}
+        {hosted && form.tts.defaultEngine !== 'kokoro'
+          && (TTS_GAIN_ENGINES as readonly string[]).includes(form.tts.defaultEngine) && (
+          <>
+            <TtsGainField engineId={form.tts.defaultEngine} form={form} setForm={setForm} />
+            <TtsSpeedField engineId={form.tts.defaultEngine} form={form} setForm={setForm} />
           </>
         )}
 
@@ -1036,7 +1105,7 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
           );
         })()}
 
-        {form.tts.defaultEngine === 'chatterbox' && (
+        {!hosted && form.tts.defaultEngine === 'chatterbox' && (
           <>
             <div className="field mt-4">
               <Label>Chatterbox reference voice</Label>
@@ -1082,42 +1151,31 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
           </>
         )}
 
-        {form.tts.defaultEngine === 'pocket-tts' && (
+        {!hosted && form.tts.defaultEngine === 'pocket-tts' && (
           <>
             <div className="field mt-4">
-              <Label>PocketTTS voice</Label>
               {available['pocket-tts'] === false ? (
-                <HeavyEngineSetupGuide engine="PocketTTS" buildArg="WITH_POCKETTTS=1" />
+                <>
+                  <Label>PocketTTS voice</Label>
+                  <HeavyEngineSetupGuide engine="PocketTTS" buildArg="WITH_POCKETTTS=1" />
+                </>
               ) : (data.tts?.pocketTtsVoices?.length || 0) > 0 ? (
                 <>
-                  <Select
-                    value={form.tts.pocketTts?.voice ?? 'alba'}
-                    onValueChange={val => setForm(f => ({
-                      ...f, tts: { ...f.tts, pocketTts: { ...f.tts.pocketTts, voice: val } },
+                  <PocketVoiceFields
+                    value={form.tts.pocketTts?.voice ?? ''}
+                    onChange={voice => setForm(f => ({
+                      ...f, tts: { ...f.tts, pocketTts: { ...f.tts.pocketTts, voice } },
                     }))}
-                  >
-                    <SelectTrigger aria-label="PocketTTS voice"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectLabel>Built-in</SelectLabel>
-                        {data.tts?.pocketTtsVoices?.map(v => (
-                          <SelectItem key={v.id} value={v.id}>{v.label} — {v.id}</SelectItem>
-                        ))}
-                      </SelectGroup>
-                      {(data.tts?.pocketTtsCustomVoices?.length || 0) > 0 && (
-                        <SelectGroup>
-                          <SelectLabel>Custom (cloned)</SelectLabel>
-                          {data.tts?.pocketTtsCustomVoices?.map(v => (
-                            <SelectItem key={v} value={v}>{v}</SelectItem>
-                          ))}
-                        </SelectGroup>
-                      )}
-                    </SelectContent>
-                  </Select>
+                    tts={data.tts}
+                    preview={{
+                      speed: form.tts.speed?.['pocket-tts'] ?? 1,
+                      lang: form.tts.pocketTts?.lang ?? '',
+                      adminFetch,
+                    }}
+                  />
                   <div className="field-hint">
-                    100M-param CPU-only model from kyutai-labs. Built-in voices speak
-                    English, French, German, Italian, Spanish and Portuguese. To clone a
-                    voice,{' '}
+                    100M-param CPU-only model from kyutai-labs. The language filters the list;
+                    any voice can speak any PocketTTS language, in its own accent. To clone a voice,{' '}
                     <Link href="/admin/imaging?tab=voices" className="underline">import a ~5-second clip on the Voices page</Link>
                     {' '}and it will appear under <em>Custom</em>. Personas can override this
                     on the Personas page.
@@ -1127,17 +1185,144 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                 <div className="field-hint">This build reports no PocketTTS voices.</div>
               )}
             </div>
+            <div className="field mt-3 max-w-[360px]">
+              <Label>Model language override</Label>
+              <Select
+                value={form.tts.pocketTts?.lang || '__auto__'}
+                onValueChange={val => setForm(f => ({
+                  ...f,
+                  tts: { ...f.tts, pocketTts: { ...f.tts.pocketTts, lang: val === '__auto__' ? '' : val } },
+                }))}
+              >
+                <SelectTrigger aria-label="PocketTTS model language override"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="__auto__">Automatic, each DJ’s language</SelectItem>
+                    {(data.tts?.pocketTtsLanguages || []).map(({ id, label }) => (
+                      <SelectItem key={id} value={id}>{label}</SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <div className="field-hint">
+                PocketTTS has one model per language. Automatic uses the language set on the DJ speaking,
+                and English when that is blank or not one of these. The voice never changes it. Choose a
+                language to force its model for every PocketTTS line; a script in another language then
+                comes out garbled. The first line in a language downloads its model (about 220 MB).
+              </div>
+            </div>
             <TtsGainField engineId="pocket-tts" form={form} setForm={setForm} />
             <TtsSpeedField engineId="pocket-tts" form={form} setForm={setForm} />
           </>
         )}
 
-        {form.tts.defaultEngine === 'cloud' && (() => {
-          const providerIds = data.tts?.cloudProviders
-            || ['openai', 'elevenlabs', 'fish-audio', 'openai-compatible'];
+        {!hosted && (<>
+        {geminiSelected && (() => {
+          const geminiAvail = data.tts?.available?.gemini;
+          // Keyed off the shared TtsForm shape rather than restating the three
+          // fields inline — restating it is how the next gemini field becomes a
+          // type error in exactly one of the two places that has to know it.
+          const setGemini = (patch: Partial<TtsForm['gemini']>) =>
+            setForm(f => ({
+              ...f,
+              tts: { ...f.tts, gemini: { ...f.tts.gemini, ...patch } },
+            }));
           return (
-          // Three ordered steps -- provider, credentials, then what to render
-          // with. Model and voice discovery both depend on the credentials.
+            <div className="mt-4 grid gap-[26px]">
+              <div className="field">
+                <Label>Connection</Label>
+                <KeyStatus envVar="GOOGLE_GENERATIVE_AI_API_KEY" present={!!data.env?.['GOOGLE_GENERATIVE_AI_API_KEY']} />
+                <div className="field-hint">
+                  The same Google key as the LLM section. A gateway or compatibility-server bearer won’t
+                  work: Google rejects it with <code>API_KEY_INVALID</code>.
+                </div>
+                {geminiAvail === false && (
+                  <div className="mt-2 border border-[var(--danger)] px-3 py-2.5 text-[11px] leading-[1.6] text-[var(--danger)]">
+                    Gemini TTS can&apos;t speak right now — no Google key. Add it under
+                    Connect → Secrets, then restart the controller.
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <Label>Model</Label>
+                <Select value={form.tts.gemini?.model || ''} onValueChange={v => setGemini({ model: v })}>
+                  <SelectTrigger aria-label="Gemini model" className="max-w-[360px]"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {/* An empty value selects the server's fallback chain. */}
+                    <SelectItem value="">Automatic (fallback chain)</SelectItem>
+                    {GEMINI_TTS_MODELS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <div className="field-hint">
+                  <strong>Automatic</strong> tries the next model when one is rate-limited or withdrawn.
+                </div>
+              </div>
+              <div className="field">
+                <Label>Default voice</Label>
+                <VoicePicker
+                  value={form.tts.gemini?.voice || ''}
+                  onChange={v => setGemini({ voice: v })}
+                  groups={buildGeminiVoiceGroups()}
+                  title="Gemini default voice"
+                  placeholder="Select a voice"
+                  preview={{
+                    engine: 'gemini',
+                    geminiModel: form.tts.gemini?.model || undefined,
+                    speed: form.tts.speed?.gemini ?? 1,
+                    adminFetch,
+                  }}
+                />
+                <div className="field-hint">
+                  The station’s Gemini voice. A persona that names its own voice overrides it; one that
+                  leaves it blank inherits it.
+                </div>
+              </div>
+              <div className="field">
+                <Label>Voice library default language</Label>
+                <Input
+                  aria-label="Gemini voice library default language"
+                  value={form.tts.gemini?.libraryLanguage || ''}
+                  maxLength={GEMINI_LIBRARY_LANGUAGE_MAX}
+                  placeholder="en-AU — or blank for every language"
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setGemini({ libraryLanguage: e.target.value })}
+                  className="max-w-[360px] font-mono text-[13px]"
+                />
+                <div className="field-hint">
+                  Which page of Google&apos;s voice library the persona voice cards open on. A browsing
+                  default, not a limit, and never sent to the engine. Blank browses every language.
+                </div>
+              </div>
+              <div className="field">
+                <Label>Pronunciation notes</Label>
+                <Textarea
+                  value={form.tts.gemini?.pronunciation || ''}
+                  onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setGemini({ pronunciation: e.target.value })}
+                  rows={3}
+                  maxLength={GEMINI_PRONUNCIATION_MAX}
+                  placeholder="Sook rhymes with look; Launceston sounds like LON-sess-tun"
+                  className="max-w-[520px] font-mono text-[13px]"
+                />
+                <div className="field-hint">
+                  Appended to the delivery prompt on every Gemini render. Use it for words the model gets
+                  wrong: place names, local spellings, product terms. Each persona&apos;s own voice style comes
+                  first. Up to{' '}
+                  {GEMINI_PRONUNCIATION_MAX} characters.
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {isCloudEngine && !geminiSelected && (() => {
+          const providerIds = [...new Set([
+            ...(data.tts?.cloudProviders || ['openai', 'elevenlabs', 'fish-audio', 'openai-compatible']),
+            GEMINI_CLOUD_PROVIDER,
+          ])];
+          return (
+          // Three ordered steps — provider, then credentials, then what to
+          // render with. Model and voice discovery both depend on the
+          // credentials, so those have to come first; they used to sit below,
+          // under hints telling the operator to look "above" for them.
           <div className="mt-4 grid gap-[26px]">
             <div className="field">
               <Label>Provider</Label>
@@ -1149,7 +1334,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                   compatBaseUrlSet: !!form.tts.cloud.baseUrl.trim(),
                 }}
                 onChange={v => setForm(f => selectCloudProvider(f, v))}
-                // Connection is the next block and carries its own KeyStatus.
+                // Connection is the very next block, and it carries its own
+                // KeyStatus — a "next step" note here would just bounce the eye.
                 enableHint={false}
                 gridClassName="md:grid-cols-4"
                 hint={<>
@@ -1174,11 +1360,9 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                     className="max-w-[360px]"
                   />
                   <div className="field-hint">
-                    Any OpenAI-compatible TTS server (Chatterbox, Qwen3 TTS,
-                    VibeVoice, …) that exposes <code>/v1/audio/speech</code>,
-                    including the <code>/v1</code> suffix. Must be reachable from the
-                    controller container. Use the host’s LAN or Tailscale IP, not
-                    <code>127.0.0.1</code>.
+                    An OpenAI-compatible TTS server (Chatterbox, Qwen3 TTS, VibeVoice…) exposing{' '}
+                    <code>/v1/audio/speech</code>; include the <code>/v1</code> suffix. It must be reachable from
+                    the controller container, so use the host’s LAN or Tailscale IP, not <code>127.0.0.1</code>.
                   </div>
                 </div>
               )}
@@ -1230,10 +1414,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                     className="max-w-[360px]"
                   />
                   <div className="field-hint">
-                    Optional, only if your server requires one (e.g. SUB/WAVE DJ
-                    Brain); most self-hosted servers accept any non-empty key.
-                    Blank keeps the existing key. Saved with these settings, takes
-                    effect immediately.
+                    Only if your server requires one; most self-hosted servers accept any non-empty key. The
+                    DJ Brain studio voice gets its key under LLM provider. Blank keeps the key on file.
                   </div>
                 </div>
               )}
@@ -1267,20 +1449,27 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                         value={form.tts.cloud.model}
                         onChange={v => setForm(f => ({ ...f, tts: { ...f.tts, cloud: { ...f.tts.cloud, model: v } } }))}
                         placeholder="Select a model"
+                        allowCustom
                       />
                     ) : (
-                      <Input
-                        value={form.tts.cloud.model}
-                        onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                          setForm(f => ({ ...f, tts: { ...f.tts, cloud: { ...f.tts.cloud, model: e.target.value } } }))
-                        }
-                        placeholder={
-                          isCompat
-                            ? 'chatterbox'
-                            : (CLOUD_MODELS[form.tts.cloud.provider as keyof typeof CLOUD_MODELS]?.[0] || 'gpt-4o-mini-tts')
-                        }
-                        className="max-w-[360px]"
-                      />
+                      <>
+                        <Input
+                          list="cloud-tts-models"
+                          value={form.tts.cloud.model}
+                          onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                            setForm(f => ({ ...f, tts: { ...f.tts, cloud: { ...f.tts.cloud, model: e.target.value } } }))
+                          }
+                          placeholder={
+                            isCompat
+                              ? 'chatterbox'
+                              : (CLOUD_MODELS[form.tts.cloud.provider as keyof typeof CLOUD_MODELS]?.[0] || 'gpt-4o-mini-tts')
+                          }
+                          className="max-w-[360px]"
+                        />
+                        <datalist id="cloud-tts-models">
+                          {(CLOUD_MODELS[form.tts.cloud.provider as keyof typeof CLOUD_MODELS] || []).map(model => <option key={model} value={model} />)}
+                        </datalist>
+                      </>
                     )}
                     {ttsDiscovery.loading
                       ? <span className="animate-pulse text-[11px] whitespace-nowrap text-muted">discovering…</span>
@@ -1313,8 +1502,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                   const isPreset = isKnownCloudVoice(provider, discoveredVoices, voice);
                   const setVoice = (v: string) =>
                     setForm(f => ({ ...f, tts: { ...f.tts, cloud: { ...f.tts.cloud, voice: v } } }));
-                  // A compat server that advertised no voices leaves nothing to
-                  // pick from.
+                  // A compat server that advertised no voices leaves nothing to pick
+                  // from — keep the plain text box it had before discovery.
                   const hasList = discoveredVoices.length > 0 || !isCompat;
                   if (!hasList) {
                     return (
@@ -1343,8 +1532,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                         <VoicePicker
                           value={isPreset ? voice : CUSTOM_VOICE_ID}
                           onChange={val => {
-                            // Clearing the preset flips isPreset false, revealing
-                            // the free-text input below.
+                            // Clearing the preset flips isPreset false, revealing the
+                            // free-text input below.
                             setVoice(val === CUSTOM_VOICE_ID ? '' : val);
                           }}
                           groups={buildCloudVoiceGroups(provider, discoveredVoices)}
@@ -1367,8 +1556,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                       </div>
                       {!isPreset && (
                         <Input
-                          // A blank compat voice is legitimate (the server picks
-                          // its own default), so don't flag it red.
+                          // A blank compat voice is legitimate — the server picks
+                          // its own default — so don't flag it red.
                           className={cn('mt-2', voice || isCompat ? 'border-ink' : 'border-[var(--danger)]')}
                           value={form.tts.cloud.voice}
                           maxLength={100}
@@ -1399,13 +1588,15 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                 <ElevenLabsVoiceSettingsField form={form} setForm={setForm} />
               )}
               {isFish && <FishAudioSettingsField form={form} setForm={setForm} />}
+              {isCompat && <CompatLanguageField form={form} setForm={setForm} />}
               {isCompat && <CompatParamsField form={form} setForm={setForm} />}
             </div>
           </div>
           );
         })()}
+        </>)}
 
-        {form.tts.defaultEngine === 'remote' && (() => {
+        {!hosted && form.tts.defaultEngine === 'remote' && (() => {
           const remoteAvail = available.remote;
           return (
           <div className="mt-4">
@@ -1427,13 +1618,10 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                 className="max-w-[360px]"
               />
               <div className="field-hint">
-                Any self-hosted TTS server that renders audio over HTTP: POST{' '}
-                <code>/speak</code> returns the audio in the response body, gated
-                on a <code>/health</code> probe (Qwen3-TTS clone, F5-TTS,
-                CosyVoice, your own server…). The audio comes back over the wire,
-                so no shared volume is needed. Must be reachable from the
-                controller container. Use the host&apos;s LAN or Tailscale IP,
-                not <code>127.0.0.1</code>.
+                A self-hosted TTS server over HTTP: POST{' '}
+                <code>/speak</code> returns the audio, gated on a <code>/health</code> probe (Qwen3-TTS
+                clone, F5-TTS, CosyVoice, your own). It must be reachable from the controller container, so
+                use the host&apos;s LAN or Tailscale IP, not <code>127.0.0.1</code>.
               </div>
             </div>
             <TtsGainField engineId="remote" form={form} setForm={setForm} />
@@ -1453,9 +1641,13 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                   cloudProvider={form.tts.cloud.provider}
                   cloudModel={e === 'cloud' ? form.tts.cloud.model : undefined}
                   speed={form.tts.speed?.[e] ?? 1}
-                  lang={form.kokoroLang || undefined}
+                  lang={e === 'kokoro'
+                    ? form.kokoroLang
+                    : e === 'pocket-tts'
+                      ? (form.tts.pocketTts?.lang ?? '')
+                      : undefined}
                   // Unsaved ElevenLabs sliders ride along so "Play sample"
-                  // auditions the current knob positions.
+                  // auditions the current knob positions, not the last save.
                   voiceSettings={e === 'cloud' && form.tts.cloud.provider === 'elevenlabs'
                     ? {
                       voiceStability: form.tts.cloud.voiceStability,
@@ -1474,8 +1666,8 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
                   adminFetch={adminFetch}
                 />
                 <div className="field-hint">
-                  Plays a short sample in the selected engine &amp; voice. Reflects voice
-                  and speed; the dB trim is applied later, on air.
+                  Auditions the selected engine&apos;s base voice and speed. For persona-voiced
+                  speech, persona and programme pacing are applied later on air; so is the dB trim.
                   {e === 'kokoro' || e === 'pocket-tts' ? "Sample text is English; non-English language settings may sound strange" : ""}
                 </div>
               </div>
@@ -1484,9 +1676,22 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
         </div>
       </Card>
 
-      {/* The operator's explicit rescue, ahead of the hardcoded
-          default-engine → Piper → Kokoro floor. */}
-      <Advanced note="the rescue voice for a persona whose own engine fails">
+      <Advanced note={hosted ? 'voice levelling' : 'voice levelling and the rescue voice for a persona whose own engine fails'}>
+      <Card title="Voice levelling" sub="evens out loud and quiet takes">
+        <div className="field">
+          <Label {...levellingAria.labelledByProps}>Voice levelling</Label>
+          <Seg
+            {...levellingAria.groupProps}
+            value={form.tts.voiceLevelling ? 'on' : 'off'}
+            options={[{ id: 'off', label: 'Off' }, { id: 'on', label: 'On' }]}
+            onChange={v => setForm(f => ({ ...f, tts: { ...f.tts, voiceLevelling: v === 'on' } }))}
+          />
+          <p {...levellingAria.descriptionProps} className="field-hint">
+            Lifts quiet takes and cuts loud ones toward -18 LUFS.
+          </p>
+        </div>
+      </Card>
+      {!hosted && (
       <Card
         title="Fallback voice"
         sub="what speaks when a persona's engine fails"
@@ -1502,12 +1707,10 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
             }))}
           />
           <div className="field-hint max-w-[70ch]">
-            When a persona’s engine can’t speak — a sidecar that’s down, a cloud
-            provider with no key, or a call that fails mid-render — the station
-            rescues the segment so the DJ never goes silent. Off, it rescues onto
-            the default engine above and whatever voice that engine happens to
-            carry. On, it uses the engine <em>and voice</em> you pick here first,
-            and only falls through to Piper if that can’t speak either.
+            When a persona’s engine can’t speak, the station rescues the segment so the DJ never goes
+            silent. Off, it uses the default engine above and that engine’s own voice. On, it tries the
+            engine <em>and voice</em> picked here first, then Piper. A persona with its own{' '}
+            <strong>Rescue voice</strong> (Personas → Voice) tries that before either.
           </div>
         </div>
 
@@ -1521,6 +1724,7 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
               }))}
               data={data}
               adminFetch={adminFetch}
+              previewPocketLang={form.tts.pocketTts?.lang ?? ''}
               engineHint={<>
                 Pick something that’s reliably up — a local engine is the safest
                 rescue, since the usual reason to need one is a sidecar or cloud
@@ -1547,6 +1751,7 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
           </div>
         )}
       </Card>
+      )}
       </Advanced>
 
       <SaveBar
@@ -1556,8 +1761,9 @@ export function TtsSection({ data, form, setForm, busy, saveSettings, adminFetch
         busy={busy}
         onSave={save}
         saveLabel="Save TTS settings"
-        // Both key boxes are component-local: the panel diffs FormState and
-        // cannot see them, so a pasted key alone would unmount the save button.
+        // Both key boxes are component-local — the panel diffs FormState and
+        // cannot see them, so a pasted key alone would leave the section
+        // "clean" and unmount the very button that saves it.
         dirty={!!(cloudKeyInput.trim() || compatKeyInput.trim())}
       />
     </>

@@ -2,12 +2,12 @@
 // chokepoint), normalizeShows (lenient load) and the POST /shows middleware.
 // Accept-vs-reject and the returned shape are the contract; wording is not.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { createTempDir } from './test-utils/temp-dir.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-process.env.STATE_DIR = mkdtempSync(path.join(tmpdir(), 'subwave-show-schema-'));
+process.env.STATE_DIR = createTempDir(path.join(tmpdir(), 'subwave-show-schema-'));
 
 const { validateShowsStrict } = await import('../src/settings/validate.js');
 const { normalizeShows } = await import('../src/settings/normalize.js');
@@ -16,6 +16,7 @@ const {
   SHOW_FILTER_VALUES_MAX,
   SHOW_NAME_MAX,
   SHOW_TAG_MAX,
+  SHOW_IMAGING_ALLOWLIST_MAX,
   SHOW_TOPIC_MAX,
   TAGS_PER_SHOW_LIMIT,
   migrateLegacyShowFields,
@@ -97,6 +98,20 @@ test('an unknown themeId is dropped to "", a known one preserved', () => {
   // palette id.
   assert.equal(strict({ themeId: 'vinyl' }).themeId, 'vinyl');
   assert.equal(strict({ themeId: 'sunset' }).themeId, '');
+  assert.equal(strict({ themeId: '' }).themeId, '');
+});
+
+test('a retired theme on a sibling cannot block a show edit (#917)', () => {
+  // update() validates the whole shows array on show and schedule saves. A
+  // sibling pinned to a renamed built-in palette used to brick every edit.
+  const out = validateShowsStrict([
+    show({ themeId: 'vinyl' }),
+    show({ name: 'Old Show', personaId: 'p_guest', themeId: 'sunset' }),
+  ], personas, themes, moodNames);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].themeId, 'vinyl');
+  assert.equal(out[1].themeId, '');
+  assert.equal(out[1].name, 'Old Show');
 });
 
 test('maxTrackSeconds honours the crossfade-derived floor, and 0 always passes', () => {
@@ -133,6 +148,18 @@ test('booleans read as `=== true`, matching both paths before the schema', () =>
   assert.equal(strict({ banter: true }).banter, true);
   assert.equal(strict({ banter: 'yes' }).banter, false);
   assert.equal(strict({ programme: 1 }).programme, false);
+});
+
+test('playlist switches round-trip through strict saves and lenient loads', () => {
+  for (const value of [true, false, 'yes', undefined]) {
+    const raw = show({ playlistExhaust: value, playlistInOrder: value });
+    const saved = strict(raw);
+    const [loaded] = normalizeShows([raw], personaIds);
+    for (const field of ['playlistExhaust', 'playlistInOrder'] as const) {
+      assert.equal(saved[field], value === true);
+      assert.equal(loaded[field], saved[field]);
+    }
+  }
 });
 
 test('the array cap is enforced', () => {
@@ -248,6 +275,7 @@ test('load keeps an unknown themeId; the strict path drops it', () => {
   const [s] = normalizeShows([show({ themeId: 'sunset' })], personaIds);
   assert.equal(s.themeId, 'sunset');
   assert.equal(strict({ themeId: 'sunset' }).themeId, '');
+  assert.equal(strict({ themeId: '' }).themeId, '');
 });
 
 test('load caps the list at SHOWS_LIMIT', () => {
@@ -263,20 +291,23 @@ test('load and save agree on which ids are valid', () => {
   assert.equal(strict({ id: 's_abc123' }).id, 's_abc123');
 });
 
-test('a null context field means "unchecked", not "reject everything"', () => {
+test('nullable context fields mean "unchecked", not "reject everything"', () => {
   const unchecked = showSchema({
-    personaIds, moodNames: null, themeIds: null, minTrackSeconds: null,
+    personaIds: null, moodNames: null, themeIds: null, minTrackSeconds: null,
   });
   const r = unchecked.safeParse(show({
+    personaId: 'p_missing_host', guestPersonaIds: ['p_missing_guest'],
     moods: ['whatever'], themeId: 'long-gone', maxTrackSeconds: 5,
   }));
   assert.equal(r.success, true, r.success ? '' : JSON.stringify(r.error.issues));
+  assert.equal(r.data!.personaId, 'p_missing_host');
+  assert.deepEqual(r.data!.guestPersonaIds, ['p_missing_guest']);
   assert.deepEqual(r.data!.moods, ['whatever']);
   assert.equal(r.data!.themeId, 'long-gone');
   assert.equal(r.data!.maxTrackSeconds, 5);
 });
 
-test('personaIds is never optional — both paths always check the host', () => {
+test('a concrete empty persona roster rejects every host', () => {
   const s = showSchema({ personaIds: [], moodNames: null, themeIds: null, minTrackSeconds: null });
   assert.equal(s.safeParse(show()).success, false);
 });
@@ -386,4 +417,37 @@ test('a show with no tags round-trips byte-identically apart from the empty list
   const [loaded] = normalizeShows([{ name: 'Breakfast', personaId: 'p_host' }], personaIds);
   assert.deepEqual(loaded.tags, []);
   assert.deepEqual(strict().tags, loaded.tags);
+});
+
+test('preparation references survive strict saves and lenient loads; duplicate feature usage is refused on save', () => {
+  assert.equal(strict({ preparationSkill: ' random-artist-pick ' }).preparationSkill, 'random-artist-pick');
+  assert.equal(strict({ preparationSkill: null }).preparationSkill, '');
+  assert.throws(() => strict({ preparationSkill: 'pick', segmentSkill: 'pick', programme: true }), /segmentSkill/);
+  const [loaded] = normalizeShows([show({ preparationSkill: 'pick', segmentSkill: 'pick' })], personaIds);
+  assert.ok(loaded, 'a hand-edited conflicting feature must not delete the entire show');
+  assert.equal(loaded.preparationSkill, 'pick');
+  assert.equal(loaded.segmentSkill, '');
+});
+
+test('show without allowlists parses to empty lists', () => {
+  const saved = strict();
+  assert.deepEqual(saved.allowedJingles, []);
+  assert.deepEqual(saved.allowedBeds, []);
+  const [loaded] = normalizeShows([show()], personaIds);
+  assert.deepEqual(loaded.allowedJingles, []);
+  assert.deepEqual(loaded.allowedBeds, []);
+});
+
+test('allowlist over the cap is refused', () => {
+  const many = Array.from({ length: SHOW_IMAGING_ALLOWLIST_MAX + 1 }, (_, i) => `jingle_${i}.wav`);
+  assert.throws(() => strict({ allowedJingles: many }), /allowedJingles/);
+  assert.throws(() => strict({ allowedBeds: many }), /allowedBeds/);
+  assert.deepEqual(strict({ allowedJingles: ['jingle_a.wav', 'jingle_a.wav'] }).allowedJingles, ['jingle_a.wav']);
+});
+
+test('load drops malformed allowlist entries', () => {
+  const rows = normalizeShows([show({ allowedBeds: [42, '  ', 'bed-x'], allowedJingles: [null, 'jingle_a.wav'] })], personaIds);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].allowedBeds, ['bed-x']);
+  assert.deepEqual(rows[0].allowedJingles, ['jingle_a.wav']);
 });

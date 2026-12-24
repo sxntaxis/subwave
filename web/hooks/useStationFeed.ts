@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { pollWhileVisible } from '@/lib/poll';
-import { splitAudibleTurns } from '@/lib/sessionFeed';
+import { pollAsyncWhileVisible } from '@/lib/poll';
+import { MAX_LEAD_SECONDS, splitAudibleTurns } from '@/lib/sessionFeed';
 import { useStationClient } from '@/lib/stationClient';
 import type {
   ActiveShow,
@@ -48,13 +48,25 @@ export interface StationFeed {
    *  timestamps in this zone so they match what the DJ speaks (issue #418). */
   timezone: string | null;
   locale: StationLocale;
-  /** Monotonic time at which the current /state request began. Local-only, not API data. */
-  stateSampleStartedAt: number;
+  /** How far this listener sits behind the live edge, in ms: `bufferMs`, less
+   *  whatever the player skipped of a woken station's stale silence (#2072). */
+  leadMs: number;
+  /** How far a fresh connection sits behind the live edge, in ms: the
+   *  station's stream.bufferSeconds clamped to 0–60s, 0 before the first
+   *  payload. */
+  bufferMs: number;
 }
 
-const EMPTY_STATE: StationState = { upcoming: [], history: [], djLog: [] };
+export interface StationFeedOptions {
+  /** Ms of the buffer the player skipped on its current connection (#2072):
+   *  that listener sits this much nearer the live edge than `bufferMs`. */
+  leadTrimMs?: number;
+}
+
+const EMPTY_STATE: StationState = { upcoming: [], history: [] };
 const EMPTY_SESSION: SessionPayload = { session: null, messages: [] };
 const OFFLINE_CONFIRM_POLLS = 4;
+const SESSION_TIMEOUT_MS = 15_000;
 
 // Returning `prev` skips the re-render, so a quiet poll tick costs nothing.
 // Server JSON keeps stable key order, so the stringify compare is reliable.
@@ -62,13 +74,70 @@ function setIfChanged<T>(setter: Dispatch<SetStateAction<T>>, next: T): void {
   setter(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
 }
 
+/** The feed's copy of a /state payload. `streamIdleWindow` is published as
+ *  ages, so it differs on every poll once the controller has paused: kept, it
+ *  would defeat setIfChanged and re-render every feed consumer every 5s.
+ *  Nothing renders it, and the player's skip reads /state fresh (#2072). */
+export function feedState(st: StationState): StationState {
+  if (!st || typeof st !== 'object') return st;
+  const { streamIdleWindow: _ages, ...rest } = st;
+  return rest;
+}
+
+/** How far ahead of now a `heardAt` is believed: a jingle's length plus the
+ *  outgoing tail, with room to spare. The controller drops anything past 180 s. */
+export const HEARD_MAX_AHEAD_MS = 180_000;
+
+/** The on-air track's start on the live edge, from /state, as epoch ms, or NaN
+ *  when /state can't say (another track, no stamp, a server clock skewed into
+ *  the future). Prefers `heardAt`, when the track was first heard after a
+ *  between-tracks jingle (#2519): the stamp is taken as the outgoing track's
+ *  tail is fed, a tail and a jingle before the track is heard, so counting
+ *  from it runs elapsed time and progress ahead and flips the title early.
+ *  `heardAt` may sit in the future while the jingle plays; `startedAt` (capped
+ *  at the server's now) still carries the skew check. */
+export function serverTrackStartMs(
+  npTitle: string | null | undefined,
+  cur: { title?: string; startedAt?: string; heardAt?: string } | null | undefined,
+  nowMs: number,
+  outputStartedAt?: number,
+): number {
+  if (!npTitle || !cur || cur.title !== npTitle || !cur.startedAt) return NaN;
+  const started = Date.parse(cur.startedAt);
+  if (!Number.isFinite(started) || started > nowMs) return NaN;
+  if (typeof outputStartedAt === 'number' && outputStartedAt > 0 && outputStartedAt <= nowMs) return outputStartedAt;
+  if (cur.heardAt) {
+    const heard = Date.parse(cur.heardAt);
+    if (Number.isFinite(heard) && heard >= started && heard <= nowMs + HEARD_MAX_AHEAD_MS) return heard;
+  }
+  return started;
+}
+
+/** The station-standby share of the on-air clock, from /state `playbackTiming`:
+ *  how long the idle gate has already held this airing, and where it is held
+ *  now. `playbackTiming.startedAt` is `current.startedAt` plus the pauses, so
+ *  only the difference is taken; the start itself stays serverTrackStartMs's
+ *  (heard / measured output). Nothing to add on an older controller. */
+export function idlePauseShift(
+  startedAt: string | undefined,
+  timing: StationState['playbackTiming'],
+): { pausedForMs: number; pausedAt: number | null } {
+  const stamped = startedAt ? Date.parse(startedAt) : NaN;
+  if (!timing || !Number.isFinite(timing.startedAt) || !Number.isFinite(stamped)) return { pausedForMs: 0, pausedAt: null };
+  return {
+    pausedForMs: Math.max(0, timing.startedAt - stamped),
+    pausedAt: timing.pausedAt != null && Number.isFinite(timing.pausedAt) ? timing.pausedAt : null,
+  };
+}
+
 // 5s polling of /now-playing + /state + /session, paused while the tab is
 // hidden (with an immediate refetch on return).
 //
-// The listener offset is the advertised stream.bufferSeconds. Never measure it
-// as `buffered.end − currentTime`: that reports only the demuxed window (2.25s
+// The listener offset is the advertised stream.bufferSeconds, less what the
+// player reports it skipped (leadTrimMs). Never measure it as
+// `buffered.end − currentTime`: that reports only the demuxed window (2.25s
 // against a true 22.5s offset), which flips every title ~20s early.
-export function useStationFeed(): StationFeed {
+export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): StationFeed {
   const client = useStationClient();
   const [nowPlaying, setNowPlaying] = useState<NowPlayingTrack | null>(null);
   const [context, setContext] = useState<StationContext | null>(null);
@@ -85,13 +154,18 @@ export function useStationFeed(): StationFeed {
   const [opusEnabled, setOpusEnabled] = useState<boolean | null>(null);
   const [timezone, setTimezone] = useState<string | null>(null);
   const [locale, setLocale] = useState<StationLocale>('en-GB');
-  const [stateSampleStartedAt, setStateSampleStartedAt] = useState(0);
   const lastTrackKeyRef = useRef<string | null>(null);
   const offlinePollsRef = useRef(0);
-  // Listener buffer depth in ms. A ref, not state, so the polling effect never
-  // re-subscribes when it arrives. 0 until the first payload lands, degrading
-  // to live-edge behaviour rather than guessing an offset.
+  // Listener buffer depth in ms: the advertised buffer less the player's trim.
+  // The polling effect and hold timers read the refs, so they never
+  // re-subscribe when the buffer arrives; the state mirrors are for consumers.
+  // 0 until the first payload lands, degrading to live-edge behaviour rather
+  // than guessing an offset.
+  const bufferMsRef = useRef(0);
+  const [bufferMs, setBufferMs] = useState(0);
+  const trimMsRef = useRef(0);
   const leadMsRef = useRef(0);
+  const [leadMs, setLeadMs] = useState(0);
   // Holds a track whose metadata has arrived but whose audio hasn't reached
   // this listener yet, until it's audible.
   const promoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -101,9 +175,15 @@ export function useStationFeed(): StationFeed {
   const voiceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    let sessionInFlight = false;
-    let inFlight = false;
+    // /session outlives its tick (it is fetched after the critical feed lands),
+    // so it needs its own abort: the tick's signal is aborted when it settles.
+    let sessionRequest: AbortController | null = null;
     let stopped = false;
+    // A trim moves this listener nearer the live edge (#2072). The track clock
+    // shifts with it now, and the poll restarts below, so a held track switch
+    // and held lines are re-derived at once rather than on the next 5s tick.
+    const trimMs = Math.max(0, leadTrimMs);
+    const trimmed = trimMs !== trimMsRef.current;
     // Re-derive the visible feed and re-arm for the next line to become
     // audible. Runs on every poll and on its own timer, so a held line lands on
     // time rather than on the 5s poll grid.
@@ -116,46 +196,50 @@ export function useStationFeed(): StationFeed {
         ? null
         : setTimeout(applySession, Math.max(0, nextChangeMs - Date.now()));
     };
-    const tick = async () => {
-      if (inFlight || stopped) return;
-      inFlight = true;
+    if (trimmed) {
+      trimMsRef.current = trimMs;
+      const next = Math.max(0, bufferMsRef.current - trimMs);
+      const delta = next - leadMsRef.current;
+      leadMsRef.current = next;
+      setLeadMs(next);
+      setTrackStartedAt(prev => (prev == null ? prev : prev + delta));
+      setTrackPausedAt(prev => (prev == null ? prev : prev + delta));
+      applySession();
+    }
+    const tick = async (signal: AbortSignal) => {
       try {
         // The hero only needs now-playing + state. AIR/session history is
         // deliberately fetched after those critical responses land so a slow
         // session endpoint cannot delay the first visible track by becoming the
         // slowest member of one Promise.all().
-        const stateStartedAt = performance.now();
         const [npRes, stRes] = await Promise.all([
-          client.nowPlaying(),
-          client.state(),
+          client.nowPlaying({ signal }),
+          client.state({ signal }),
         ]);
-        if (stopped) return;
+        if (signal.aborted) return;
         const np = npRes.nowPlaying;
         // Clamped to 0–60s: a bad value parks the clock in the far future or
         // winds it back past the track start.
         const bufSec = npRes.stream?.bufferSeconds;
         if (typeof bufSec === 'number' && Number.isFinite(bufSec)) {
-          leadMsRef.current = Math.min(Math.max(bufSec, 0), 60) * 1000;
+          bufferMsRef.current = Math.min(Math.max(bufSec, 0), MAX_LEAD_SECONDS) * 1000;
+          setBufferMs(bufferMsRef.current);
+          leadMsRef.current = Math.max(0, bufferMsRef.current - trimMsRef.current);
+          setLeadMs(leadMsRef.current);
         }
         const trackKey = np ? `${np.title}\u0000${np.artist}` : null;
         // Prefer the queue's start time over "first seen by this client": a tab
         // hidden at the transition would stamp Date.now() mid-track. Guarded to
         // the matching track and to plausible values; a server clock skewed into
         // the future falls back to first-seen.
-        const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string } }).current;
-        let serverStart = NaN;
-        let serverPause: number | null = null;
-        if (np?.title && cur && cur.title === np.title && cur.startedAt) {
-          const t = Date.parse(cur.startedAt);
-          if (Number.isFinite(t) && t <= Date.now()) serverStart = t;
-          const timing = stRes.playbackTiming;
-          if (timing && Number.isFinite(timing.startedAt) && timing.startedAt <= Date.now()) {
-            serverStart = timing.startedAt;
-            if (timing.pausedAt != null && Number.isFinite(timing.pausedAt)) {
-              serverPause = timing.pausedAt;
-            }
-          }
-        }
+        const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string; heardAt?: string } }).current;
+        const liveStart = serverTrackStartMs(np?.title, cur, Date.now(), np?.outputStartedAt);
+        // Progress excludes station standby: an idle pause moves the origin on
+        // by its length and freezes the clock at the pause boundary.
+        const { pausedForMs, pausedAt: serverPause } = Number.isFinite(liveStart)
+          ? idlePauseShift(cur?.startedAt, stRes.playbackTiming)
+          : { pausedForMs: 0, pausedAt: null };
+        const serverStart = liveStart + pausedForMs;
         // Shift into listener-time: serverStart is the live edge, and the audio
         // reaches this listener leadMs later (issue #1114).
         const leadMs = leadMsRef.current;
@@ -185,10 +269,10 @@ export function useStationFeed(): StationFeed {
         } else {
           setTrackPausedAt(serverPause != null ? serverPause + leadMs : null);
           if (Number.isFinite(serverStart)) {
-            // Same track: converge on the server stamp without re-render noise
-            // inside ±2.5s.
+            // Accept measured corrections even inside the queue estimate tolerance.
+            const measured = liveStart === np?.outputStartedAt;
             setTrackStartedAt(prev =>
-              prev != null && Math.abs(audibleAt - prev) <= 2500 ? prev : audibleAt,
+              !measured && prev != null && Math.abs(audibleAt - prev) <= 2500 ? prev : audibleAt,
             );
           }
           // Metadata enrichment (genres, bpm, cover) lands on later polls for a
@@ -217,33 +301,34 @@ export function useStationFeed(): StationFeed {
         if (typeof npRes.llmTokens === 'number') setIfChanged<number | null>(setLlmTokens, npRes.llmTokens);
         if (typeof npRes.timezone === 'string' && npRes.timezone) setTimezone(npRes.timezone);
         if (npRes.locale === 'en-US' || npRes.locale === 'en-GB') setLocale(npRes.locale);
-        setIfChanged(setState, stRes);
-        setStateSampleStartedAt(stateStartedAt);
+        setIfChanged(setState, feedState(stRes));
 
         // Session/AIR is below the fold and not part of first-paint identity.
         // Fetch it only after the critical feed has committed; failures remain
         // isolated so they cannot discard a successful now-playing update.
-        if (!sessionInFlight) {
-          sessionInFlight = true;
-          void client.session().then(seRes => {
+        if (!sessionRequest) {
+          const request = new AbortController();
+          sessionRequest = request;
+          const timeout = setTimeout(() => request.abort(), SESSION_TIMEOUT_MS);
+          void client.session({ signal: request.signal }).then(seRes => {
             if (!stopped && seRes && Array.isArray(seRes.messages)) {
               rawSessionRef.current = seRes;
               applySession();
             }
           }).catch(() => {}).finally(() => {
-            sessionInFlight = false;
+            clearTimeout(timeout);
+            sessionRequest = null;
           });
         }
       } catch {
         // Keep the last known song through transient failures. HTTP errors are
         // not empty broadcast metadata, and a failed request must never erase it.
-      } finally {
-        inFlight = false;
       }
     };
-    const stopPolling = pollWhileVisible(() => { void tick(); }, 5000);
+    const stopPolling = pollAsyncWhileVisible(tick, 5000);
     return () => {
       stopped = true;
+      sessionRequest?.abort();
       stopPolling();
       // A held track switch (or a held spoken line) must not land after teardown.
       if (promoteTimerRef.current) {
@@ -255,7 +340,7 @@ export function useStationFeed(): StationFeed {
         voiceTimerRef.current = null;
       }
     };
-  }, [client]);
+  }, [client, leadTrimMs]);
 
-  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, stream, llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, stateSampleStartedAt };
+  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, stream, llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs };
 }

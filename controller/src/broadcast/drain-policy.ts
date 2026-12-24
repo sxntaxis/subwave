@@ -1,13 +1,13 @@
-// Pair-aware drain policy (#749): WHEN a queued track is handed to Liquidsoap.
-// A track's annotate stamps control the transition at its own end, so they can
-// only be pair-sized if its SUCCESSOR is known when written — hence the tail of
-// `upcoming` is held unsent until a successor is queued behind it, or the
-// on-air track is close enough to its end that it must send regardless. Pure
-// and I/O-free for scripts/drain-policy.test.ts.
-
-// Remaining time at which the deadline routine picks the held item's successor
-// so it can drain pair-aware. Longer than a pick + a cache-hit stem render.
+// Hold the unsent tail until its successor is known or the hard deadline requires intrinsic
+// stamps. Pick the successor early enough for selection and a cached stem render. #749,
+// scripts/drain-policy.test.ts..
 export const DRAIN_DEADLINE_SEC = 120;
+
+// A Stem Beats successor needs time for missing evidence, extraction and
+// tempo-stretch rendering before the same mixer commitment cutoff.
+export const STEM_BEATS_PICK_LEAD_SEC = 480;
+// Regular Stem Blend keeps its existing selection window.
+export const STEM_BLEND_PICK_LEAD_SEC = 240;
 
 // Past this the held item is sent with track-intrinsic stamps only: Liquidsoap
 // needs the next track resolved well before the crossfade. Never risk dead air
@@ -60,31 +60,50 @@ export const DRAIN_COMMIT_RESERVE_SEC = 12;
 // cannot finish only delays the music commit for a WAV nobody will use.
 export const MIN_PRERENDER_BUDGET_SEC = 5;
 
-// How long the drain may pre-render an intro/link WAV before it MUST commit the
-// music (#1409). On a slow TTS engine the render alone can outlast the runway
-// and the pick then airs one track late.
-//   null — unbounded; the clock is unknowable, so there is no seam to miss.
-//   0    — skip the pre-render; airIntro re-renders from introScript at air
-//          time, so skipping is cheap and a missed seam is not.
-//   >0   — seconds the render may take before the drain moves on without it.
+// Intro pre-render budget: null is unbounded when air time is unknown; zero skips pre-render;
+// positive values bound the wait. airIntro can render the script later without delaying music.
+// #1409.
 export function introRenderBudgetSec(remaining: number | null): number | null {
   if (remaining == null) return null;
   const budget = remaining - DRAIN_COMMIT_RESERVE_SEC;
   return budget >= MIN_PRERENDER_BUDGET_SEC ? budget : 0;
 }
 
+// The cue-landing probe's own ceiling (#2003): one ffprobe read of Y around its cue.
+export const CUE_PROBE_TIMEOUT_MS = 2000;
+
+// The mount check's own ceiling (#2222): one `path_readable` round trip about the
+// pick's file. radio.liq bounds its own test at 1 s on a hung mount, so this is a
+// little over that, and a slow but honest answer still counts.
+export const MOUNT_CHECK_TIMEOUT_MS = 1500;
+
+// What a question asked between the intro render and Y's next.txt write may spend,
+// in ms: what the commit reserve leaves, capped at the question's own ceiling. An
+// unknown clock gets the ceiling, and zero skips the question.
+function preCommitBudgetMs(remaining: number | null, ceilingMs: number): number {
+  if (remaining == null) return ceilingMs;
+  const budgetMs = Math.floor((remaining - DRAIN_COMMIT_RESERVE_SEC) * 1000);
+  return budgetMs > 0 ? Math.min(ceilingMs, budgetMs) : 0;
+}
+
+// Cue-landing probe budget, in ms. Zero skips the probe: no stamp, and the
+// clip -> Y seam aligns on the cue as it did before the probe existed.
+export function cueProbeBudgetMs(remaining: number | null): number {
+  return preCommitBudgetMs(remaining, CUE_PROBE_TIMEOUT_MS);
+}
+
+// Budget for asking the mixer whether it can read the pick's own file, in ms
+// (music/library-mount.ts mixerReadablePath). Zero asks nothing and the pick
+// streams, the side that never loses the music.
+export function mountCheckBudgetMs(remaining: number | null): number {
+  return preCommitBudgetMs(remaining, MOUNT_CHECK_TIMEOUT_MS);
+}
+
 type DrainAction = 'send-pair' | 'send-intrinsic' | 'hold';
 
-// Decide what the drain loop does with the FIRST unsent item:
-//  - 'send-pair'      — successor already queued; stamp pair-aware and send.
-//                       A listener request landing behind a held pick releases
-//                       it the same way, so FIFO is never inverted.
-//  - 'hold'           — no successor yet, but there's still time for the
-//                       deadline pick to provide one. The item stays unsent.
-//  - 'send-intrinsic' — send now with track-intrinsic stamps only: the
-//                       feature is off, the clock is unknowable (boot,
-//                       recover, untracked auto play), or the hard deadline
-//                       passed without a successor.
+// A successor releases the held item with pair stamps, including a listener request; preserve
+// FIFO. Without a successor, hold until the deadline or send intrinsic stamps when timing is
+// unavailable.
 export function drainAction(opts: {
   pairDrain: boolean;
   hasSuccessor: boolean;
@@ -99,6 +118,6 @@ export function drainAction(opts: {
 
 // Whether the deadline routine fires the successor pick this tick: inside the
 // deadline window and not past the hard deadline, which owns the endgame.
-export function shouldDeadlinePick(remaining: number | null): boolean {
-  return remaining != null && remaining < DRAIN_DEADLINE_SEC && remaining >= HARD_DEADLINE_SEC;
+export function shouldDeadlinePick(remaining: number | null, leadSec = DRAIN_DEADLINE_SEC): boolean {
+  return remaining != null && remaining < leadSec && remaining >= HARD_DEADLINE_SEC;
 }

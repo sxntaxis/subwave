@@ -1,10 +1,10 @@
 # Updating, rolling back, and recovering
 
-Updating SUB/WAVE is one command on every install shape. This page is mostly
-about the other half — what to do when an update lands badly, which is the part
-that was missing.
+Updating SUB/WAVE takes at most three commands on any install shape. This page
+is mostly about the other half — what to do when an update lands badly, which is
+the part that was missing.
 
-> Just want the command? Jump to [Update](#update). Something already broken?
+> Just want the commands? Jump to [Update](#update). Something already broken?
 > Jump to [Recovery](#recovery-when-an-update-goes-wrong).
 
 ---
@@ -18,8 +18,10 @@ Two minutes, once, and rollback stops being a research project.
 **Admin → Settings → Backup → Export** downloads a zip containing
 `settings.json`, the
 show schedule, the library tag database (`library.db` — a consistent online
-copy, not a raw file grab), your jingles, SFX, custom voices, themes, skills
-and persona avatars.
+copy, not a raw file grab), the never-play list (`blocklist.json`: blocked
+tracks, albums, artists and rules), the station's own playlists
+(`playlists.json`), your jingles, SFX, custom voices, themes,
+skills and persona avatars.
 
 Two things it deliberately does **not** contain:
 
@@ -29,9 +31,32 @@ Two things it deliberately does **not** contain:
 - **Archives.** `state/archive/` (hourly stream recordings) is excluded because
   it's enormous. Back that up separately, or accept losing it.
 
+`library.db` does hold each track's file path as Navidrome reports it, so a
+backup you share shows your folder layout.
+
+Restoring runs the archive through the same checks the dedicated imports
+use. `jingles.m3u` is never copied: it is rebuilt from the restored
+`jingles.json`, keeping only entries with an ordinary audio filename.
+`sfx.json` keeps only rows of the shape the effect library writes. The
+station's own playlists go back to how the backup had them, and any made since
+stay. The never-play list replaces the station's and takes effect at once, without a
+restart; a backup made before it was included leaves the current list alone.
+A skill's
+`tool.mjs` that isn't already live on this station is held for review rather
+than loaded — see [custom skills](custom-skills.md#restoring-a-backup). The
+restore reports anything it left out. Still: restore backups you made, or that
+come from someone you trust.
+
 The tag database is the expensive thing in there. It represents every LLM
 enrichment pass over your library; rebuilding it costs hours and tokens, not
 just a rescan.
+
+The archive is written as it is built, one file at a time, so neither the
+export nor a scheduled backup needs memory in proportion to the database, and
+a `library.db` past 2 GiB backs up and restores like a small one. A restore
+unpacks and checks the database before it changes anything: a damaged copy
+refuses the restore, rather than failing after your media and settings were
+already replaced.
 
 ### Or let the station take them for you
 
@@ -68,6 +93,10 @@ A few things worth knowing before you turn it on:
   find nothing due — but with the cadence set to `off` no run happens at all, so
   an orphan from before you switched it off stays until you switch it back on.
   It is inert, and safe to delete by hand.
+- **A run stops before the disk is full.** The archive's size is only known
+  once it is written, so the run measures the free space as it writes and stops
+  (deleting what it wrote) if continuing would leave less than 64 MB on the
+  `state/` volume. The next hourly check tries again.
 
 ### 2. Write down the version you're on
 
@@ -96,20 +125,71 @@ than after.
 ### Standalone CLI install (the default)
 
 ```bash
-subwave update        # pull new images, recreate what changed
 subwave self-update   # replace the `subwave` binary itself
+subwave sync          # refresh compose files that are behind the new binary
+subwave update        # pull new images, recreate what changed
 ```
+
+Run them in that order:
+
+1. **`self-update`** goes first because `subwave update` pins the stack to **the
+   CLI binary's own release**, so if the binary is behind, so is the stack.
+2. **`sync`** goes next because new services and changed env wiring don't ride
+   an image bump, and only `sync` re-materialises the compose files. It backs up
+   the current ones first, and changes nothing if they're already current.
+3. **`update`** goes last, so the stack is recreated once, with the new compose
+   files and the new images together.
 
 `subwave update` moves the `SUBWAVE_VERSION` pin in `.env` forward to match the
 CLI's own release, then pulls and recreates. It only moves a **concrete**
-version pin — an install deliberately following `latest` stays on `latest`.
+version pin — an install deliberately following `latest` stays on `latest` — and
+never moves one back: if the pin is newer than the CLI, it stays, and `update`
+tells you to run `subwave self-update`.
 
-`subwave update` pins the stack to **the CLI binary's own release**, so if the
-binary is behind, so is the stack. To land on the newest release, run
-`self-update` first and `update` second. If `update` then warns that your
-compose files are behind the CLI, run `subwave sync` — new services and changed
-env wiring don't ride an image bump, and only `sync` re-materialises the compose
-files (it backs up the current ones first).
+`subwave update` exits non-zero when any step fails: the stack isn't running,
+`git pull` (clone installs), the image pull, the build, or `up`. A script or
+cron job can check `$?` to tell that an update didn't land. A failed image pull
+still recreates what it can, but ends with a warning that images may be stale
+instead of "update complete". Re-run once the registry is reachable.
+
+If `update` warns that your compose files are behind the CLI, `sync` was
+skipped: run it, then run `subwave update` again.
+
+### Old images
+
+A pull never deletes the image it replaces. Each release's images stay on disk,
+tagged with their version on a pinned install and untagged on one following
+`latest`, and with eight or so images a release they add up to tens of GB in a
+few months. That space is in Docker's image store, not `state/`, so it's easy to
+mistake for the stem cache or the archive growing.
+
+```bash
+subwave update --prune             # this update, then the cleanup
+SUBWAVE_PRUNE_ON_UPDATE=1          # in .env: the same after every update
+```
+
+`--prune` runs only after an update that landed: a failed pull, build or `up`
+removes nothing. It removes SubWave's own images (those labelled
+`org.opencontainers.image.source=https://github.com/perminder-klair/subwave`, or
+named `ghcr.io/perminder-klair/subwave-*`) that are older than the release before
+the running one, names each image it removes, then says how much space that
+freed in all (an upper bound when Docker is slow to measure it). It keeps:
+
+- the running release, and the release before it, so a rollback one release back
+  needs no download;
+- any image a container uses, running or stopped, from any compose project;
+- any release newer than the running one (left by a rollback);
+- an image carrying any tag outside `ghcr.io/perminder-klair/subwave-*`, such as
+  a backup you made with `docker tag … subwave-controller:keep`.
+
+If Docker can't describe an image the station runs, the cleanup removes nothing,
+since the release it keeps is counted from the one running.
+
+A SubWave stack with no containers protects nothing, so a second install on the
+same host loses its older images too. `subwave doctor` reports how much
+`--prune` would free, as an upper bound, since releases share layers.
+
+Build cache (clone installs) is separate: `docker builder prune` clears it.
 
 ### Images, no CLI
 
@@ -122,6 +202,16 @@ Pin `SUBWAVE_VERSION` in `.env` first if you want a repeatable version rather
 than whatever `latest` resolves to today. Same flow with
 `-f docker-compose.byo.yml`.
 
+Old images stay behind here too ([Old images](#old-images)). Without the CLI,
+`docker image prune -a --filter label=org.opencontainers.image.source=https://github.com/perminder-klair/subwave`
+removes every SubWave image no container uses, the previous release and your own
+backup tags included.
+
+`pull` only refreshes images for the services your compose file already lists.
+When a release adds a service (the music `router`, for one), download the
+release's `docker-compose.yml` (or `.byo.yml`) over yours first, keeping your
+`.env`, then pull and `up -d`. The CLI's `subwave sync` does this for you.
+
 ### Clone install
 
 ```bash
@@ -129,7 +219,10 @@ than whatever `latest` resolves to today. Same flow with
 ```
 
 Which is `git pull --ff-only` → `docker compose pull --ignore-buildable` →
-`docker compose build --pull` → `up -d --remove-orphans` → image prune.
+`docker compose build --pull` → `up -d --remove-orphans` → a prune of this
+stack's own dangling images (the builds the rebuild replaced, found by their
+`com.docker.compose.project` label; never another stack's). `subwave update` on
+a clone does the same, and `--prune` adds the older releases.
 
 Remember that **prod images `COPY` source at build time**. `docker compose
 restart controller` reruns the same baked-in code; a source change needs
@@ -232,6 +325,28 @@ with them. Two consequences worth knowing before you do it:
   migrations. An older build opening a newer database mostly just ignores the
   extra columns, but a few historical steps rebuilt tables outright, and across
   one of those a downgrade is not a supported path.
+- **A station playing from Jellyfin, Plex or a plugin needs the router.** A
+  version from before the music router knows only Navidrome: it ignores the
+  saved source and plays the Navidrome connection on file, if there is one,
+  with your library's tags still on the other source's track ids. Switch back
+  to Navidrome in Admin → Music source *before* rolling back past it, so the
+  re-link runs while the newer version is still there to do it.
+- **Whole-track beat grids need converting back first.** A version with
+  compact beat-grid storage (format 2) writes every new whole-track grid that
+  way, and an older version cannot read it. It does not simply measure the
+  grids again: a track picked to play is measured again, but the backfill and
+  the coverage counts see the stored row and count it as covered, so the rest
+  lose their on-air grid timing and are never re-measured. *Before* rolling
+  back past it, while the newer version is still running, convert them back:
+
+  ```bash
+  docker compose exec controller npm run beat-grid-encoding -- --to 1   # image installs
+  cd controller && npm run beat-grid-encoding -- --to 1                 # clone installs
+  ```
+
+  Only the newer version has this command, so it cannot be run after the
+  rollback. Stations that never turned on whole-track beat grids have none
+  to convert.
 
 So: rolling back **one release** is routine. Rolling back **several**, or
 across a release whose notes mention a schema change, is the case where you
@@ -256,7 +371,7 @@ grep -E '^(ADMIN_USER|ADMIN_PASS)=' .env
 docker compose logs controller | grep -i 'auth'
 ```
 
-Three things to check:
+Four things to check:
 
 1. **Are they set at all?** In production the controller refuses to start
    without both and says so:
@@ -283,8 +398,35 @@ Three things to check:
    confirm the diagnosis, then pick a permanent one that survives the round
    trip.
 
-On AIO/Unraid the same two values are container environment variables in the
-template rather than lines in a `.env`.
+4. **Is sign-in locked?** Ten different wrong passwords lock sign-in for 15
+   minutes. The sign-in form says so and counts down, and the right password is
+   refused until it lifts. It's a timed lock, not a ban: it's held in memory, it
+   lifts by itself, and restarting the controller clears it at once. The music
+   keeps playing while you do:
+
+   ```bash
+   docker compose restart controller
+   ```
+
+   A client re-sending one old password counts once, however often it tries, so
+   a forgotten tab or an integration still holding the old `ADMIN_PASS` can't
+   trip it.
+
+   The final say is yours. If the station can't be reached from the internet and
+   you'd rather not have the lock, add this to `.env` and recreate the controller:
+
+   ```bash
+   ADMIN_LOCKOUT=off
+   docker compose up -d --force-recreate controller
+   ```
+
+   Nothing then limits password guesses, so `ADMIN_PASS` alone guards the admin
+   API. The controller logs a warning at every boot while it's off. Don't use this
+   on a station exposed to the internet.
+
+On AIO/Unraid the same values are container environment variables in the
+template rather than lines in a `.env`, and restarting the container clears a
+lock, though that restarts the stream too.
 
 ### The stream is silent but containers are healthy
 

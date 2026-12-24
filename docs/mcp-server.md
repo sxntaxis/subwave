@@ -4,9 +4,8 @@ How an AI agent talks to the radio station — requesting songs, queueing exact
 tracks, and driving the DJ (voice, segments, skills, sound effects) on-air over
 the [Model Context Protocol](https://modelcontextprotocol.io).
 
-The server lives at [`mcp-subwave/`](../mcp-subwave/). For the always-on
-broadcast pipeline see [`streaming-flow.md`](./streaming-flow.md); for the
-human listener request path see [`request-flow.md`](./request-flow.md). For the
+The server lives at [`mcp-subwave/`](../mcp-subwave/). For the
+broadcast pipeline see [`internals/broadcast.md`](./internals/broadcast.md); for the
 whole HTTP API (and a live playground), see [`api.md`](./api.md) or the admin
 **Connect** page (`/admin/connect`).
 
@@ -14,7 +13,7 @@ whole HTTP API (and a live playground), see [`api.md`](./api.md) or the admin
 
 ## The short version
 
-There are two ways to connect — both expose the **same twenty tools** from
+There are two ways to connect — both expose the **same 21 tools** from
 the **same source** (`controller/src/mcp/`):
 
 ```
@@ -29,7 +28,7 @@ Local alternative — stdio (runs from a repo clone via tsx):
 The tools own no state and almost no logic of their own — each is a typed
 wrapper over one controller HTTP endpoint (the one exception:
 `subwave_request_song` polls the request receipt so the agent gets an outcome,
-not a ticket). The model gets twenty tools; the controller does the real work
+not a ticket). The model gets 21 tools; the controller does the real work
 (LLM matching, track selection, TTS, queueing).
 
 **HTTP endpoint (recommended).** The controller serves MCP directly at
@@ -70,7 +69,7 @@ intent-shaped tools.
 |---|---|---|---|
 | `subwave_health` | `GET /health` | none | no |
 | `subwave_now_playing` | `GET /now-playing` | none | no |
-| `subwave_station_state` | `GET /state` | none | no |
+| `subwave_station_state` | `GET /state` (+ `GET /debug/dj-log` with admin creds) | none (booth log: admin) | no |
 | `subwave_schedule` | `GET /schedule` | none | no |
 | `subwave_session` | `GET /session` | none | no |
 | `subwave_request_song` | `POST /request` + `GET /request/:id` | none | queues a track |
@@ -78,11 +77,12 @@ intent-shaped tools.
 | `subwave_search_library` | `GET /dj/search` | admin | no |
 | `subwave_similar_tracks` | `GET /similar-tracks` | station | no |
 | `subwave_queue_track` | `POST /dj/queue-track` | admin | queues a track |
-| `subwave_skip_track` | `POST /dj/skip` | admin | ends the current track |
-| `subwave_dj_announce` | `POST /dj/say` | admin | speaks now |
-| `subwave_dj_segment` | `POST /dj/segment` | admin | speaks now |
+| `subwave_queue_block` | `POST /dj/queue-block` | admin | queues an album, or a run of an artist's tracks |
+| `subwave_skip_track` | `POST /dj/skip` | admin | ends the current track (optional `expectId`: only that track, else refused); refused while the programme is paused |
+| `subwave_dj_announce` | `POST /dj/say` | admin | speaks now, or at the change into a queued track with `before` |
+| `subwave_dj_segment` | `POST /dj/segment` | admin | speaks now, or at the change into a queued track with `before` (`station-id`, `programme-feature`) |
 | `subwave_list_skills` | `GET /dj/skills` | admin | no |
-| `subwave_run_skill` | `POST /dj/skill` | admin | speaks now |
+| `subwave_run_skill` | `POST /dj/skill` | admin | speaks now, or at the change into a queued track with `before` |
 | `subwave_list_sfx` | `GET /sfx` | admin | no |
 | `subwave_play_sfx` | `POST /sfx/:name/play` | admin | plays a stinger now |
 | `subwave_list_jingles` | `GET /jingles` | admin | no |
@@ -93,9 +93,13 @@ intent-shaped tools.
 
 All read-only passthroughs. `now-playing` returns the current track, station
 context (time, weather, dominant mood), and live listener counts; `state`
-returns the upcoming queue, recent history, and the DJ booth log; `schedule`
+returns the upcoming queue and recent history, plus the DJ booth log when the
+connection carries admin credentials (the log is operator diagnostics, so the
+public `GET /state` no longer serves it); `schedule`
 the personas, shows, and weekly grid (in the station's timezone); `session`
-the DJ's live session identity and recent transcript turns.
+the DJ's live session identity and recent transcript turns (for up to 30
+minutes after a show change these lead with the previous show's last few
+turns, flagged `meta.carried`, and a `kind: 'show-boundary'` separator).
 
 These exist so the agent can ground a request in what's actually on-air. A
 request like *"something slower than this"* is only meaningful if the model
@@ -127,6 +131,9 @@ are easy to get wrong:
   hammering.
 - **It pauses with the station.** With zero listeners tuned in the DJ idles
   and `/request` returns 503 — the controller's explanation is passed through.
+  The same goes while requests are closed: switched off for the station, or
+  closed by the show on air (the show editor's *Close listener requests*).
+  `GET /state` → `requests` says so before the agent asks.
 
 ### `subwave_search_library` and `subwave_queue_track`
 
@@ -166,7 +173,9 @@ Puts a spoken update on-air via `POST /dj/say`. Three axes:
 - **`mode`** — `styled` (default) hands the text to the LLM as an *instruction*
   and the DJ rewrites it in persona before speaking; `raw` speaks the text
   verbatim. Give a topic → `styled`. Give finished words → `raw` (also the
-  right choice for emergency wording that must not be paraphrased).
+  right choice for emergency wording that must not be paraphrased). A `raw`
+  line is booth-logged and shown in the session feed but never fed back into
+  the DJ's later prompts, so it cannot resurface as banter (#1908).
 - **`placement`** — `solo` (default) is a heavy-ducked solo DJ moment (maps to
   the controller's `dj-speak` kind → `say.txt`); `over-track` is lightly ducked
   so the DJ talks over the playing song (maps to `link` → `intro.txt`).
@@ -187,7 +196,7 @@ is the right tool.
 ### `subwave_list_skills` and `subwave_run_skill`
 
 `list` returns the skill catalogue — the seven built-ins (weather, news,
-traffic, curiosity, album-anniversary, library-deep-cut, web-search) plus any
+now-playing-dig, curiosity, album-anniversary, library-deep-cut, web-search) plus any
 operator-authored skills from `state/skills/`. `run` fires one by name through
 the segment director, which fetches real data (forecast, headlines, …) before
 voicing it. Manual runs ignore cooldowns and work even on disabled skills.
@@ -254,14 +263,17 @@ prompt.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SUBWAVE_API_URL` | `http://localhost:7701` | Controller base URL. Prod behind Caddy: `http://localhost:7700/api`. |
+| `SUBWAVE_API_URL` | auto-detected | Controller base URL. Unset: the first of `http://localhost:7701` (dev) and `http://localhost:7700/api` (prod behind Caddy) whose `/health` answers, else `:7701`. |
 | `SUBWAVE_ADMIN_USER` | — | Matches the controller's `ADMIN_USER`. |
 | `SUBWAVE_ADMIN_PASS` | — | Matches the controller's `ADMIN_PASS`. |
 | `SUBWAVE_STATION_PASSWORD` | — | Matches `settings.privacy.password`. Only needed for `subwave_similar_tracks` on a station with a privacy lock on. |
 
 In dev the controller is exposed directly on `:7701`. In prod only Caddy binds
 a host port, so the server must target `:7700/api` — the `handle_path` rule
-strips the `/api` prefix before the controller sees the route.
+strips the `/api` prefix before the controller sees the route. With the variable
+unset the stdio server probes both once at launch, so the repo's `.mcp.json`
+works against either stack; a stack that is down at launch leaves it on `:7701`
+until the MCP server is restarted. Set the variable for any other host.
 
 ---
 
@@ -276,8 +288,8 @@ to act on, not for a log:
 - **HTTP 401/403** → whether credentials are missing entirely or simply don't
   match the controller's.
 - **HTTP 503** → the controller's own explanation is passed through — song
-  requests closed by the operator (`REQUESTS_DISABLED`) or the zero-listener
-  autopilot pause.
+  requests closed by the operator (`REQUESTS_DISABLED`, the station switch, or
+  a show on air that closes them) or the zero-listener autopilot pause.
 
 The tool wrapper catches these and returns them as MCP error results
 (`isError: true`) rather than throwing, so the model sees the message and can
@@ -315,7 +327,7 @@ Either way the controller must be running first — start the stack with the
 
 | File | Role |
 |---|---|
-| `controller/src/mcp/tools.ts` | `registerSubwaveTools(server, client)` — the 17 tool definitions + request polling + error-to-result wrapper. The single source both transports share. |
+| `controller/src/mcp/tools.ts` | `registerSubwaveTools(server, client)` — the tool definitions + request polling + error-to-result wrapper. The single source both transports share. |
 | `controller/src/mcp/client.ts` | `SubwaveClient` — typed HTTP client, Basic auth (or a forwarded `Authorization` header), `SubwaveError` with actionable messages. |
 | `controller/src/routes/mcp.ts` | The built-in HTTP endpoint — stateless Streamable HTTP at `/mcp`, per-request loopback client that forwards the caller's auth. |
 | `controller/src/mcp/stdio.ts` | The stdio bootstrap — connects the shared tools to a stdio transport. |

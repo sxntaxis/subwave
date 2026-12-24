@@ -1,52 +1,41 @@
 'use client';
 
-// The headless player core -- the per-station singletons every skin shares,
-// split into three contexts by update cadence:
-//   feed    -- the /now-playing + /state + /session snapshot, 5s cadence.
-//   audio   -- tune state, volume, signal meter; user gestures and the 5s probe.
-//   actions -- permanently-stable callbacks, bridged through refs since
-//              usePlayer recreates its closures per render.
-// The provider also runs the OS media session (including the persona-avatar
-// swap while the DJ is talking). The <audio> element is rendered by the shell.
+// Split feed, audio, and actions contexts by update cadence. Ref-backed actions stay stable; the
+// shell owns the audio element.
 
 import {
   createContext,
   useContext,
   useMemo,
   useRef,
+  useState,
   type Dispatch,
   type ReactNode,
   type RefObject,
   type SetStateAction,
 } from 'react';
-import { useStationFeed, type StationFeed } from '@/hooks/useStationFeed';
+import { useStationFeed } from '@/hooks/useStationFeed';
 import { usePlayer, type PlayerStatus } from '@/hooks/usePlayer';
 import { useSignal, type Signal } from '@/hooks/useSignal';
 import { useMediaSession } from '@/hooks/useMediaSession';
+import { useClockZone } from '@/hooks/useClockZone';
+import { displayTimezone } from '@/lib/clockZone';
+import { FeedContext, useOptionalPlayerFeed, type PlayerFeed } from './feedContext';
 import { useStationClient, type LikeResult, type LikeStatus } from '@/lib/stationClient';
 import { listenerRequestSchema } from '@/lib/schemas.generated';
 import type { RequestResult } from '@/lib/types';
 
 export interface PlayerAudio {
   audioRef: RefObject<HTMLAudioElement | null>;
-  audioElement: HTMLAudioElement | null;
-  mediaSourceRevision: number;
   /** Ref callback for the shell's <audio> element. Skins read audioRef; only
    *  the shell that renders the element attaches it, and it must use this
    *  rather than audioRef so the hook sees a remount (see usePlayer). */
   attachAudio: (el: HTMLAudioElement | null) => void;
   tunedIn: boolean;
   status: PlayerStatus;
-  attemptMediaStatus: PlayerStatus | 'error';
   volume: number;
   muted: boolean;
   idleStopped: boolean;
-  attemptId: number;
-  attemptStartedAt: number | null;
-  attemptStartedIdle: boolean;
-  clockAdvanced: boolean;
-  mediaWaiting: boolean;
-  playFailure: string | null;
   /** Stream confirmed offline. useStationFeed's streamOnline is null until the
    *  first poll and only flips false after the confirm window. */
   offline: boolean;
@@ -55,7 +44,14 @@ export interface PlayerAudio {
 
 export interface PlayerActions {
   tune: () => void;
+  play: () => void;
+  pause: () => void;
   stop: () => void;
+  /** The station gate took this listener off the air and holds them for the right password
+   *  (lib/gateResume.ts). Written only by the gate; `pause` and `stop` drop it, because any other
+   *  tune-out does. Here rather than in the gate so a Media Session command under the prompt reaches
+   *  it, and so it dies with this provider on a showcase switch. */
+  gateHoldRef: RefObject<boolean>;
   toggleMute: () => void;
   setVolume: Dispatch<SetStateAction<number>>;
   /** Submit a listener request. Rejects on network error. */
@@ -70,7 +66,7 @@ export interface PlayerActions {
   likeStatus: () => Promise<LikeStatus | null>;
 }
 
-const FeedContext = createContext<StationFeed | null>(null);
+export type { PlayerFeed };
 const AudioContext = createContext<PlayerAudio | null>(null);
 const ActionsContext = createContext<PlayerActions | null>(null);
 
@@ -80,9 +76,11 @@ function useRequired<T>(ctx: React.Context<T | null>, name: string): T {
   return value;
 }
 
-export function usePlayerFeed(): StationFeed {
+export function usePlayerFeed(): PlayerFeed {
   return useRequired(FeedContext, 'usePlayerFeed');
 }
+
+export { useOptionalPlayerFeed };
 
 export function usePlayerAudio(): PlayerAudio {
   return useRequired(AudioContext, 'usePlayerAudio');
@@ -94,34 +92,28 @@ export function usePlayerActions(): PlayerActions {
 
 export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   const client = useStationClient();
+  // How much of the buffer the player skipped on its current connection
+  // (#2072). Held here because the feed, which needs it, renders first.
+  const [leadTrimMs, setLeadTrimMs] = useState(0);
   // Feed first: usePlayer's Opus upgrade is gated on the mount the station says
   // it actually serves (#1300).
-  const feed = useStationFeed();
+  const feed = useStationFeed({ leadTrimMs });
   const {
     audioRef,
-    audioElement,
-    mediaSourceRevision,
     attachAudio,
     tunedIn,
+    playbackState,
     status,
-    attemptMediaStatus,
     volume,
     setVolume,
     tune,
+    play,
+    pause,
     stop,
     toggleMute,
     muted,
     idleStopped,
-    attemptId,
-    attemptStartedAt,
-    attemptStartedIdle,
-    clockAdvanced,
-    mediaWaiting,
-    playFailure,
-  } = usePlayer({
-    opusEnabled: feed.opusEnabled,
-    streamIdle: (feed.state as typeof feed.state & { streamIdle?: boolean }).streamIdle === true,
-  });
+  } = usePlayer({ opusEnabled: feed.opusEnabled, bufferSeconds: feed.bufferMs / 1000, onLeadTrim: setLeadTrimMs });
 
   // Only an explicit false is offline — see PlayerAudio.offline.
   const offline = feed.streamOnline === false;
@@ -130,16 +122,30 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   // usePlayer's tune/stop/toggleMute close over per-render state, so bridge
   // through refs and create the actions context value exactly once.
   const tuneRef = useRef(tune);
+  const playRef = useRef(play);
+  const pauseRef = useRef(pause);
   const stopRef = useRef(stop);
   const muteRef = useRef(toggleMute);
   tuneRef.current = tune;
+  playRef.current = play;
+  pauseRef.current = pause;
   stopRef.current = stop;
   muteRef.current = toggleMute;
+  const gateHoldRef = useRef(false);
 
   const actions = useMemo<PlayerActions>(
     () => ({
       tune: () => tuneRef.current(),
-      stop: () => stopRef.current(),
+      play: () => playRef.current(),
+      pause: () => {
+        gateHoldRef.current = false;
+        pauseRef.current();
+      },
+      stop: () => {
+        gateHoldRef.current = false;
+        stopRef.current();
+      },
+      gateHoldRef,
       toggleMute: () => muteRef.current(),
       setVolume,
       // Pre-flight against the shared request schema, the same rule the
@@ -180,11 +186,13 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   // Wire OS-level media controls. No onSkip on the public listener: a stray
   // AirPods double-tap shouldn't skip the song for everyone.
   useMediaSession({
-    tunedIn,
+    playbackState,
     nowPlaying: feed.nowPlaying,
-    audioRef,
-    onTune: actions.tune,
+    onPlay: actions.play,
+    onPause: actions.pause,
+    onStop: actions.stop,
     boothFeed: feed.session.messages,
+    leadMs: feed.leadMs,
     personaAvatarUrl,
     personaName,
   });
@@ -194,26 +202,28 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   // into every feed consumer.
   const {
     nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-    llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, stateSampleStartedAt,
+    llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs,
   } = feed;
-  const feedValue = useMemo<StationFeed>(
+  const { zone: clockZone } = useClockZone();
+  const shownTimezone = displayTimezone(timezone, clockZone);
+  const feedValue = useMemo<PlayerFeed>(
     () => ({
       nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-      llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, stateSampleStartedAt,
+      llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone: shownTimezone, locale, leadMs, bufferMs,
+      stationTimezone: timezone, clockZone,
     }),
     [nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-     llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, stateSampleStartedAt],
+     llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, shownTimezone, locale, leadMs, bufferMs,
+     timezone, clockZone],
   );
 
   const { latencyMs, quality } = signal;
   const audioValue = useMemo<PlayerAudio>(
     () => ({
-      audioRef, audioElement, mediaSourceRevision, attachAudio, tunedIn, status, volume, muted, idleStopped, offline,
-      attemptId, attemptStartedAt, attemptStartedIdle, clockAdvanced, mediaWaiting, playFailure, attemptMediaStatus,
+      audioRef, attachAudio, tunedIn, status, volume, muted, idleStopped, offline,
       signal: { latencyMs, quality },
     }),
-    [audioRef, audioElement, mediaSourceRevision, attachAudio, tunedIn, status, volume, muted, idleStopped, offline,
-     attemptId, attemptStartedAt, attemptStartedIdle, clockAdvanced, mediaWaiting, playFailure, attemptMediaStatus, latencyMs, quality],
+    [audioRef, attachAudio, tunedIn, status, volume, muted, idleStopped, offline, latencyMs, quality],
   );
 
   return (

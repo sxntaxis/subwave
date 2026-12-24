@@ -3,12 +3,29 @@
 import { useEffect, useRef } from 'react';
 
 const TEXT_INPUT_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+const NOT_TYPED_INTO = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset']);
 
 function isTextEntry(el: EventTarget | null): boolean {
   if (!el) return false;
   if (!(el instanceof HTMLElement)) return false;
+  // A slider or a checkbox is an <input> too, and nobody types into one.
+  if (el instanceof HTMLInputElement && NOT_TYPED_INTO.has(el.type)) return false;
   if (TEXT_INPUT_TAGS.has(el.tagName)) return true;
   return el.isContentEditable === true;
+}
+
+/** Keys a listener expects to repeat while held; every other shortcut fires once a press. */
+const REPEATS = new Set(['arrowup', 'arrowdown']);
+
+/** True when the browser is about to give this key to the focused control itself, so a shortcut on
+ *  top would do a second thing. Space presses a button reached with the keyboard; one left
+ *  focused by a click keeps Space for the shortcut, or a listener who muted couldn't pause. */
+function controlOwnsKey(el: EventTarget | null, key: string, reachedByKeyboard: boolean): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (key === 'space') {
+    return reachedByKeyboard && el.matches('button, summary, [role="button"], input[type="checkbox"], input[type="radio"]');
+  }
+  return key.startsWith('arrow') && el.matches('input[type="range"], input[type="radio"]');
 }
 
 export type ShortcutHandler = (e: KeyboardEvent) => void;
@@ -18,15 +35,8 @@ export interface UseKeyboardShortcutsOptions {
   disabled?: boolean;
 }
 
-// Registers global keydown shortcuts on window. `handlers` maps a normalised
-// key string ('space', 'arrowup', 't', '?', 'mod+k', …) to a callback.
-//
-// Bare-key shortcuts are suppressed while the user is typing in a field or
-// while `disabled` is true; the command-palette chord (Cmd/Ctrl+K) always
-// fires so the palette can be opened — and toggled shut — from anywhere.
-//
-// Handlers/disabled are read through refs so the window listener binds once
-// and survives PlayerApp's per-second re-renders.
+// Bare keys yield to text entry and disabled state. Cmd/Ctrl+K remains available to toggle the
+// palette. Refs keep the window listener stable across renders.
 export function useKeyboardShortcuts(
   handlers: ShortcutHandlers,
   { disabled = false }: UseKeyboardShortcutsOptions = {},
@@ -37,19 +47,21 @@ export function useKeyboardShortcuts(
   disabledRef.current = disabled;
 
   useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      // Ignore auto-repeat from a held key — a shortcut should fire once per
-      // press, not stutter (a held Space would otherwise toggle tune in/out).
-      if (e.repeat) return;
+    // Asked as focus lands, not at the key: Chromium turns :focus-visible on for a clicked button
+    // the moment any key goes down.
+    let reachedByKeyboard = false;
+    const onFocusIn = (e: FocusEvent) => {
+      reachedByKeyboard = e.target instanceof Element && e.target.matches(':focus-visible');
+    };
+    const onPointerDown = () => { reachedByKeyboard = false; };
 
-      // Several shortcut maps coexist (shell cycling keys, the skin's map, a
-      // skin's any-key tune-in gate). First consumer wins; one keypress never
-      // does two things.
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.repeat && !REPEATS.has(e.key.toLowerCase())) return;
+
+      // Respect earlier handlers so one keypress performs only one action.
       if (e.defaultPrevented) return;
 
-      // Chords are exempt from the typing guard since ordinary typing can't
-      // produce them. Only Cmd/Ctrl+K is claimed; every other combo is left to
-      // the browser. Nothing past this block runs for a modified keypress.
+      // Allow Cmd/Ctrl+K during text entry; leave other modified keys to the browser.
       if (e.metaKey || e.ctrlKey || e.altKey) {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           const run = handlersRef.current['mod+k'];
@@ -61,18 +73,22 @@ export function useKeyboardShortcuts(
         return;
       }
 
-      // Bare keys ONLY reach here, and must never fire while the user is typing
-      // or while a palette/dialog owns input via `disabled`.
       if (disabledRef.current || isTextEntry(e.target)) return;
 
       const key = e.key === ' ' ? 'space' : e.key.toLowerCase();
       const run = handlersRef.current[key];
-      if (!run) return;
+      if (!run || controlOwnsKey(e.target, key, reachedByKeyboard)) return;
       e.preventDefault();
       run(e);
     }
 
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('focusin', onFocusIn);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('focusin', onFocusIn);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, []);
 }

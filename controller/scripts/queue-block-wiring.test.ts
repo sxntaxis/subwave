@@ -16,7 +16,8 @@
 // Run: npm test -- queue-block-wiring
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
+import * as settings from '../src/settings.js';
 import { queue } from '../src/broadcast/queue.js';
 import { queueBlockSchema, QUEUE_BLOCK_MAX_TRACKS } from '../src/schemas/dj.js';
 import { formatWait, requestWaitClause, REQUEST_WAIT_NOTICE_SEC } from '../src/broadcast/queue/pure.js';
@@ -26,6 +27,10 @@ import { formatWait, requestWaitClause, REQUEST_WAIT_NOTICE_SEC } from '../src/b
 // is under test here.
 (queue as any).persist = () => {};
 (queue as any).drainToLiquidsoap = async () => {};
+
+// The running-order clock overlaps each seam by the outgoing track's cross,
+// else the station crossfade (queue/pure.ts seamStartSec).
+const CROSS = Number(settings.get()?.crossfadeDuration) || 0;
 
 function reset() {
   queue.upcoming = [];
@@ -37,6 +42,11 @@ const err = (body: unknown): string => {
   assert.equal(r.success, false, 'expected this body to be refused');
   return r.success ? '' : r.error.issues[0].message;
 };
+
+// Forecast comparisons need the same clock before and after changing a delay.
+beforeEach((t) => {
+  if ('mock' in t) t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 9, 7) });
+});
 
 // ── the schema ─────────────────────────────────────────────────────────────
 
@@ -230,8 +240,10 @@ test('the forecast counts unsent items ahead, which the drain clock does not', a
   const request = queue.upcoming[queue.upcoming.length - 1];
 
   const forecast = queue.airForecastSec(request)!;
-  // ~100s left on air plus three 200s album tracks.
-  assert.ok(forecast > 690 && forecast <= 700, `forecast was ${forecast}`);
+  // ~100s left on air plus three 200s album tracks, less one crossfade per
+  // seam (four of them): the forecast is the request's fade-start.
+  const want = 700 - 4 * CROSS;
+  assert.ok(forecast > want - 10 && forecast <= want, `forecast was ${forecast}, want ~${want}`);
   // The drain's clock sees none of them, because none has been sent.
   assert.ok(queue.remainingUntilItemAirs(request)! < 101);
 });
@@ -256,8 +268,11 @@ test('the forecast counts a bed queued ahead, which is not an upcoming entry', a
   // The bed is decided at the item's own drain, so mark it sent and bedded the
   // way drainToLiquidsoap does.
   queue.upcoming[0].sent = true;
+  queue.upcoming[0].bedded = true;
   queue.upcoming[0].bedDelaySec = 24;
-  assert.equal(queue.airForecastSec(request), bare + 24, 'the link\'s bed pushes the request back');
+  // The bed also takes the place of the crossfade into the linked track: its
+  // delay is already net of both overlaps.
+  assert.equal(queue.airForecastSec(request), bare + 24 + CROSS, 'the link\'s bed pushes the request back');
 });
 
 // The item's own bed plays immediately ahead of it, so it delays this item too.
@@ -270,13 +285,43 @@ test("the forecast counts the item's OWN bed", async () => {
   await queue.push({ track: { id: 'req', title: 'Req', duration: 200 }, requestedBy: 'alice' });
   const request = queue.upcoming[0];
   const bare = queue.airForecastSec(request)!;
+  request.bedded = true;
   request.bedDelaySec = 18;
-  assert.equal(queue.airForecastSec(request), bare + 18);
+  assert.equal(queue.airForecastSec(request), bare + 18 + CROSS);
+});
+
+test('the forecast counts pause-and-talk silence hidden ahead of a request', async () => {
+  reset();
+  queue.current = {
+    track: { id: 'onair', title: 'On air', duration: 100 },
+    startedAt: new Date().toISOString(),
+  } as any;
+  await queue.push({ track: { id: 'next', title: 'Next', duration: 200 }, requestedBy: null });
+  await queue.push({ track: { id: 'req', title: 'Req', duration: 200 }, requestedBy: 'alice' });
+  const request = queue.upcoming[1];
+  const bare = queue.airForecastSec(request)!;
+  queue.upcoming[0].sent = true;
+  queue.upcoming[0].pauseDelaySec = 34.75;
+  // The silence replaces the seam into `next`, crossfade and all.
+  assert.equal(queue.airForecastSec(request), bare + 34.75 + CROSS);
+});
+
+test("the forecast counts the item's OWN pause-and-talk delay", async () => {
+  reset();
+  queue.current = {
+    track: { id: 'onair', title: 'On air', duration: 100 },
+    startedAt: new Date().toISOString(),
+  } as any;
+  await queue.push({ track: { id: 'req', title: 'Req', duration: 200 }, requestedBy: 'alice' });
+  const request = queue.upcoming[0];
+  const bare = queue.airForecastSec(request)!;
+  request.pauseDelaySec = 19;
+  assert.equal(queue.airForecastSec(request), bare + 19 + CROSS);
 });
 
 // An UNSENT item ahead has had no bed pushed — the decision happens at ITS
 // drain — so a zero contribution is correct rather than a miss. Pinned so the
-// next person to touch bedDelayBeforeItemAirs does not "fix" the sent gate.
+// next person to touch the running-order clock does not "fix" the sent gate.
 test('an unsent item ahead contributes no bed, because it has none yet', async () => {
   reset();
   queue.current = {

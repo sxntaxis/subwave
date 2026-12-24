@@ -20,12 +20,13 @@ export const SKINS: SkinManifest[] = [
   },
 ];
 
-// Id facts remain in lib/skin.ts for settings/backward compatibility. The
-// public player no longer resolves a runtime skin because SXNTAX is the only
-// supported face.
+// SXNTAX is the only registered face, so every stored id (station setting,
+// listener override) resolves to it. The upstream skins stay on disk; adding one
+// back is one entry above. Id facts live in lib/skin.ts so the server can read
+// them without importing this registry's next/dynamic wrappers.
 export { DEFAULT_SKIN_ID };
 
-export function isKnownSkin(id: string | null | undefined): id is string {
+function isKnownSkin(id: string | null | undefined): id is string {
   return !!id && SKINS.some(s => s.id === id);
 }
 

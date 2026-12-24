@@ -1,7 +1,4 @@
 'use client';
-// Full-screen editor for the focused persona. `control`+`index` thread straight
-// down to the cards that bind real fields; `persona` stays as a read-only live
-// snapshot for display-only reads (title, share link, on-air/default pills).
 import { useState, type RefObject } from 'react';
 import type { Control } from 'react-hook-form';
 import type { Persona, PersonasFormValues, SettingsResponse, SkillCatalogEntry } from './types';
@@ -9,7 +6,7 @@ import type { AdminAuth } from '../../../lib/adminAuth';
 import { Eyebrow, Pill } from '../ui';
 import { cn } from '../../../lib/cn';
 import { personaSubmitUrl } from '../../../lib/repo';
-import { DIAL_NEUTRAL } from './constants';
+import { DIAL_NEUTRAL, type WinkfoldPack } from './constants';
 import { EditorDialog, EditorFooter } from '../../ui/editor-dialog';
 import { PersonaIdentityCard } from './PersonaIdentityCard';
 import { PersonaBehaviorCard } from './PersonaBehaviorCard';
@@ -43,7 +40,7 @@ interface PersonaEditorProps {
   // keystroke field is bound straight to `control` instead.
   onUpdate: (i: number, patch: Partial<Persona>) => void;
   onUploadAvatar: (id: string, file: File) => void;
-  onGenerateAvatar: (id: string) => void;
+  onGenerateAvatar: (id: string, pack: WinkfoldPack, seed: string) => void;
   onClearAvatar: (id: string) => void;
   onSetActive: () => void;
   onRemove: () => void;
@@ -133,8 +130,6 @@ export function PersonaEditor({
                       ? <span className="text-[var(--danger)]">fix the system-prompt library</span>
                       : 'changes apply on the next spoken line · no mixer restart'}
               </span>
-              {/* Standing state, not an action — rides the status row so the
-                  transport stays a row of verbs. */}
               {persona.id === onAirPersonaId && <Pill tone="accent" className="text-[8px]">on air</Pill>}
               {persona.id === activePersonaId && <Pill className="text-[8px]">default</Pill>}
             </>
@@ -151,7 +146,8 @@ export function PersonaEditor({
               label: 'Remove',
               tone: 'danger',
               onClick: onRemove,
-              disabled: personaCount <= 1,
+              // Deletes persist at once (#1950); never two in flight.
+              disabled: busy || personaCount <= 1,
               title: personaCount > 1 ? 'Remove this persona' : 'At least one persona is required',
             },
             {
@@ -160,8 +156,8 @@ export function PersonaEditor({
               onClick: onExportBundle,
               disabled: exporting || isNew || exportStale,
               title: isNew || exportStale
-                ? 'Save this persona first — the export is built from what the station has stored'
-                : 'Download a zip of this persona — its cloned voice sample and any jingles that name it travel with it',
+                ? 'Save first. The export is built from what the station has stored.'
+                : 'Download a zip of this persona, with its cloned voice sample and any jingles that name it',
             },
             {
               id: 'share',
@@ -197,7 +193,7 @@ export function PersonaEditor({
           uploading={uploadingId === persona.id}
           onUpdate={update}
           onPickAvatar={(file) => onUploadAvatar(persona.id, file)}
-          onGenerateAvatar={() => onGenerateAvatar(persona.id)}
+          onGenerateAvatar={(pack, seed) => onGenerateAvatar(persona.id, pack, seed)}
           onClearAvatar={() => onClearAvatar(persona.id)}
         />
 

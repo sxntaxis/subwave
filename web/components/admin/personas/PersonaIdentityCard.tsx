@@ -1,10 +1,12 @@
 'use client';
+import type { ReactNode } from 'react';
 import type { Control } from 'react-hook-form';
 import { useController } from 'react-hook-form';
 import type { Persona, PersonasFormValues } from './types';
 import type { AdminAuth } from '../../../lib/adminAuth';
-import { NAME_MAX, TAGLINE_MAX, SOUL_MAX, LANGUAGE_MAX, TAGS_MAX, TAG_MAX, TAG_RE } from './constants';
+import { NAME_MAX, TAGLINE_MAX, SOUL_MAX, MUSIC_LEAN_MAX, LANGUAGE_MAX, TAGS_MAX, TAG_MAX, TAG_RE, type WinkfoldPack } from './constants';
 import { Card } from '../ui';
+import { cn } from '../../../lib/cn';
 import { TagField } from '../TagField';
 import { Label } from '../../ui/label';
 import { TextField, TextareaField } from '@/lib/form-fields';
@@ -27,8 +29,20 @@ interface PersonaIdentityCardProps {
   tagSuggestions: string[];
   onTagDraftBlockedChange: (blocked: boolean) => void;
   onPickAvatar: (file: File) => void;
-  onGenerateAvatar: () => void;
+  onGenerateAvatar: (pack: WinkfoldPack, seed: string) => void;
   onClearAvatar: () => void;
+}
+
+/** The line under a field: what it does, and how full it is. */
+function Hint({ children, count, max, className }: { children: ReactNode; count?: number; max?: number; className?: string }) {
+  return (
+    <div className={cn('field-hint flex items-start justify-between gap-3 leading-snug', className)}>
+      <span className="max-w-[62ch] min-w-0">{children}</span>
+      {count != null && max != null ? (
+        <span className={cn('mono-num shrink-0 whitespace-nowrap', count > max && 'text-[var(--danger)]')}>{count} / {max}</span>
+      ) : null}
+    </div>
+  );
 }
 
 export function PersonaIdentityCard({
@@ -37,6 +51,7 @@ export function PersonaIdentityCard({
   onUpdate, onPickAvatar, onGenerateAvatar, onClearAvatar,
 }: PersonaIdentityCardProps) {
   const soulLen = persona.soul.trim().length;
+  const musicLeanLen = persona.musicLean.trim().length;
   const tagsCtl = useController({ control, name: `personas.${index}.tags` });
   return (
     <Card flat title="Identity">
@@ -71,10 +86,9 @@ export function PersonaIdentityCard({
                   label="On-air name"
                   maxLength={NAME_MAX}
                 />
-                <div className="field-hint">
-                  Shown in the player and injected into every prompt as <code>{'{name}'}</code>.
-                  <span className="ml-2 text-muted">{persona.name.trim().length} / {NAME_MAX}</span>
-                </div>
+                <Hint count={persona.name.trim().length} max={NAME_MAX}>
+                  Shown in the player. <code>{'{name}'}</code> in prompts.
+                </Hint>
               </div>
               <div>
                 <TextField
@@ -84,10 +98,9 @@ export function PersonaIdentityCard({
                   placeholder="e.g. late-night drift"
                   maxLength={TAGLINE_MAX}
                 />
-                <div className="field-hint">
-                  A short line shown alongside the persona. Optional.
-                  <span className="ml-2 text-muted">{persona.tagline.trim().length} / {TAGLINE_MAX}</span>
-                </div>
+                <Hint count={persona.tagline.trim().length} max={TAGLINE_MAX}>
+                  Optional. Shown beside the name.
+                </Hint>
               </div>
             </div>
           </div>
@@ -100,20 +113,28 @@ export function PersonaIdentityCard({
               placeholder="English (default)"
               maxLength={LANGUAGE_MAX}
             />
-            <div className="field-hint">
-              The DJ <em>writes</em> every on-air line in this language; leave empty for English.
-              The <em>accent</em> comes from the voice, not this field, so set a matching voice
-              in the Voice section below (e.g. a Piper <code>it_IT-*.onnx</code> in{' '}
-              <code>state/voices/</code>, or a Cloud voice). An English-only voice reads it
-              with an English accent.
-              <span className="ml-2 text-muted">{persona.language.trim().length} / {LANGUAGE_MAX}</span>
-            </div>
+            <Hint count={persona.language.trim().length} max={LANGUAGE_MAX}>
+              Every on-air line is written in this language; empty means English. The accent
+              comes from the voice, so set one that speaks it under Voice: a Piper{' '}
+              <code>it_IT-*.onnx</code> in <code>state/voices/</code>, or a cloud voice.
+            </Hint>
           </div>
 
-          {/* Filing, not personality: tags never reach a prompt, the public
-              roster or anything on air. They group this list and stop there,
-              which is why they sit below the fold of Identity rather than
-              beside Soul. */}
+          <div>
+            <TextField
+              control={control}
+              name={`personas.${index}.alsoSpeaks`}
+              label="Also speaks"
+              placeholder="e.g. Japanese"
+              maxLength={LANGUAGE_MAX}
+            />
+            <Hint count={persona.alsoSpeaks.trim().length} max={LANGUAGE_MAX}>
+              Languages mixed into the one above, comma-separated, each written in its own
+              script. The voice has to read them all. A custom DJ prompt that says
+              &ldquo;exclusively in {'{language}'}&rdquo; contradicts the mix.
+            </Hint>
+          </div>
+
           <div>
             <Label>Tags</Label>
             <TagField
@@ -127,10 +148,10 @@ export function PersonaIdentityCard({
               noun="DJ"
               onDraftBlockedChange={onTagDraftBlockedChange}
             />
-            <div className="field-hint">
-              Freeform filing for the roster — by station, by shift, by whatever
-              you group on. Up to {TAGS_MAX}. Nothing on air reads them.
-            </div>
+            <Hint>
+              For filing the roster by station, shift or however you group. Enter or a comma
+              adds one. Nothing on air reads them.
+            </Hint>
           </div>
         </div>
 
@@ -142,9 +163,28 @@ export function PersonaIdentityCard({
             rows={14}
             placeholder="e.g. warm and dry, never corny, observant, favours one good image over a list"
           />
-          <div className="field-hint">
-            One short personality sketch. Injected into the prompt as <code>{'{soul}'}</code>.
-            <span className="ml-2 text-muted">{soulLen} / {SOUL_MAX}</span>
+          <Hint count={soulLen} max={SOUL_MAX}>
+            A short personality sketch. <code>{'{soul}'}</code> in prompts.
+          </Hint>
+          <div className="mt-4">
+            <TextareaField
+              control={control}
+              name={`personas.${index}.musicLean`}
+              label="Musical leanings"
+              rows={4}
+              placeholder="e.g. favour melodic post-punk, deep soul cuts and surprising cover versions"
+              maxLength={MUSIC_LEAN_MAX}
+            />
+            <Hint count={musicLeanLen} max={MUSIC_LEAN_MAX}>
+              A private, soft tie-breaker for every picker. It never changes the voice,
+              overrides show rules or goes on air. Write only what this presenter favours:
+              anything it says to avoid is ignored, so keep exclusions in a show&apos;s filters
+              or a Library → Blocked rule.
+            </Hint>
+            <Hint className="mt-1.5">
+              With Agentic Tools, this adds a second LLM review to each pick: about 4 seconds
+              on a local 8B model in testing.
+            </Hint>
           </div>
         </div>
       </div>

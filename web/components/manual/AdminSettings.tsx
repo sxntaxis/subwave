@@ -79,7 +79,9 @@ export default function AdminSettings() {
           <li>
             <strong>Shows</strong> — a show is a reusable definition: a name, a topic, a
             persona, a mood. Paint shows onto a weekly grid hour by hour; an empty hour
-            means the station runs autonomously for that hour.
+            means the station runs autonomously for that hour. The topic is the DJ's
+            brief; listeners read the show's listener description on the schedule and
+            the On Now card, or the brief when you leave that empty.
           </li>
           <li>
             <strong>Personas</strong> — the roster of DJ identities, one to ten. Each has
@@ -111,6 +113,14 @@ export default function AdminSettings() {
             nudges the mood on the day), and <strong>Speech</strong> (pronunciation fixes
             applied to every spoken line). Edit the vocabulary and every show, festival,
             and auto-DJ pick draws from it.
+          </li>
+          <li>
+            <strong>Music source</strong> — where the music comes from. Four tabs:{' '}
+            <strong>Source</strong> (pick Navidrome, Jellyfin, Plex, a plugin or the demo
+            library, test it and switch), <strong>Source channels</strong> (each source&apos;s
+            health, counts and speed), <strong>Signal path</strong> (the station&apos;s live
+            requests to its library) and <strong>Service matrix</strong> (what each source
+            supports). See <Link href="/manual/music-sources" className="bs-link">Music sources</Link>.
           </li>
         </ul>
         <div className="bs-manual-figrow">
@@ -144,8 +154,38 @@ export default function AdminSettings() {
             location the DJ reads from.
           </li>
           <li>
-            <strong>LLM provider</strong> — which model writes the DJ's words and picks
-            tracks, plus the toggles that tune the station to that model. See{' '}
+            <strong>Library tagger</strong> — the embedding provider and mood-propagation
+            settings behind the mood tags, plus where you kick off a tagging run. It works
+            on the library your music source provides.
+          </li>
+          <li>
+            <strong>Music Selection</strong> — choose how tracks are selected (Agentic
+            Tools or Track Shortlist), and independently whether listener requests use
+            direct matching or agent assistance. Repeat rules, the track-length floor and
+            the agent deadline sit under its Advanced. Shortlist also offers Prepare targeted
+            searches: off by default, it adds one bounded model preparation per show airing
+            for explicit musical requests in the brief.
+          </li>
+          <li>
+            <strong>Skin &amp; themes</strong> — the player's default face (skin) and the
+            station-wide colour palette. Covered in{' '}
+            <Link href="/manual/themes" className="bs-link">Skins &amp; Themes</Link>.
+          </li>
+          <li>
+            <strong>Listeners</strong> — the heart button (whether it shows, whether a like
+            stars the track in Navidrome, and whether recent likes nudge what the DJ plays)
+            and station-wide scrobbling to Last.fm, ListenBrainz and Navidrome.
+          </li>
+          <li>
+            <strong>DJ Behaviour</strong> — when scheduled speech may air, how segments and
+            skills gather their facts, and the on-air cues around a show change.
+          </li>
+          <li>
+            <strong>LLM provider</strong> — where the model runs and which model writes
+            the DJ's words. Choose <strong>DJ Brain</strong> as the source to run on the
+            hosted brain: paste your key and Save, and the station asks the brain which
+            plan the key is on and wires the studio voice too on Brain Studio. Hidden on a
+            hosted station, which is already wired. See{' '}
             <Link href="/manual/llm" className="bs-link">Models &amp; Tokens</Link>.
           </li>
           <li>
@@ -155,39 +195,25 @@ export default function AdminSettings() {
             <Link href="/manual/dj" className="bs-link">How the DJ Works</Link>.
           </li>
           <li>
-            <strong>Library tagger</strong> — the embedding provider and mood-propagation
-            settings behind the mood tags, plus where you kick off a tagging run.
-          </li>
-          <li>
             <strong>Web search</strong> — the live-facts backend the skills draw on
-            (DuckDuckGo, Tavily, or a self-hosted SearXNG).
+            (DuckDuckGo, Tavily, Brave Search, Keenable, Parallel, Firecrawl, Outcrawl, SpecStream, or a self-hosted SearXNG).
           </li>
           <li>
-            <strong>Skin &amp; themes</strong> — the player's default face (skin) and the
-            station-wide colour palette. Covered in{' '}
-            <Link href="/manual/themes" className="bs-link">Skins &amp; Themes</Link>.
+            <strong>Archives &amp; Backup</strong> — record the broadcast to hourly files,
+            and export or restore the whole station's config.
           </li>
           <li>
-            <strong>Likes</strong> — the listener heart button: whether it shows, whether a
-            like stars the track in Navidrome, and whether recent likes nudge what the DJ
-            plays.
-          </li>
-          <li>
-            <strong>Scrobbling, Archives &amp; Backup</strong> — scrobble plays to Last.fm
-            / ListenBrainz, record the broadcast to hourly files, and export or restore the
-            whole station's config.
-          </li>
-          <li>
-            <strong>Danger zone</strong> — the broadcast controls that bite: crossfade
-            length, max track length, loudness levelling, the optional Opus / FLAC / AAC
-            stream mounts, and the buttons that stop the stream or restart the mixer.
+            <strong>Broadcast &amp; mixer</strong> — how the station sounds on every stream:
+            crossfade length, ducking, transitions, max track length, loudness levelling,
+            the optional Opus / FLAC / AAC stream mounts, and the buttons that stop the
+            stream or restart the mixer.
           </li>
         </ul>
         <div className="bs-callout">
           <div className="bs-eyebrow">MIX CHANGES NEED A MIXER RESTART</div>
           <p>
             Crossfade and jingle-ratio changes are read by the audio mixer only at
-            startup. The <strong>Danger zone</strong> can trigger that restart for you: the
+            startup. <strong>Broadcast &amp; mixer</strong> can trigger that restart for you: the
             stream drops for a few seconds and comes back with the new values applied.
           </p>
         </div>

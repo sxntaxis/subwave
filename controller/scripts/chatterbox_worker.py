@@ -45,6 +45,17 @@ MAX_CHUNK_CHARS = int(os.environ.get("CHATTERBOX_MAX_CHUNK_CHARS", "280"))
 # a within-segment pause, not a between-segment one.
 CHUNK_GAP_MS = int(os.environ.get("CHATTERBOX_CHUNK_GAP_MS", "160"))
 
+# --- on-air level ------------------------------------------------------------
+# Chatterbox Turbo renders around -26 LUFS, about 10 dB under Piper and Kokoro,
+# so its lines sat under the ducked music. Every clip goes through the same
+# leveller as PocketTTS (voice_level.py). The target is not PocketTTS's
+# deliberately hot one: Chatterbox runs a ~20 dB crest factor against
+# PocketTTS's ~12, and at that target its peaks would land ~8 dB into the
+# limiter. 0.135 linear (≈ -17.4 dBFS RMS, about -16 LUFS for its speech) puts
+# it beside Piper and Kokoro. CHATTERBOX_TARGET_RMS tunes it without a code
+# change; main() reads it through voice_level.target_from_env().
+TARGET_RMS = 0.135
+
 # Sentence boundary: a .!? followed by whitespace. Clause boundary (fallback for
 # a single sentence longer than the cap): comma / semicolon / colon / dash
 # followed by whitespace — where a speaker would naturally pause.
@@ -134,15 +145,187 @@ def log(msg):
     sys.stderr.flush()
 
 
+# --- A card this torch has no kernels for (#2527) ---------------------------
+# subwave-tts-heavy-cuda is built once per torch wheel: cu128 (torch 2.9.1,
+# :latest) starts at Turing, and Maxwell, Pascal and Volta cards need the
+# cu124 build. `is_available()` is True for a card the wheel has no kernels
+# for, and Chatterbox even loads onto it, because moving weights runs no
+# kernel; every synthesis then fails with "no kernel image is available" and
+# the sidecar answers 500 to each line. That is what an upgrade does to an
+# older card that used to build cu124 locally and now pulls :latest. So a
+# cuda start runs one tiny real op first, the same self-test the analyzer
+# makes (analyze_worker.py, #2280), and a card that fails it falls back to cpu
+# with a warning that names the TTS_HEAVY_CUDA_TAG to set. The station keeps
+# its voice, slower, rather than losing it.
+#
+# Compute capability → the image's architecture tag for that card. The tag
+# table in docs/internals/infrastructure.md (#aio-cuda-tags) is the one place
+# that maps a tag to a build; this only names the card's row in it.
+# scripts/check-publish-matrix.test.ts pins these names to the arch_tags of
+# subwave-tts-heavy-cuda's builds, so the warning never names an unpublished
+# tag. (analyze_worker.py carries the analyzer's copy: the two workers ship in
+# different images.)
+_ARCH_TAGS = (
+    ((5, 0), "maxwell"),
+    ((6, 0), "pascal"),
+    ((7, 0), "volta"),
+    ((7, 5), "turing"),
+    ((8, 0), "ampere"),
+    ((8, 9), "ada"),
+    ((9, 0), "hopper"),
+    ((10, 0), "blackwell"),
+)
+
+
+def cuda_arch_tag(capability):
+    """The architecture tag for a (major, minor) compute capability, or None
+    for a card older than any build supports."""
+    tag = None
+    for floor, name in _ARCH_TAGS:
+        if tuple(capability) >= floor:
+            tag = name
+    return tag
+
+
+def cuda_arch_covered(capability, arch_list):
+    """Whether the wheel's arch list can run on this card: SASS for the same
+    major at or below its minor (sm_60 runs on sm_61), or PTX at or below its
+    capability, which the driver compiles. Advisory only: the self-test
+    decides cuda or cpu, and this names a failure torch's message didn't."""
+    major, minor = capability
+    for arch in arch_list or ():
+        m = re.fullmatch(r"(sm|compute)_(\d+)(\d)[a-z]?", arch)
+        if not m:
+            continue
+        a_major, a_minor = int(m.group(2)), int(m.group(3))
+        if m.group(1) == "sm" and a_major == major and a_minor <= minor:
+            return True
+        if m.group(1) == "compute" and (a_major, a_minor) <= (major, minor):
+            return True
+    return False
+
+
+def cuda_self_test(torch):
+    """Run one tiny real op on the card. None when it works, else the
+    exception (without its traceback, whose frames would keep the tensor
+    alive). `is_available()` only says a device is visible; this says the
+    wheel has a kernel image the card can execute."""
+    x = None
+    try:
+        x = torch.ones(8, device="cuda")
+        x.mul_(2)
+        torch.cuda.synchronize()
+        if float(x.sum().item()) != 16.0:
+            raise RuntimeError("CUDA self-test returned a wrong result")
+        return None
+    except Exception as ex:  # noqa: BLE001 — any failure means "not usable"
+        x = None
+        try:
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001 — freeing is best-effort
+            pass
+        return ex.with_traceback(None)
+
+
+def _cuda_probe(torch):
+    """(name, capability, arch_list) for card 0. Every probe is guarded, so a
+    broken CUDA stack never turns the fallback into the failure. An arch list
+    torch could not report is None (unknown), never an empty list."""
+    try:
+        name = torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        name = "unknown GPU"
+    try:
+        cap = tuple(torch.cuda.get_device_capability(0))
+    except Exception:  # noqa: BLE001
+        cap = None
+    try:
+        arch_list = list(torch.cuda.get_arch_list())
+    except Exception:  # noqa: BLE001
+        arch_list = None
+    return name, cap, arch_list
+
+
+def _self_test_warning(torch, error):
+    """The warning for a card torch can see but cannot run an op on: what
+    the card is, what this torch was built for, and what to do."""
+    name, cap, arch_list = _cuda_probe(torch)
+    version = getattr(torch, "__version__", "unknown")
+    sm = f"sm_{cap[0]}{cap[1]}" if cap else "an unknown capability"
+    msg = str(error).lower()
+    no_kernel = "no kernel image" in msg or (
+        cap is not None and arch_list is not None and not cuda_arch_covered(cap, arch_list)
+    )
+    if no_kernel:
+        tag = cuda_arch_tag(cap) if cap else None
+        if tag:
+            advice = (
+                f"this image's torch has no kernels for {sm}. Set TTS_HEAVY_CUDA_TAG={tag} "
+                "in .env, the build for this card, and pull again (docs/gpu-tts.md)"
+            )
+        else:
+            advice = f"no published CUDA build of the sidecar supports {sm}"
+        return (
+            f"CUDA requested, but torch {version} cannot run on the {name} ({sm}; "
+            f"built for {arch_list or 'an unknown arch list'}): {advice} — falling back to cpu"
+        )
+    if "out of memory" in msg or type(error).__name__ == "OutOfMemoryError":
+        advice = (
+            "the card had no free memory (another process holds it, such as a local "
+            "LLM or the analyzer); the next worker start tries the GPU again"
+        )
+    else:
+        advice = "check the NVIDIA driver supports this image's CUDA runtime"
+    return (
+        f"CUDA requested, but the {name} ({sm}) failed a test op under torch {version}: "
+        f"{type(error).__name__}: {error}. {advice} — falling back to cpu"
+    )
+
+
+def resolve_device(requested, torch):
+    """The device the model loads on, and the warning to log when CUDA was
+    asked for but cannot be used (None otherwise). Either way it falls back
+    to cpu.
+
+    The cuda failures have different fixes, so they get different messages
+    (#2527). A CPU-only torch build (`torch.version.cuda is None`, e.g.
+    `2.6.0+cpu` from the published CPU image) cannot see a GPU however the
+    container is set up: the fix is a CUDA image. A CUDA build that sees no
+    device points at the host instead: driver, container runtime, or the
+    device reservation. A card it sees but cannot run an op on is named with
+    the TTS_HEAVY_CUDA_TAG for its build. Takes `torch` as an argument so it
+    can be tested without torch installed."""
+    if requested != "cuda":
+        return requested, None
+    if torch.cuda.is_available():
+        failed = cuda_self_test(torch)
+        if failed is None:
+            return "cuda", None
+        return "cpu", _self_test_warning(torch, failed)
+    version = getattr(torch, "__version__", "unknown")
+    if getattr(torch.version, "cuda", None) is None:
+        return "cpu", (
+            f"CUDA requested, but this build has CPU-only torch ({version}) — "
+            "falling back to cpu. Use a CUDA build of torch: see docs/gpu-tts.md"
+        )
+    return "cpu", (
+        f"CUDA requested, but torch {version} sees no GPU (check the NVIDIA "
+        "driver, the container runtime and the GPU device reservation) — "
+        "falling back to cpu"
+    )
+
+
 def main():
     try:
         import numpy as np
         import torch
         import soundfile as sf
         from chatterbox.tts_turbo import ChatterboxTurboTTS
+        from voice_level import level, target_from_env
     except Exception as e:
         emit({"id": None, "ok": False, "fatal": True, "error": f"import failed: {e}"})
         sys.exit(1)
+    target_rms = target_from_env("CHATTERBOX_TARGET_RMS", TARGET_RMS, log)
 
     # --- torch >= 2.9 float64 guard (RTX 50-series / Blackwell) ----------------
     # The CUDA build for newer cards (sm_120) runs chatterbox-tts — which is
@@ -177,10 +360,9 @@ def main():
     except Exception as e:
         log(f"librosa float32 guard not applied: {e}")
 
-    device = DEVICE
-    if device == "cuda" and not torch.cuda.is_available():
-        log("CUDA requested but unavailable — falling back to cpu")
-        device = "cpu"
+    device, warning = resolve_device(DEVICE, torch)
+    if warning:
+        log(warning)
 
     log(f"loading ChatterboxTurboTTS on device={device}")
     try:
@@ -265,6 +447,9 @@ def main():
             # GPU build. soundfile is already present (librosa depends on it) and
             # writes the same WAV.
             samples = np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+            # Levelled as one clip, after the stitch, so every chunk of a line
+            # takes the same gain.
+            samples = level(samples, target_rms)
             sf.write(out, samples, sample_rate)
 
             duration = float(samples.shape[0]) / float(sample_rate)

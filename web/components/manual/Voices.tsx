@@ -38,9 +38,12 @@ export default function Voices() {
           </li>
           <li>
             <strong>PocketTTS</strong> is a small, multilingual model from kyutai-labs that
-            runs about six times faster than real time on CPU, with built-in voices in
-            English, French, German, Italian, Spanish and Portuguese. It sits between Piper
-            (fast, robotic) and Chatterbox (heavy, expressive), in the same{' '}
+            runs about six times faster than real time on CPU, with 27 built-in voice
+            presets across English, French, German, Italian, Spanish, Portuguese and Dutch.
+            Any of them can speak any of those languages, in its own accent: the language
+            set on the DJ decides which one is spoken, and English is used when that is blank
+            or not on the list. No built-in voice needs a Hugging Face token. It sits between Piper (fast, robotic)
+            and Chatterbox (heavy, expressive), in the same{' '}
             <code className="bs-code-inline">tts-heavy</code> sidecar.
           </li>
           <li>
@@ -106,7 +109,11 @@ docker compose up -d`}</CodeBlock>
           their built-in default voice. PocketTTS also exposes a curated set of built-in
           voice ids (<code className="bs-code-inline">alba</code>,{' '}
           <code className="bs-code-inline">anna</code>,{' '}
-          <code className="bs-code-inline">charles</code>, …) alongside any cloned voices.
+          <code className="bs-code-inline">azelma</code>,{' '}
+          <code className="bs-code-inline">charles</code>,{' '}
+          <code className="bs-code-inline">daan</code>,{' '}
+          <code className="bs-code-inline">estelle</code>, and more) alongside any cloned
+          voices.
           Until the sidecar is started, selecting either engine silently falls back to
           Piper.
         </p>
@@ -191,6 +198,29 @@ def speak():
           <code className="bs-code-inline">X-TTS-Fell-Back-Reason</code>) and SUB/WAVE logs
           the substitution instead of leaving you to guess why the voice changed.
         </p>
+        <p>
+          <strong>Speech rate stays local.</strong> Remote supports the station and
+          persona speed controls without changing that two-field request. For
+          persona-voiced speech on air, SUB/WAVE composes the engine rate, the
+          persona&apos;s delivery rate, and the current daypart or show pacing, then
+          applies the result with ffmpeg&apos;s pitch-preserving{' '}
+          <code className="bs-code-inline">atempo</code> filter. Global voice kinds
+          such as jingles use the engine rate alone.
+        </p>
+        <p>
+          Previews are deliberately stable: the station preview auditions the engine
+          rate alone, while a persona preview combines the saved engine and persona
+          rates. Current programme pacing is added only when speech airs. A final rate
+          of exactly <code className="bs-code-inline">1.00×</code> preserves the server
+          bytes unchanged; if ffmpeg is unavailable or conversion fails, SUB/WAVE logs
+          a warning and uses the original audio at 1× instead of changing voice.
+        </p>
+        <p className="text-muted">
+          After an upgrade, automatic programme pacing and previously stored Remote
+          speed values can become audible even when both visible sliders are still at
+          <code className="bs-code-inline">1.00×</code>. No migration or server-side
+          rate support is required.
+        </p>
       </section>
 
       <section className="bs-section">
@@ -235,20 +265,31 @@ def speak():
 
         <p>
           <strong>The native route: GPU-enable the bundled sidecar.</strong>{' '}
-          The shipped <code className="bs-code-inline">tts-heavy</code> image installs
+          The default <code className="bs-code-inline">tts-heavy</code> image installs
           CPU-only PyTorch wheels, so setting{' '}
-          <code className="bs-code-inline">TTS_HEAVY_DEVICE=cuda</code> on its own silently
-          falls back to CPU. To drive the card natively (and keep reference-WAV cloning),
-          point the <code className="bs-code-inline">CHATTERBOX_TORCH_INDEX_URL</code> build
-          arg at a CUDA wheel index and bring the sidecar up with the{' '}
-          <code className="bs-code-inline">docker-compose.tts-heavy-gpu.yml</code> overlay,
-          which carries the GPU reservation for you. No Dockerfile editing, just a local
-          build on a host with the NVIDIA Container Toolkit.
+          <code className="bs-code-inline">TTS_HEAVY_DEVICE=cuda</code> on its own falls back
+          to CPU, and the sidecar log says the image is the reason (
+          <code className="bs-code-inline">this build has CPU-only torch</code>). To drive the
+          card natively (and keep reference-WAV cloning), bring the sidecar up with the{' '}
+          <code className="bs-code-inline">docker-compose.tts-heavy-gpu.yml</code> overlay. It
+          swaps in the published{' '}
+          <code className="bs-code-inline">subwave-tts-heavy-cuda</code> image and carries the
+          GPU reservation for you. No rebuild, just a host with the NVIDIA Container Toolkit.
+        </p>
+        <p>
+          <strong>Older cards need their own build.</strong> The default build starts at the
+          RTX 20-series. A GTX 10-series or older card, or a Volta card, needs{' '}
+          <code className="bs-code-inline">TTS_HEAVY_CUDA_TAG=pascal</code> (or{' '}
+          <code className="bs-code-inline">maxwell</code>, or{' '}
+          <code className="bs-code-inline">volta</code>) in <code className="bs-code-inline">.env</code>,
+          including on an install that used to build the sidecar locally. Without it the voice
+          falls back to CPU, and the sidecar log names the card and the tag to set (
+          <code className="bs-code-inline">cannot run on the …</code>).
         </p>
         <p className="text-muted">
           The full step-by-step for both routes lives in{' '}
           <code className="bs-code-inline">docs/gpu-tts.md</code> in the repo, including the
-          exact build args and the compose GPU reservation. The DJ itself is unchanged
+          tag for each card and a local-build fallback. The DJ itself is unchanged
           either way; this only swaps where the Chatterbox voice is rendered. For the model
           that <em>writes</em> the show rather than speaks it, see{' '}
           <Link href="/manual/llm">Models &amp; Tokens</Link>.

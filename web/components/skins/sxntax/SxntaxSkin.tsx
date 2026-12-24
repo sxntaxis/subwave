@@ -728,7 +728,7 @@ export default function SxntaxSkin({ contained }: SkinProps) {
   const client = useStationClient();
   const {
     nowPlaying, context, dj, activeShow, listeners, state, session, stream, streamOnline,
-    trackStartedAt, trackPausedAt, timezone, locale,
+    trackStartedAt, trackPausedAt, timezone, locale, leadMs,
   } = usePlayerFeed();
   const {
     audioRef, tunedIn, volume, muted, offline, signal,
@@ -770,9 +770,9 @@ export default function SxntaxSkin({ contained }: SkinProps) {
     state,
     nowPlaying,
     messages: session.messages,
-    leadMs: Math.min(60, Math.max(0, stream?.bufferSeconds ?? 0)) * 1000,
+    leadMs,
     nowMs: clock?.getTime() ?? Date.now(),
-  }), [state, nowPlaying, session.messages, stream?.bufferSeconds, clock]);
+  }), [state, nowPlaying, session.messages, leadMs, clock]);
   const upNext = air.next;
 
   const like = useTrackLike();
@@ -2044,7 +2044,7 @@ export default function SxntaxSkin({ contained }: SkinProps) {
           <section ref={requestSectionRef} className={styles.requestSection} aria-label="Request a song">
             <div className={styles.sectionHeader}>
               <SectionTag>DEAR DJ</SectionTag>
-              {slip.ack && (
+              {slip.ack && !slip.closed && (
                 <button type="button" className={styles.textAction} onClick={slip.reset}>
                   NEW REQUEST
                 </button>

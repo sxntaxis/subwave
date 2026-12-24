@@ -1,6 +1,7 @@
 // Admin-gated GET /debug — everything-at-a-glance for the debug UI.
 import express from 'express';
-import { readFile, readdir } from 'node:fs/promises';
+import { readPlaybackFailures } from '../observability/playback-failures.js';
+import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { config } from '../config.js';
 import * as dj from '../llm/dj.js';
@@ -11,6 +12,9 @@ import {
   LLM_DEBUG_LOG,
   LLM_DEBUG_MAX,
   agentDoneRetryCount,
+  generationHealthSnapshot,
+  failoverRoutingSnapshot,
+  holdsSnapshot,
   llmCallExportFormat,
   llmCallExportFilename,
   serializeLlmCalls,
@@ -22,6 +26,7 @@ import * as library from '../music/library.js';
 import * as subsonicLog from '../music/subsonic-log.js';
 import { getFullContext } from '../context.js';
 import * as settings from '../settings.js';
+import { withSteer } from '../music/steer.js';
 import { queue } from '../broadcast/queue.js';
 import * as session from '../broadcast/session.js';
 import { budgetStatus } from '../broadcast/dj-budget.js';
@@ -34,11 +39,160 @@ import { handoverStatus } from '../broadcast/handover-policy.js';
 import * as requestLog from '../broadcast/request-log.js';
 import { getStationTimezone } from '../time.js';
 import { publicOrigin } from './public.js';
+import { advertisedMounts, capStreamBitrates } from '../setup/hosted.js';
 import { requireAdmin } from '../middleware/auth.js';
 import { BadStatePathError, listStateDir } from '../util/state-tree.js';
+import { buildPickerTools, PICKER_TOOLS } from '../llm/tools.js';
+import { livePickerScope, selectionContextForPick, shouldExplore, runActive } from '../broadcast/dj-agent.js';
+import { nearestId } from '../llm/sdk.js';
+import { pickerAgent } from '../broadcast/dj-agent/agents.js';
+import { buildShortlist } from '../music/shortlist.js';
+import { prepareShortlistSearches } from '../broadcast/shortlist-search-preparation.js';
+import { predecessorContext } from '../broadcast/dj-agent/pick-context.js';
+import { djPick } from '../broadcast/dj-agent/shortlist-pick.js';
+import { SHORTLIST_PASSES_DEFAULT } from '../schemas/settings.js';
+import { icecastDebugSnapshot, type IcecastSource, type IcecastStats } from './debug-icecast.js';
+import { createSessionArchiveReader } from '../util/session-archives.js';
+import { fetchWithTimeout } from '../util/fetch-timeout.js';
+import { sessionArchivePageQuery } from '../schemas/session-archives.js';
 
 export const router = express.Router();
 
+// ---------------------------------------------------------------------------
+// Discovery bench — maintainer-only (SUBWAVE_DISCOVERY_BENCH), never queues
+// a track or changes live pick/run state. The listing and per-tool routes run the
+// exact picker-tool registry with no model call. /compare is different: it
+// runs BOTH configured routes for real, so its calls spend tokens, count
+// against the daily budget and feed the context-window stats. Opt-in search
+// preparation uses the live airing cache; comparisons never record offers.
+// ---------------------------------------------------------------------------
+const REQUEST_ONLY_PICKER_TOOL = 'identifyRequestedTrack';
+const DISCOVERY_BENCH_ENABLED = /^(1|true|yes|on)$/i.test(process.env.SUBWAVE_DISCOVERY_BENCH || '');
+
+function discoveryBenchDisabled(res: express.Response): boolean {
+  if (DISCOVERY_BENCH_ENABLED) return false;
+  res.status(404).json({ error: 'not found' });
+  return true;
+}
+
+async function discoveryBench() {
+  const { scope } = await livePickerScope(queue, { context: await getFullContext() });
+  const { tools } = buildPickerTools(scope);
+  return { scope, tools };
+}
+
+router.get('/debug/discovery', requireAdmin, async (_req, res) => {
+  if (discoveryBenchDisabled(res)) return;
+  try {
+    const { tools } = await discoveryBench();
+    const current = queue.current?.track ?? null;
+    res.json({
+      current: current ? { id: current.id, title: current.title, artist: current.artist, genre: current.genre } : null,
+      tools: PICKER_TOOLS
+        .filter((entry) => entry.name !== REQUEST_ONLY_PICKER_TOOL)
+        .map((entry) => ({
+          name: entry.name,
+          available: !!tools[entry.name],
+          description: (tools[entry.name] as any)?.description ?? null,
+        })),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || String(err) });
+  }
+});
+
+router.post('/debug/discovery/tool/:tool', requireAdmin, async (req, res) => {
+  if (discoveryBenchDisabled(res)) return;
+  try {
+    const name = String(req.params.tool || '');
+    if (name === REQUEST_ONLY_PICKER_TOOL || !PICKER_TOOLS.some((entry) => entry.name === name)) {
+      return res.status(404).json({ error: 'unknown next-track discovery tool' });
+    }
+    const { tools } = await discoveryBench();
+    const tool: any = tools[name];
+    if (!tool) return res.status(409).json({ error: `${name} is unavailable for the current picker scope` });
+    const args = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const parsed = tool.inputSchema?.safeParse?.(args);
+    if (parsed && !parsed.success) return res.status(400).json({ error: parsed.error.issues?.[0]?.message || 'invalid tool input' });
+    const started = performance.now();
+    const result = await tool.execute(parsed?.data ?? args, { toolCallId: `discovery-bench:${name}`, messages: [], abortSignal: AbortSignal.timeout(10_000) });
+    res.json({ name, elapsedMs: Math.round(performance.now() - started), result });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || String(err) });
+  }
+});
+
+// Deliberately non-airing: it runs each configured route against the same live
+// scope, but never hands either result to the queue or fallback machinery.
+router.post('/debug/discovery/compare', requireAdmin, async (_req, res) => {
+  if (discoveryBenchDisabled(res)) return;
+  try {
+    const { scope, activeShow, playlistTracks, episodeSource, context: pickContext } = await livePickerScope(queue, { context: await getFullContext() });
+    const current = queue.current?.track ?? null;
+    const agentStarted = performance.now();
+    // The live pick's messages, steer included, so the dry run sees what a pick would.
+    const agent = await pickerAgent.run({ messages: withSteer(session.pickWindowMessages(), settings.activeSteer()?.prompt), scope });
+    const agentElapsedMs = Math.round(performance.now() - agentStarted);
+    const shortlistStarted = performance.now();
+    const explore = shouldExplore({ inRun: runActive(), audioWaypoint: scope.audioWaypoint, strictPlaylist: activeShow?.playlistStrict });
+    const searches = await prepareShortlistSearches({ activeShow, context: pickContext, episodeSource });
+    const shortlist = await buildShortlist({
+      scope,
+      currentTrackId: current?.id ?? null,
+      currentArtist: current?.artist ?? null,
+      discoveryPasses: settings.get().llm?.shortlistPasses ?? SHORTLIST_PASSES_DEFAULT,
+      moods: activeShow?.moods,
+      energies: activeShow?.energies,
+      genres: activeShow?.genres ?? scope.genreLock,
+      eras: activeShow?.eras,
+      dominantMood: pickContext?.dominantMood,
+      searches, explore,
+      transitionTarget: current ? library.bpmKeyFor(current) : null,
+    });
+    const shortlistSelection = shortlist.candidates.length
+      ? await djPick({
+        candidates: shortlist.candidates,
+        playlistResolved: !!playlistTracks?.length,
+        context: selectionContextForPick(queue, pickContext, {
+          scope, pickAnchor: current, predecessor: predecessorContext(current),
+          audioWaypoint: scope.audioWaypoint, explore,
+          showGenres: activeShow?.genres ?? scope.genreLock,
+        }),
+      })
+      : null;
+    // The live route repairs a near-miss id before judging the pick (#939).
+    const shortlistSelectedId = shortlistSelection
+      ? (shortlist.candidates.some((track) => track.id === shortlistSelection.id)
+        ? shortlistSelection.id
+        : nearestId(shortlistSelection.id, shortlist.candidates.map((track) => track.id)))
+      : null;
+    const compact = (track: any) => track?.id
+      ? { id: track.id, title: String(track.title || ''), artist: String(track.artist || '') }
+      : null;
+    res.json({
+      current: compact(current),
+      agentic: {
+        discoveryRounds: settings.get().llm?.discoverySteps ?? 0,
+        elapsedMs: agentElapsedMs,
+        selected: compact(agent.extras.seen.get(agent.object?.id)),
+        sources: agent.toolCalls.map((call: any, index: number) => ({ round: call.round ?? index + 1, source: call.name || 'unknown' })),
+      },
+      shortlist: {
+        passes: settings.get().llm?.shortlistPasses ?? SHORTLIST_PASSES_DEFAULT,
+        elapsedMs: Math.round(performance.now() - shortlistStarted),
+        selected: compact(shortlistSelectedId && shortlist.candidates.find((track) => track.id === shortlistSelectedId)),
+        sources: shortlist.sourceRuns.map((run, index) => ({ pass: index + 1, family: run.family, source: run.source, returned: run.returned, accepted: run.accepted })),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || String(err) });
+  }
+});
+
+// GET /requests — recent listener requests and exactly how the AI DJ resolved
+// each (intent breakdown, which path handled it, the picked track, the spoken
+// ack + full intro script, timing). Durable across restarts via request-log's
+// on-disk JSONL. Feeds the dashboard's Requests card.
 // Recent listener requests and how the DJ resolved each. Durable across
 // restarts via request-log's on-disk JSONL.
 router.get('/requests', requireAdmin, (req, res) => {
@@ -73,6 +227,18 @@ router.get('/debug', requireAdmin, async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
   }
+});
+
+// The booth log on its own, for operator clients (the MCP station-state tool)
+// that want the newest lines without the whole /debug snapshot. GET /state
+// carried these 50 lines until it became a public projection; this is the
+// admin-gated home for the same slice.
+router.get('/debug/dj-log', requireAdmin, (req, res) => {
+  res.json({
+    djLog: queue.djLog.slice(0, 50),
+    djLogCount: queue.djLog.length,
+    timezone: getStationTimezone(),
+  });
 });
 
 async function buildDebugSnapshot(req: express.Request): Promise<any> {
@@ -115,30 +281,27 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
 
   // Capture the full source array so the per-mount block below reuses it
   // (one status-json fetch, not two).
-  let icecastSources: any[] = [];
+  let icecastSources: IcecastSource[] = [];
   try {
-    const r = await fetch(config.icecast.statusUrl);
-    const ic: any = (await r.json() as any).icestats;
-    icecastSources = Array.isArray(ic.source) ? ic.source : ic.source ? [ic.source] : [];
-    const src = icecastSources[0];
-    out.icecast = src ? {
-      title: src.title,
-      bitrate: src.bitrate,
-      listeners: src.listeners,
-      listener_peak: src.listener_peak,
-      mount: src.listenurl,
-      stream_start: src.stream_start_iso8601,
-      server_start: ic.server_start_iso8601,
-    } : { error: 'no source connected' };
+    const r = await fetchWithTimeout(config.icecast.statusUrl, { timeoutMs: 3000, bodyDeadline: true });
+    const ic = (await r.json() as { icestats: IcecastStats }).icestats;
+    const snapshot = icecastDebugSnapshot(ic);
+    icecastSources = snapshot.sources;
+    out.icecast = snapshot.status;
   } catch (err) {
     out.icecast = { error: err.message };
   }
 
   // Per-mount config vs live Icecast status. `configured` is operator intent
   // (mp3 is the mandatory floor), `live` is whether Icecast has a source on it;
-  // configured-but-not-live means the encoder didn't connect.
+  // configured-but-not-live means the encoder didn't connect. Both read the
+  // saved settings through a hosted station's ceiling (setup/hosted.ts), the
+  // values the mixer files get, so a mount the ceiling switched off is not
+  // "configured" and a capped bitrate is the one shown.
   {
-    const st = settingsSnapshot?.stream || {};
+    const saved = settingsSnapshot?.stream || {};
+    const st = capStreamBitrates({ ...saved });
+    const mounts = advertisedMounts(saved);
     const origin = publicOrigin(req);
     const audioParam = (src: any, key: 'samplerate' | 'channels'): number | null => {
       const direct = Number(src?.[key]);
@@ -172,9 +335,9 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
     };
     const list = [
       mountEntry('/stream.mp3', 'MP3', true, st.bitrate ?? 192),
-      mountEntry('/stream.opus', 'Opus', st.opusEnabled === true, st.opusBitrate ?? 96),
-      mountEntry('/stream.flac', 'FLAC', st.flacEnabled === true, null),
-      mountEntry('/stream.aac', 'AAC-LC', st.aacEnabled === true, st.aacBitrate ?? 192),
+      mountEntry('/stream.opus', 'Opus', mounts.opusEnabled, st.opusBitrate ?? 96),
+      mountEntry('/stream.flac', 'FLAC', mounts.flacEnabled, null),
+      mountEntry('/stream.aac', 'AAC-LC', mounts.aacEnabled, st.aacBitrate ?? 192),
     ];
     out.mounts = {
       list,
@@ -201,8 +364,15 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
   // No state-dir listing here on purpose: it is browsed lazily, one directory
   // per expand, via GET /debug/state-tree below.
   out.llm = {
+    generation: generationHealthSnapshot(),
     provider: llmProvider.providerName(),
     activeModel: llmProvider.activeModelLabel(),
+    // While calls go to the backup instead of the primary (any failover,
+    // sticky or one-off): which backup, why, since when. Null = normal routing.
+    routedToBackup: (() => { try { return failoverRoutingSnapshot(); } catch { return null; } })(),
+    // Targets paused after a refusal (cap, key) or repeated failures, and
+    // when each is tried again. [] = every target is being called.
+    llmHolds: holdsSnapshot(),
     ollamaUrl: llmProvider.activeOllamaUrl(),
     // Today's usage vs the cap; enabled:false when no cap is set.
     budget: (() => { try { return budgetStatus(); } catch (err: any) { return { error: err.message }; } })(),
@@ -233,15 +403,10 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
         return jingleRotateStatus(settings.get(), queue.rotateJingleTracksSince(), onDisk);
       } catch (err: any) { return { error: err.message }; }
     })(),
-    // Show handover timing + ordering (settings.handover, #1576). `offsetMinutes`
-    // is how far before a show boundary the sign-off airs and `closingTrack` is
-    // the fixed rule that keeps the incoming host one track behind it — but the
-    // config alone cannot tell "waiting" from "missing", which is the question
-    // this row exists for. `wait` is the LIVE debt: null when no sign-off is
-    // outstanding (so an absent greeting is missing), and the two counters
-    // against those thresholds when one is (so it is waiting, and for what).
+    // Programme-outro timing. Persona handoffs themselves are armed from the
+    // final outgoing track and expose their live state through the session.
     handover: (() => {
-      try { return { ...handoverStatus(), wait: queue.handoverWait() }; }
+      try { return handoverStatus(); }
       catch (err: any) { return { error: err.message }; }
     })(),
     // Since-boot count of the strategy layer's "stopped without calling done"
@@ -288,6 +453,7 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
 
   try {
     out.session = session.getSession();
+    out.boundaryHandoff = session.boundaryHandoffStatus();
   } catch (err) {
     out.session = { error: err.message };
   }
@@ -308,27 +474,14 @@ async function buildDebugSnapshot(req: express.Request): Promise<any> {
 }
 
 // Archived sessions in state/sessions/, newest first; the live one is in /debug.
+const readSessionArchives = createSessionArchiveReader(config.session.dir);
 router.get('/sessions', requireAdmin, async (req, res) => {
+  const page = sessionArchivePageQuery.safeParse(req.query);
+  if (!page.success) return res.status(400).json({ error: 'invalid session pagination' });
   try {
-    let names: string[] = [];
-    try {
-      names = (await readdir(config.session.dir)).filter((n: string) => n.endsWith('.json'));
-    } catch { names = []; }
-    const entries: any[] = await Promise.all(names.map(async (name: string) => {
-      try {
-        const s = JSON.parse(await readFile(`${config.session.dir}/${name}`, 'utf8'));
-        return {
-          id: s.id, kind: s.kind, key: s.key,
-          startedAt: s.startedAt, endedAt: s.endedAt,
-          show: s.show?.name || null,
-          persona: s.persona?.name || null,
-          turns: Array.isArray(s.messages) ? s.messages.length : 0,
-        };
-      } catch { return null; }
-    }));
-    res.json({
-      sessions: entries.filter(Boolean).sort((a: any, b: any) => (b.startedAt || '').localeCompare(a.startedAt || '')),
-    });
+    const sessions = await readSessionArchives();
+    const { limit, offset } = page.data;
+    res.json({ sessions: sessions.slice(offset, limit === undefined ? undefined : offset + limit) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -380,3 +533,25 @@ router.post('/debug/subsonic/reset', requireAdmin, (req, res) => {
   subsonicLog.reset();
   res.json({ ok: true });
 });
+
+// Explicit historical scans, deliberately separate from the fast /debug poll.
+for (const exportRows of [false, true]) {
+  router.get(`/debug/playback-failures${exportRows ? '/export' : ''}`,
+    (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); },
+    requireAdmin, async (_req, res) => {
+      try {
+        const history = await readPlaybackFailures({ stationDir: config.stateDir });
+        if (!exportRows) { res.json(history); return; }
+        res.setHeader('Content-Type', 'application/x-ndjson');
+        res.setHeader('Content-Disposition', `attachment; filename="subwave-playback-failures-${new Date().toISOString().replace(/[:.]/g, '-')}.ndjson"`);
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-History-Retention-Days, X-History-Limit, X-History-Truncated, X-History-Warnings');
+        res.setHeader('X-History-Retention-Days', String(history.retentionDays));
+        res.setHeader('X-History-Limit', '1000');
+        res.setHeader('X-History-Truncated', String(history.truncated));
+        res.setHeader('X-History-Warnings', String(history.warnings.length));
+        res.send(history.failures.map(row => JSON.stringify(row) + '\n').join(''));
+      } catch {
+        res.status(500).json({ error: 'Failure history could not be read.' });
+      }
+    });
+}

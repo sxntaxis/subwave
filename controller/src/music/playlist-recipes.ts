@@ -1,15 +1,9 @@
-// Persistent store of "recipes" behind sync-enabled playlists. A saved playlist
-// stays a plain Navidrome playlist (the track store); this side-file remembers
-// the vibe/seed/knob recipe that built it, so the sync engine can re-resolve it
-// and append newly-matching library songs. See
-//
-// Small, single-purpose: load / persist (atomic) + get / list / upsert / remove.
-// A missing file is an empty store; a corrupt file degrades to empty (never
-// throws into a caller — a bad side-file must not break playlist saves).
+// Persist sync recipes separately from the music server's playlists. Missing or corrupt recipe files
+// read as empty so playlist saves continue.
 
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { config } from '../config.js';
-import { normalizeRecipeRow } from '../schemas/playlist.js';
+import { PLAYLIST_SYNC_HISTORY_MAX, normalizeRecipeRow } from '../schemas/playlist.js';
 import type { Knobs, Sources } from './playlist-gen.js';
 
 export interface StoredRecipe {
@@ -28,6 +22,9 @@ export interface PlaylistRecipeEntry {
   createdAt: string;            // ISO
   lastSyncedAt: string | null;  // ISO; null until the first sync
   lastResult: { added: number; at: string } | null;
+  // Past syncs, newest first, at most PLAYLIST_SYNC_HISTORY_MAX. Absent on a
+  // row built before the history existed.
+  history?: Array<{ added: number; at: string }>;
 }
 
 interface RecipeStore {
@@ -107,6 +104,7 @@ export function upsert(input: {
     createdAt: existing?.createdAt ?? now,
     lastSyncedAt: existing?.lastSyncedAt ?? null,
     lastResult: existing?.lastResult ?? null,
+    history: existing?.history ?? [],
   };
   store.recipes = [...store.recipes.filter((r) => r.playlistId !== input.playlistId), entry];
   persist(store);
@@ -121,6 +119,50 @@ export function recordSync(playlistId: string, added: number): void {
   const now = new Date().toISOString();
   entry.lastSyncedAt = now;
   entry.lastResult = { added, at: now };
+  entry.history = [{ added, at: now }, ...(entry.history ?? [])].slice(0, PLAYLIST_SYNC_HISTORY_MAX);
+  persist(store);
+}
+
+// Rewrite ids after a Navidrome ID rotation (music/id-rotation.ts). Runs
+// through this module (not a raw file rewrite) so the forever-cache and the
+// file stay consistent. Playlist keys go through the caller's playlist mapper;
+// seed track ids move via the adoption-confirmed map only — an unmapped seed
+// stays put, the pool builder already tolerates dead seeds.
+export function remapIds(
+  trackMap: ReadonlyMap<string, string>,
+  mapPlaylistId: (id: string) => string,
+): number {
+  const store = read();
+  let changed = 0;
+  for (const entry of store.recipes) {
+    const nextId = mapPlaylistId(entry.playlistId);
+    if (nextId !== entry.playlistId) {
+      entry.playlistId = nextId;
+      changed++;
+    }
+    const seeds = entry.recipe?.seedTrackIds;
+    if (Array.isArray(seeds)) {
+      for (let i = 0; i < seeds.length; i++) {
+        const next = trackMap.get(seeds[i]);
+        if (next && next !== seeds[i]) {
+          seeds[i] = next;
+          changed++;
+        }
+      }
+    }
+  }
+  // A failed persist leaves the cache changed; replay must still flush it.
+  persist(store);
+  return changed;
+}
+
+// A rename in Navidrome follows to the recipe, whose name is what the sync log
+// calls the playlist.
+export function rename(playlistId: string, name: string): void {
+  const store = read();
+  const entry = store.recipes.find((r) => r.playlistId === playlistId);
+  if (!entry || entry.name === name) return;
+  entry.name = name;
   persist(store);
 }
 

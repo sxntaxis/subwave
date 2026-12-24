@@ -1,4 +1,3 @@
-// Shared types for the personas editor (/admin/personas).
 
 import type { EngineAvailability } from '../tts/engineMeta';
 export type { EngineAvailability };
@@ -9,9 +8,19 @@ export interface PersonaTts {
   voice: string;
   // −12..+12, 0 = no change. Stacks on the per-engine gain (settings.ts:clampTtsGain).
   gainDb: number;
-  // 0.5..2.0×, 1.0 = no change. Composes with the per-engine speed + daypart
-  // energy; Piper/Kokoro/cloud only (settings.ts:clampTtsSpeed).
+  // 0.5..2.0×, 1.0 = no change. Composes with the per-engine speed and, on
+  // air, programme pacing; Piper/Kokoro/Cloud/Remote only.
   speed: number;
+}
+
+// The persona's own rescue voice (#2029): what its lines take when its own
+// engine fails, tried before the station Fallback voice. Engine + voice only —
+// no level trims, credentials stay station-wide. Mirrors the controller's
+// PersonaFallbackVoice (schemas/persona.ts).
+export interface PersonaFallbackVoice {
+  engine: string;
+  cloudProvider: string;
+  voice: string;
 }
 
 export interface Persona {
@@ -20,6 +29,8 @@ export interface Persona {
   tagline: string;
   frequency: string;
   scriptLength: string;
+  identMode: 'improvise' | 'verbatim';
+  identLines: string[];
   // Back-announces, teases what's next and runs callbacks across the session.
   djMode: boolean;
   // 'announce' limits the link to exactly "This is <artist>." / "Next up,
@@ -30,13 +41,20 @@ export interface Persona {
   localColour: number;
   warmth: number;
   soul: string;
+  musicLean: string;
   // Free-text on-air language ("Turkish", "Türkçe"). Empty = English (no
   // directive injected server-side).
   language: string;
+  voiceStyle?: string;
+  // Comma-separated languages a multilingual DJ mixes into `language`
+  // ("Japanese"). Empty = a one-language persona.
+  alsoSpeaks: string;
   // Basename like `p_abc123.png`, empty when none. The image is served from
   // /api/persona-avatar/<id>; the basename is held only so a save round-trips it.
   avatar: string;
   tts: PersonaTts;
+  // null = no rescue voice of its own; the station Fallback voice applies.
+  fallbackVoice: PersonaFallbackVoice | null;
   skills: string[];
   /** Operator organisation tags: they filter and group the roster and nothing
    *  else. */
@@ -106,10 +124,19 @@ export interface SettingsResponse {
     djPrompts?: Array<Partial<DjPromptPreset>>;
     activeDjPromptId?: string;
     djHouseRules?: string;
-    // The slice resolvePersonaVoiceSlot() needs: an 'inherit' persona takes its
-    // engine from defaultEngine and, when that is cloud, its provider + voice
-    // from this block. Kept in step with StationVoiceDefaults in the mirror.
-    tts?: { defaultEngine?: string; cloud?: { provider?: string; voice?: string } | null };
+    // Read only to warn what removing a persona takes with it.
+    shows?: Array<{ id?: string; name?: string; personaId?: string; guestPersonaIds?: string[] }>;
+    // An 'inherit' persona takes its engine and station speed from this block;
+    // when that engine is cloud it also takes the provider + voice. Kept in
+    // step with the public /settings projection used by this editor.
+    tts?: {
+      defaultEngine?: string;
+      speed?: Record<string, number>;
+      cloud?: { provider?: string; voice?: string } | null;
+      // The station Fallback voice, read only to name the last link of the
+      // persona editor's rescue chain. Absent from an older controller.
+      fallback?: { enabled?: boolean; engine?: string; voice?: string } | null;
+    };
   };
   defaults?: { djPrompt?: string };
   skills?: { catalog?: SkillCatalogEntry[] };

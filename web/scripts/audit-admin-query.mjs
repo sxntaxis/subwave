@@ -38,6 +38,11 @@ const defaultOwnershipRegistry = [
     consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
   {
+    file: 'dash/queries.ts', function: 'fetchNowPlayingFile',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/now-playing/file?id=${}', signal: 'signal' }],
+    consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
     file: 'dash/queries.ts', function: 'fetchRequests',
     reads: [{ callee: 'adminJson', method: 'GET', path: '/requests', signal: 'signal' }],
     consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
@@ -55,7 +60,28 @@ const defaultOwnershipRegistry = [
   {
     file: 'dash/queries.ts', function: 'fetchTakeoverWindow',
     reads: [{ callee: 'adminJson', method: 'GET', path: '/schedule/next-change', signal: 'signal' }],
-    consumers: [{ file: 'dash/TakeoverCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+    consumers: [
+      { file: 'dash/TakeoverCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'dash/SteerCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+    ],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchStationMode',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/dj/mode', signal: 'signal' }],
+    consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchSeam',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/dj/seam', signal: 'signal' }],
+    consumers: [{ file: 'dash/SeamCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchSteer',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/steer', signal: 'signal' }],
+    consumers: [
+      { file: 'dash/SteerCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+    ],
   },
   {
     file: 'dash/queries.ts', function: 'fetchNavidromeStatus',
@@ -66,6 +92,11 @@ const defaultOwnershipRegistry = [
     file: 'dash/queries.ts', function: 'fetchMusicStarved',
     reads: [{ callee: 'adminJson', method: 'GET', path: '/state', signal: 'signal' }],
     consumers: [{ file: 'MusicStarvedBanner.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
+    file: 'debug/queries.ts', function: 'fetchPlaybackFailures',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/debug/playback-failures', signal: 'signal' }],
+    consumers: [{ file: 'debug/PlaybackFailures.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
   {
     file: 'debug/queries.ts', function: 'fetchDebug',
@@ -82,6 +113,16 @@ const defaultOwnershipRegistry = [
     reads: [{ callee: 'adminJson', method: 'GET', path: '/playlists/${}', signal: 'signal' }],
     consumers: [
       { file: 'PlaylistBuilderPanel.tsx', owner: 'fetchQuery', property: 'queryFn', count: 2 },
+      { file: 'playlist-builder/Crate.tsx', owner: 'fetchQuery', property: 'queryFn', count: 1 },
+      { file: 'playlist-builder/queries.ts', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'StemBeatsCueReadyList.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+    ],
+  },
+  {
+    file: 'tts/geminiLibraryQueries.ts', function: 'fetchLibraryPage',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/settings/tts/voices?${}', signal: 'signal' }],
+    consumers: [
+      { file: 'tts/geminiLibraryQueries.ts', owner: 'useInfiniteQuery', property: 'queryFn', count: 1 },
     ],
   },
   {
@@ -91,6 +132,11 @@ const defaultOwnershipRegistry = [
       { file: 'themes-queries.ts', owner: 'useAdminQuery', property: 'request', count: 1 },
       { file: 'themes-queries.ts', owner: 'fetchQuery', property: 'queryFn', count: 1 },
     ],
+  },
+  {
+    file: 'library/queries.ts', function: 'fetchTrackPeaks',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/library/track/${}/peaks?n=${}', signal: 'signal' }],
+    consumers: [{ file: 'library/PreviewControls.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
 ];
 
@@ -124,6 +170,10 @@ const allowed = new Map([
     ['diagnosis-command', { callee: 'adminResponse', method: 'GET', path: /^\/doctor$/ }],
     ['diagnosis-stream', { callee: 'adminResponse', method: 'GET', path: /^\/doctor\/stream$/ }],
   ])],
+  ['DiscoveryPanel.tsx', new Map([
+    ['discovery-tool-preview', { callee: 'adminJson', method: 'POST', path: /^\/debug\/discovery\/tool\/\$\{\}$/ }],
+    ['discovery-comparison-preview', { callee: 'adminJson', method: 'POST', path: /^\/debug\/discovery\/compare$/ }],
+  ])],
   ['PersonasPanel.tsx', new Map([
     // Persona bundle (#1620). A one-shot blob download, like backup-export and
     // skill-export next door — the import half is an ordinary useAdminMutation.
@@ -132,6 +182,9 @@ const allowed = new Map([
       method: 'GET',
       path: /^\/personas\/\$\{\}\/export$/,
     }],
+  ])],
+  ['debug/PlaybackFailures.tsx', new Map([
+    ['playback-failure-export', { callee: 'adminResponse', method: 'GET', path: /^\/debug\/playback-failures\/export$/ }],
   ])],
   ['debug/LlmCalls.tsx', new Map([
     ['llm-call-export', {
@@ -146,17 +199,46 @@ const allowed = new Map([
   ['connect/Playground.tsx', new Map([
     ['operator-api-command', { callee: 'adminResponse', method: 'endpoint.method', path: /^relPath$/ }],
   ])],
-  ['personas/helpers.ts', new Map([
-    ['random-avatar-download', {
-      callee: 'nativeFetch',
+  ['library/EraReviewSection.tsx', new Map([
+    // Era review. The suspect-album listing as a one-shot CSV blob,
+    // like playback-failure-export next door; nothing cached reads it.
+    ['era-csv-export', {
+      callee: 'adminResponse',
       method: 'GET',
-      path: /^https:\/\/api\.dicebear\.com\/9\.x\/\$\{\}\/png\?seed=\$\{\}&size=\$\{\}$/,
+      path: /^\/library\/era\/csv$/,
+    }],
+  ])],
+  ['library/LibraryCounts.tsx', new Map([
+    // The tracks behind Needs you as a one-shot CSV blob, like era-csv-export;
+    // nothing cached reads it.
+    ['needs-you-csv-export', {
+      callee: 'adminResponse',
+      method: 'GET',
+      path: /^\/library\/attention\/csv$/,
+    }],
+  ])],
+  ['library/useTaggerRunLog.ts', new Map([
+    // One run's log file as a download, byte for byte; nothing cached reads it.
+    ['tagger-log-download', {
+      callee: 'adminResponse',
+      method: 'GET',
+      path: /^\/library\/tagger\/logs\/\$\{\}$/,
     }],
   ])],
   ['playlist-builder/generate.ts', new Map([
     ['generation-job-start', { callee: 'rawFetcher', method: 'POST', path: /^\/playlists\/generate\/jobs$/ }],
     ['generation-sync-fallback', { callee: 'rawFetcher', method: 'POST', path: /^\/playlists\/generate$/ }],
     ['generation-job-poll', { callee: 'rawFetcher', method: 'GET', path: /^\/playlists\/generate\/jobs\/\$\{\}$/ }],
+  ])],
+  ['settings/LlmSection.tsx', new Map([
+    // The swap confirm dialog's preview: read once per dialog open, against
+    // settings and live latency that the swap it previews is about to change,
+    // so a cached copy would only ever be stale. Like discovery-tool-preview.
+    ['llm-swap-fit-preview', {
+      callee: 'adminResponse',
+      method: 'GET',
+      path: /^\/settings\/llm\/swap\/fit$/,
+    }],
   ])],
   ['settings/LibrarySection.tsx', new Map([
     ['locca-discovery-probe', {

@@ -6,6 +6,9 @@ import { stat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import * as subsonic from '../music/subsonic.js';
+import { fetchCover } from '../music/cover-art.js';
+import { cachedCoverUsable, coverCacheable, coverCacheControl, COVER_MISSING_HEADER } from '../music/cover-policy.js';
+import { QueueTimeoutError } from '../util/fifo-limiter.js';
 import * as library from '../music/library.js';
 import * as blocklist from '../music/blocklist.js';
 import * as settings from '../settings.js';
@@ -13,10 +16,15 @@ import { getFullContext, geocodePlace } from '../context.js';
 import { queue } from '../broadcast/queue.js';
 import * as session from '../broadcast/session.js';
 import { getStreamStatus } from '../broadcast/listeners.js';
-import { isIdle, playbackTiming } from '../broadcast/stream-idle.js';
+import { idleWindow, isIdle } from '../broadcast/stream-idle.js';
 import { currentStarve } from '../broadcast/music-starve.js';
+import { advertisedBufferSeconds } from '../broadcast/stream-mounts.js';
 import { getSetupStatusSync } from '../setup/firstRun.js';
+import { advertisedMounts } from '../setup/hosted.js';
 import { getStationTimezone } from '../time.js';
+import { readBoothFeed } from '../broadcast/booth-feed.js';
+import { publicQueueState } from '../util/public-feed.js';
+import { publicRequestsState, requestsClosureNow } from '../util/requests-open.js';
 import { listThemesAnnotated, DEFAULT_THEME_ID } from '../themes.js';
 import { listCommunitySkills } from '../skills/loader.js';
 import { listCommunityPersonas } from '../personas/community.js';
@@ -25,8 +33,8 @@ import { resolveEraYear } from '../music/show-filter.js';
 import { resolveSilenceTrim } from '../music/silence-trim.js';
 import { playableDurationSec } from '../broadcast/drain-policy.js';
 import { lifetimeTokenCount } from '../llm/log.js';
-import { fetchWithTimeout } from '../util/fetch-timeout.js';
-import { listenerAuthDecision, stationAuthDecision } from '../util/listener-auth.js';
+import { requireAdminUi } from '../middleware/auth.js';
+import { forwardedByProxy, listenerAuthDecision, stationAuthDecision } from '../util/listener-auth.js';
 import { publicGuestIds, publicPersonaShape, soulsArePublic } from '../util/public-persona.js';
 import { resolveThemeProvenance } from '../util/theme-provenance.js';
 import {
@@ -55,7 +63,8 @@ const TRANSPARENT_PNG = Buffer.from(
 );
 
 // Public handlers must not reflect internal error text (state-dir paths, upstream
-// URLs); detail goes to the booth log. Admin routes still reflect err.message.
+// URLs); detail goes to the admin-only booth log. Admin routes still reflect
+// err.message.
 function publicError(res: express.Response, route: string, err: unknown): void {
   const detail = err instanceof Error ? err.message : String(err);
   queue.log('error', `${route} failed: ${detail}`);
@@ -74,21 +83,71 @@ function avatarUrlFor(personaId?: string | null): string {
   return personaId ? `/persona-avatar/${encodeURIComponent(personaId)}` : '';
 }
 
+// A bare host[:port] — DNS name, IPv4 or bracketed IPv6. Anything else in a
+// Host header is not an origin this station could be serving from.
+const HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+
 // Origin for tune-in URLs. SITE_URL wins (canonical, immune to a spoofed Host);
-// unset, fall back to how the listener reached us so LAN deployments resolve.
+// unset, fall back to the Host the request arrived on so LAN deployments
+// resolve. X-Forwarded-Host is deliberately NOT read: every shipped proxy
+// recipe forwards the public Host unchanged (Caddy and Traefik by default, the
+// nginx recipe via `proxy_set_header Host $host`), while X-Forwarded-Host is a
+// client-suppliable header an edge may pass through verbatim and leave out of
+// its cache key. The scheme may still come from X-Forwarded-Proto — TLS ends at
+// the edge — but only as http/https.
 export function publicOrigin(req: express.Request): string {
   const fromEnv = (process.env.SITE_URL || '').trim().replace(/\/+$/, '');
   if (fromEnv) return fromEnv;
-  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const proto = xfProto || req.protocol || 'http';
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  return host ? `${proto}://${host}` : `http://localhost`;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = xfProto === 'https' || xfProto === 'http' ? xfProto : (req.protocol === 'https' ? 'https' : 'http');
+  const host = String(req.headers.host || '').trim();
+  return HOST_RE.test(host) ? `${proto}://${host}` : `http://localhost`;
 }
 
 // Proxy Subsonic cover art so browsers get MediaSession artwork without the
 // Subsonic credentials. Cached at the edge and in a small in-process LRU.
+// Every request to the music server waits its turn in one FIFO limiter (4 in
+// flight, music/cover-limiter.ts): a burst of concurrent getCoverArt makes
+// Navidrome answer some ids that have art with its no-art placeholder. A
+// request still queued after the deadline gets 503, never cached, rather than
+// hanging. An answer that says "no art" (the server's placeholder, an error
+// document for an id it does not know, or a body that is not a picture: Navidrome
+// answers an empty one while it re-reads a file) is asked once more before it is
+// believed (music/cover-art.ts, music/cover-policy.ts), and is then served as
+// sent but cached for 30 seconds in the browser and the LRU, never for a day:
+// a wrong "no art" heals by itself. One answered during or just after a
+// library scan is served `no-store` and not kept at all. Every miss carries
+// `X-Cover-Missing: 1`, so a player (web lib/coverRetry.ts, the app) knows to
+// ask again; the query string is ignored, so `?r=n` makes a fresh URL for an
+// <img>. Real art keeps a day, immutable. Concurrent asks for one id share one
+// fetch (every listener's player asks for the new cover at a track change).
 const COVER_CACHE_MAX = 20;
-const coverCache = new Map<string, { buf: Buffer; contentType: string }>();
+const COVER_SIZE = 512;
+type CoverEntry = { buf: Buffer; contentType: string; missing: boolean; doubtful: boolean; at: number };
+const coverCache = new Map<string, CoverEntry>();
+const coverInflight = new Map<string, Promise<CoverEntry>>();
+
+function fetchCoverEntry(id: string): Promise<CoverEntry> {
+  let p = coverInflight.get(id);
+  if (!p) {
+    p = fetchCover(id, COVER_SIZE)
+      .then((got) => {
+        const entry: CoverEntry = {
+          buf: got.buf, contentType: got.contentType, missing: got.missing, doubtful: got.doubtful, at: Date.now(),
+        };
+        if (coverCacheable(entry)) {
+          coverCache.set(id, entry);
+          if (coverCache.size > COVER_CACHE_MAX) {
+            coverCache.delete(coverCache.keys().next().value!);
+          }
+        }
+        return entry;
+      })
+      .finally(() => { coverInflight.delete(id); });
+    coverInflight.set(id, p);
+  }
+  return p;
+}
 
 router.get('/cover/:id', async (req, res) => {
   const { id } = req.params;
@@ -96,33 +155,32 @@ router.get('/cover/:id', async (req, res) => {
   // surface.
   if (!/^[\w-]{1,64}$/.test(id)) return res.status(400).end();
 
-  const sendCover = (entry: { buf: Buffer; contentType: string }) => {
+  const sendCover = (entry: CoverEntry) => {
     res.setHeader('Content-Type', entry.contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.setHeader('Cache-Control', coverCacheControl(entry.missing, entry.doubtful));
+    if (entry.missing) res.setHeader(COVER_MISSING_HEADER, '1');
     res.send(entry.buf);
   };
 
   const hit = coverCache.get(id);
   if (hit) {
-    // Map order is insertion order, so delete+set keeps the oldest first.
     coverCache.delete(id);
-    coverCache.set(id, hit);
-    return sendCover(hit);
+    if (cachedCoverUsable(hit, Date.now())) {
+      // Map order is insertion order, so delete+set keeps the oldest first.
+      coverCache.set(id, hit);
+      return sendCover(hit);
+    }
   }
 
   try {
-    const r = await fetchWithTimeout(subsonic.getCoverArtUrl(id, 512), { timeoutMs: 5000 });
-    if (!r.ok) return res.status(502).end();
-    const entry = {
-      buf: Buffer.from(await r.arrayBuffer()),
-      contentType: r.headers.get('content-type') || 'image/jpeg',
-    };
-    coverCache.set(id, entry);
-    if (coverCache.size > COVER_CACHE_MAX) {
-      coverCache.delete(coverCache.keys().next().value!);
+    sendCover(await fetchCoverEntry(id));
+  } catch (err) {
+    if (res.headersSent) return;
+    if (err instanceof QueueTimeoutError) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Retry-After', '2');
+      return res.status(503).end();
     }
-    sendCover(entry);
-  } catch {
     res.status(502).end();
   }
 });
@@ -206,6 +264,15 @@ router.get('/now-playing', async (req, res) => {
         }
       }
     }
+    // cueOutSec and gridCrossSec are mixer/queue coordination state, not
+    // listener metadata, so the raw stamps stay off this poll. A player that
+    // draws the track's waveform gets the aired span from
+    // GET /now-playing/peaks instead (`cueInMs`/`cueOutMs`, #2585), on purpose:
+    // it is the one read that needs it, asked once per track.
+    if (nowPlaying) {
+      delete nowPlaying.cueOutSec;
+      delete nowPlaying.gridCrossSec;
+    }
     // From the 15s listener-monitor cache; no per-request Icecast hit.
     const stream = getStreamStatus();
     const stationSettings = settings.get();
@@ -234,9 +301,19 @@ router.get('/now-playing', async (req, res) => {
     // callers still get it from the same getFullContext. `spokenTime` stays.
     const publicClock: any = { ...(ctx.clock as any) };
     delete publicClock.spokenTimeOptions;
+    // The resolved show carries `topic` but never `description` (#2358): no
+    // model reads the listener blurb, so it is joined here, at the public
+    // boundary, from the stored show.
+    const publicContext: any = { ...ctx, clock: publicClock };
+    if (ctx.activeShow) {
+      publicContext.activeShow = {
+        ...(ctx.activeShow as any),
+        description: storedShowDescription(stationSettings, (ctx.activeShow as any).id),
+      };
+    }
     res.json({
       nowPlaying,
-      context: { ...ctx, clock: publicClock },
+      context: publicContext,
       dj: {
         name: persona?.name || 'Frequency',
         tagline: persona?.tagline || '',
@@ -260,11 +337,13 @@ router.get('/now-playing', async (req, res) => {
         // Seconds a listener sits behind the live edge; every timestamp here is
         // live-edge, so players subtract this for listener-time (#1114). Never
         // measure it as `buffered.end - currentTime` (that is the demux window).
-        // Operator surfaces (admin, MCP) intentionally keep live edge.
-        bufferSeconds: stationSettings.stream?.bufferSeconds ?? 22,
-        opusEnabled: stationSettings.stream?.opusEnabled === true,
-        flacEnabled: stationSettings.stream?.flacEnabled === true,
-        aacEnabled: stationSettings.stream?.aacEnabled === true,
+        // Operator surfaces (admin, MCP) intentionally keep live edge. The burst
+        // the running mounts were rendered with, not a setting saved since (#2142).
+        bufferSeconds: advertisedBufferSeconds(),
+        // The mounts the mixer runs: under a hosted station's bitrate ceiling
+        // FLAC (and AAC below its floor) is off whatever was saved, so a
+        // client is never offered a mount that isn't there.
+        ...advertisedMounts(stationSettings.stream),
       },
       // Aggregate only; the model/cost breakdown stays on admin-gated /stats.
       llmTokens: lifetimeTokenCount(),
@@ -284,17 +363,25 @@ function listenMounts(req: express.Request) {
   const origin = publicOrigin(req);
   const s = settings.get();
   const station = s.station || 'SUB/WAVE';
+  const mounts = advertisedMounts(s.stream);
   const entries = [{ url: `${origin}/stream.mp3`, title: station }];
-  if (s.stream?.opusEnabled === true) {
+  if (mounts.opusEnabled) {
     entries.push({ url: `${origin}/stream.opus`, title: `${station} (Opus)` });
   }
-  if (s.stream?.flacEnabled === true) {
+  if (mounts.flacEnabled) {
     entries.push({ url: `${origin}/stream.flac`, title: `${station} (FLAC)` });
   }
-  if (s.stream?.aacEnabled === true) {
+  if (mounts.aacEnabled) {
     entries.push({ url: `${origin}/stream.aac`, title: `${station} (AAC)` });
   }
   return { station, entries };
+}
+
+// The body names an origin taken from the request when SITE_URL is unset, and
+// .pls/.m3u are on common CDN cache-by-extension lists, so a shared cache must
+// never keep one response for every listener.
+function noStoreTuneIn(res: express.Response): void {
+  res.setHeader('Cache-Control', 'no-store');
 }
 
 // With listener auth on, these would hand out credential-less URLs Icecast
@@ -306,6 +393,7 @@ function tuneInFilesBlocked(res: express.Response): boolean {
 }
 
 router.get('/listen.pls', (req, res) => {
+  noStoreTuneIn(res);
   if (tuneInFilesBlocked(res)) return;
   const { entries } = listenMounts(req);
   const lines = ['[playlist]', `NumberOfEntries=${entries.length}`];
@@ -320,6 +408,7 @@ router.get('/listen.pls', (req, res) => {
 });
 
 router.get('/listen.m3u', (req, res) => {
+  noStoreTuneIn(res);
   if (tuneInFilesBlocked(res)) return;
   const { entries } = listenMounts(req);
   const lines = ['#EXTM3U'];
@@ -328,6 +417,12 @@ router.get('/listen.m3u', (req, res) => {
   res.setHeader('Content-Disposition', 'inline; filename="listen.m3u"');
   res.send(lines.join('\n') + '\n');
 });
+
+// A stored show's listener blurb by id, '' when unset or the show is gone.
+function storedShowDescription(s: any, showId: unknown): string {
+  const show = (s?.shows || []).find((sh: any) => sh?.id === showId);
+  return typeof show?.description === 'string' ? show.description : '';
+}
 
 // Public-safe DJ + station info: only fields the DJ already says on air.
 router.get('/dj', async (req, res) => {
@@ -371,6 +466,8 @@ router.get('/schedule', async (req, res) => {
       id: show.id,
       name: show.name,
       topic: show.topic,
+      // The listener blurb (#2358). '' = unset: clients show `topic` instead.
+      description: show.description || '',
       // `mood` is the lead entry for older clients, derived and never stored (#929).
       moods: Array.isArray(show.moods) ? show.moods : [],
       mood: Array.isArray(show.moods) && show.moods.length ? show.moods[0] : '',
@@ -419,9 +516,10 @@ router.get('/personas', async (req, res) => {
   }
 });
 
-// Queue + history + DJ log.
+// Queue + history. The booth log stays off this read: it is operator
+// diagnostics (admin: /debug, /debug/dj-log). Allowlist in util/public-feed.ts.
 router.get('/state', (req, res) => {
-  const snap = queue.snapshot();
+  const snap = publicQueueState(queue.snapshot());
   // `theme.active` rides along so pollers learn the effective theme changed
   // without refetching tokens; an on-air show's override wins over the default.
   const s = settings.get();
@@ -434,7 +532,12 @@ router.get('/state', (req, res) => {
     needsSetup: getSetupStatusSync().needsSetup,
     // Programme paused by the idle gate (zero listeners), not broken.
     streamIdle: isIdle(),
-    playbackTiming: playbackTiming(),
+    // The latest idle pause as ages in ms ({ startedMsAgo, endedMsAgo }, null
+    // before the first since boot or once withdrawn: new mounts, a status poll
+    // that cannot vouch for them, an idle command the mixer did not confirm).
+    // The web player sizes its skip over a woken station's stale silence from
+    // it (#2072).
+    streamIdleWindow: idleWindow(),
     // Music chain starved (#1300), emergency loop on air. Not streamIdle, which
     // is a deliberate pause.
     musicStarved: starve.starved,
@@ -446,7 +549,14 @@ router.get('/state', (req, res) => {
       skin: s?.ui?.skin || 'classic',
       tuneInOverlay: s?.ui?.tuneInOverlay ?? true,
     },
-    // For rendering djLog timestamps in station-local time (#418).
+    // Whether a skin offers the Lyrics panel; GET /lyrics/current refuses when off.
+    lyrics: { enabled: s?.lyrics?.enabled === true },
+    // Whether listener requests are open now, so a player can say so before a
+    // listener types one: the decision POST /request refuses on
+    // (util/requests-open.ts), as an allowlist of open, reason and the line to
+    // show. Absent on an older controller, which players read as open.
+    requests: publicRequestsState(requestsClosureNow(activeShow)),
+    // For rendering timestamps in station-local time (#418).
     timezone: getStationTimezone(),
     locale: s.locale,
     // Private-station flags (#478): booleans only, never the password.
@@ -467,18 +577,31 @@ router.get('/state', (req, res) => {
 // /station-auth instead. Not rate-limited per IP because the caller is always
 // Icecast and one bucket would throttle every listener; failures are damped
 // in-handler below instead (successes are never delayed).
+// A call carrying forwarding headers came through the public edge, not from
+// Icecast, so it gets the same 404 the edge's deny rule answers — before any
+// password is compared. Icecast's own calls carry none, so its fail-OPEN
+// decision below is unchanged.
 router.post(
   '/listener-auth',
+  (req, res, next) => {
+    if (forwardedByProxy(req.headers)) {
+      res.status(404).send('Not Found\n');
+      return;
+    }
+    next();
+  },
   express.urlencoded({ extended: false, limit: '10kb' }),
   async (req, res) => {
     await settings.load();
     const s = settings.get();
+    const mount = typeof req.body?.mount === 'string' ? req.body.mount : '';
     const allow = listenerAuthDecision({
       enabled: s?.privacy?.listenerAuth === true,
       password: s?.privacy?.password || '',
+      alexaEnabled: s?.alexa?.enabled === true,
       action: typeof req.body?.action === 'string' ? req.body.action : '',
       pass: typeof req.body?.pass === 'string' ? req.body.pass : '',
-      mount: typeof req.body?.mount === 'string' ? req.body.mount : '',
+      mount,
     });
     if (allow) {
       res.setHeader('icecast-auth-user', '1');
@@ -496,6 +619,8 @@ router.post(
 // The web player's gate (#478). Same password as /listener-auth, opposite
 // failure mode: fails CLOSED whenever either privacy lock is on. Rate-limited,
 // since the caller is an arbitrary browser. The password is never logged.
+// Installed apps and the web gate read these exact answers, so they are a
+// contract (scripts/station-auth-route.test.ts).
 router.post(
   '/station-auth',
   express.json({ limit: '10kb' }),
@@ -621,20 +746,15 @@ router.get('/themes', async (req, res) => {
 
 // Live session header plus a bounded tail of its turns for the Booth feed.
 // `sfx` turns are dropped here (internal agent action, not something said on
-// air) but stay in the session history for the agent's own context.
+// air) but stay in the session history for the agent's own context. For a
+// while after a hard roll the outgoing show's tail (`meta.carried`) and a
+// `kind: 'show-boundary'` separator lead the feed, so a passive display does
+// not go blank at a show boundary (#1690). Display only; `session` still
+// describes the live session alone. Each turn's meta is reduced to what a
+// booth renders (util/public-feed.ts); agent tool trails stay internal, and a
+// line the operator stopped is left out whole (#2759).
 router.get('/session', (req, res) => {
-  const s = session.getSession();
-  if (!s) return res.json({ session: null, messages: [] });
-  res.json({
-    session: {
-      id: s.id,
-      kind: s.kind,
-      key: s.key,
-      startedAt: s.startedAt,
-      show: s.show?.name || null,
-    },
-    messages: s.messages.filter(m => m.kind !== 'sfx').slice(-120),
-  });
+  res.json(readBoothFeed('listener'));
 });
 
 // The shipped community skill catalog, browse-only. Never throws; an empty
@@ -669,10 +789,17 @@ router.get('/shows/community', async (req, res) => {
 });
 
 // Place-name lookup proxied over Open-Meteo's keyless geocoding API (the
-// controller owns all external IO). Unauthenticated because onboarding runs
-// pre-auth. 502 on upstream failure so the client can fall back to manual entry.
-router.get('/geocode', async (req, res) => {
+// controller owns all external IO). Admin-only: its two callers (the admin
+// Station tab and the onboarding wizard) both run signed in, and Open-Meteo
+// meters by source IP, so an open proxy here spends the same allowance the
+// station's own forecast fetch needs. requireAdminUi, not requireAdmin: the
+// web sign-in handles a 401, so no native Basic dialog. A place name is
+// short; a longer query is refused rather than forwarded. 502 on upstream
+// failure so the client can fall back to manual entry.
+const GEOCODE_QUERY_MAX = 100;
+router.get('/geocode', requireAdminUi, async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q : '';
+  if (q.length > GEOCODE_QUERY_MAX) return res.status(400).json({ error: 'query too long' });
   try {
     const results = await geocodePlace(q);
     res.json({ results });

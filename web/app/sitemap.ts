@@ -1,6 +1,7 @@
 import type { MetadataRoute } from 'next';
-import { SITE_URL, IS_OFFICIAL_SITE } from '@/lib/site';
+import { SITE_URL, IS_OFFICIAL_SITE, IS_OFFICIAL_HOST } from '@/lib/site';
 import { getAllNews } from '@/lib/news';
+import { getRolls } from '@/lib/changelog';
 
 // Served by Next at /sitemap.xml. Public, indexable routes only: /admin/*,
 // /onboarding and /observatory are deliberately excluded (all noindexed).
@@ -8,8 +9,12 @@ const ROUTES = [
   '/',
   '/listen',
   '/landing',
+  '/studio',
+  '/download',
+  '/community',
   '/stations',
   '/apps',
+  '/plugins',
   '/personas',
   '/shows',
   '/skills',
@@ -26,13 +31,16 @@ const ROUTES = [
   '/manual/clients',
   '/manual/skills',
   '/manual/themes',
+  '/manual/alexa',
   '/manual/analysis',
+  '/manual/music-sources',
   '/manual/observatory',
   '/manual/concepts',
   '/manual/faq',
   '/setup',
   '/setup/prerequisites',
   '/setup/quick-start',
+  '/setup/desktop',
   '/setup/macos',
   '/setup/windows',
   '/setup/linux',
@@ -41,6 +49,8 @@ const ROUTES = [
   '/setup/unraid',
   '/setup/updates',
   '/news',
+  '/changelog',
+  '/cloud',
   '/privacy',
   '/terms',
 ];
@@ -58,7 +68,9 @@ export const dynamic = 'force-dynamic';
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const now = new Date();
-  const routes = IS_OFFICIAL_SITE ? ROUTES : ROUTES.filter((r) => STATION_ROUTES.has(r));
+  // /cloud 404s off the project's own host, which SUBWAVE_INDEX_ALL does not make.
+  const routes = (IS_OFFICIAL_SITE ? ROUTES : ROUTES.filter((r) => STATION_ROUTES.has(r)))
+    .filter((r) => r !== '/cloud' || IS_OFFICIAL_HOST);
   // Dispatches are shared content — official sitemap only, same reasoning as
   // STATION_ROUTES above.
   const news = IS_OFFICIAL_SITE ? getAllNews() : [];
@@ -79,5 +91,13 @@ export default function sitemap(): MetadataRoute.Sitemap {
     priority: 0.6,
   }));
 
-  return [...staticEntries, ...newsEntries];
+  // The newest month is /changelog itself; the older ones each have a page.
+  const rollEntries: MetadataRoute.Sitemap = (IS_OFFICIAL_SITE ? getRolls().slice(1) : []).map((r) => ({
+    url: `${SITE_URL}/changelog/${r.month}`,
+    lastModified: new Date(`${r.releases[0]!.date}T00:00:00Z`),
+    changeFrequency: 'yearly',
+    priority: 0.3,
+  }));
+
+  return [...staticEntries, ...newsEntries, ...rollEntries];
 }

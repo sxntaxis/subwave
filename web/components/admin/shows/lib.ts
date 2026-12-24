@@ -1,12 +1,8 @@
-// Pure show helpers: hydration and the payload / table-row projections.
-// Validation lives in ShowsPanel/ShowEditor via the shared schema; what stays
-// here is what the schema does not express — tolerance for a half-finished show
-// and showPayload's "only means something with" conditionals.
 
 import type { ShowFacet, ShowRow } from './ShowsTable';
 import { SHOW_COLORS } from '../schedule/lib';
 import { eraLabelOf } from './types';
-import type { Persona, Schedule, Show } from './types';
+import type { Persona, PlaylistIndexStatus, Schedule, Show } from './types';
 import {
   migrateLegacyShowFields,
   type ShowSchemaContext,
@@ -30,6 +26,7 @@ export function hydrateShow(s: Partial<Show>): Show {
     personaId: m.personaId ?? '',
     guestPersonaIds: Array.isArray(m.guestPersonaIds) ? m.guestPersonaIds : [],
     banter: m.banter ?? false,
+    pauseTalk: m.pauseTalk ?? false,
     moods: Array.isArray(m.moods) ? m.moods : [],
     themeId: m.themeId ?? '',
     genres: Array.isArray(m.genres) ? m.genres.map(g => String(g).trim()).filter(Boolean) : [],
@@ -45,10 +42,19 @@ export function hydrateShow(s: Partial<Show>): Show {
     playlistIds: Array.isArray(m.playlistIds) ? m.playlistIds : [],
     playlistStrict: m.playlistStrict ?? false,
     playlistExhaust: m.playlistExhaust ?? false,
+    playlistInOrder: m.playlistInOrder ?? false,
     excludedPlaylistIds: Array.isArray(m.excludedPlaylistIds) ? m.excludedPlaylistIds : [],
+    excludeExplicit: m.excludeExplicit ?? false,
+    excludedAlbumKinds: Array.isArray(m.excludedAlbumKinds) ? m.excludedAlbumKinds : [],
+    // Only an explicit true closes, as on the controller (util/requests-open.ts).
+    closeRequests: m.closeRequests === true,
     programme: m.programme ?? false,
     segmentSkill: m.segmentSkill ?? '',
+    preparationSkill: m.preparationSkill ?? '',
     tags: Array.isArray(m.tags) ? m.tags.map(t => String(t).trim().toLowerCase()).filter(Boolean) : [],
+    allowedJingles: Array.isArray(m.allowedJingles) ? m.allowedJingles : [],
+    allowedBeds: Array.isArray(m.allowedBeds) ? m.allowedBeds : [],
+    description: typeof m.description === 'string' ? m.description : '',
   };
 }
 
@@ -100,6 +106,7 @@ export function showPayload(s: Show) {
     guestPersonaIds: (s.guestPersonaIds || []).filter(id => id !== s.personaId),
     // Banter only means something with guests in the studio.
     banter: (s.guestPersonaIds?.length ?? 0) > 0 && s.banter,
+    pauseTalk: s.pauseTalk === true,
     moods: s.moods,
     themeId: s.themeId || '',
     genres: s.genres.map(g => g.trim()).filter(Boolean),
@@ -118,15 +125,49 @@ export function showPayload(s: Show) {
     // Full rotation only means something behind strict: a soft anchor may leave
     // the playlist, so "every track once" has no set to be true of.
     playlistExhaust: (s.playlistIds?.length ?? 0) > 0 && s.playlistStrict && s.playlistExhaust,
+    // Same gate, same reason: a running order needs the playlist to be the
+    // show's whole universe.
+    playlistInOrder: (s.playlistIds?.length ?? 0) > 0 && s.playlistStrict && s.playlistInOrder,
     excludedPlaylistIds: s.excludedPlaylistIds || [],
+    // No conditional: unlike Strict it needs no other filter to act on.
+    excludeExplicit: s.excludeExplicit === true,
+    excludedAlbumKinds: s.excludedAlbumKinds || [],
+    closeRequests: s.closeRequests === true,
     programme: s.programme ?? false,
     // A skill pin only means something in programme mode.
     segmentSkill: s.programme ? (s.segmentSkill || '') : '',
+    preparationSkill: s.preparationSkill || '',
     // No conditional: a tag is filing, so it survives every other field clearing.
     tags: s.tags || [],
+    allowedJingles: s.allowedJingles || [],
+    allowedBeds: s.allowedBeds || [],
+    description: (s.description || '').trim(),
   };
 }
 
+// Why a show's draws are skipped: a non-empty list none of whose entries exist
+// in the library. Says nothing until the library has loaded, so a pending or
+// failed fetch never reads as "deleted".
+export function allowlistSkipNotice(
+  kind: 'jingle' | 'bed',
+  listed: readonly string[],
+  libraryIds: readonly string[],
+  status: PlaylistIndexStatus,
+): string | null {
+  if (status !== 'ready' || !listed.length || listed.some(id => libraryIds.includes(id))) return null;
+  return kind === 'jingle'
+    ? "This show's automatic jingle slots are skipped: none of its listed jingles exist in the library any more."
+    : "This show's links air without a bed: none of its listed beds exist in the library any more.";
+}
+
+
+// In order supersedes full rotation (it already plays every track once a lap),
+// so the label names whichever is actually in force.
+function playlistOrderFacet(s: Pick<Show, 'playlistStrict' | 'playlistExhaust' | 'playlistInOrder'>): string {
+  if (!s.playlistStrict) return '';
+  if (s.playlistInOrder) return ' · in order';
+  return s.playlistExhaust ? ' · full rotation' : '';
+}
 
 // Visual counterpart to showFilterSummary(). Shared by the slate card and table row.
 export function showFacets(s: Show): ShowFacet[] {
@@ -141,9 +182,13 @@ export function showFacets(s: Show): ShowFacet[] {
   if (s.vocals) facets.push({ key: 'vocals', label: s.vocals === 'instrumental' ? 'instrumental' : 'vocals' });
   if (s.filtersStrict && hasAnyMusicFilter(s)) facets.push({ key: 'strict', label: 'strict', accent: true });
   const nPl = s.playlistIds?.length ?? 0;
-  if (nPl) facets.push({ key: 'playlists', label: `${nPl} playlist${nPl > 1 ? 's' : ''}${s.playlistStrict ? ' · strict' : ''}${s.playlistStrict && s.playlistExhaust ? ' · full rotation' : ''}` });
+  if (nPl) facets.push({ key: 'playlists', label: `${nPl} playlist${nPl > 1 ? 's' : ''}${s.playlistStrict ? ' · strict' : ''}${playlistOrderFacet(s)}` });
   const nEx = s.excludedPlaylistIds?.length ?? 0;
   if (nEx) facets.push({ key: 'excluded', label: `${nEx} excluded` });
+  if (s.excludeExplicit) facets.push({ key: 'clean', label: 'clean', accent: true });
+  if (s.closeRequests) facets.push({ key: 'no-requests', label: 'no requests', accent: true });
+  const nKinds = s.excludedAlbumKinds?.length ?? 0;
+  if (nKinds) facets.push({ key: 'excluded-kinds', label: nKinds === 1 && s.excludedAlbumKinds[0] === 'dj-mix' ? 'no DJ mixes' : `${nKinds} album kind${nKinds > 1 ? 's' : ''} left out` });
   if (s.maxTrackSeconds != null) {
     facets.push({ key: 'length', label: s.maxTrackSeconds === 0 ? 'any length' : `≤${s.maxTrackSeconds}s` });
   }
@@ -204,5 +249,4 @@ export function showRow(
     ok,
   };
 }
-
 

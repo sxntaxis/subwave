@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import SetupPage from './SetupPage';
 import CodeBlock from "@/components/CodeBlock";
+import { CloudCallout } from './CloudNote';
 
 const PLATFORMS = [
   {
@@ -32,6 +33,11 @@ const PATHS = [
     blurb: 'The standalone CLI. Install once, then init / setup / start.',
   },
   {
+    href: '/setup/desktop',
+    label: 'Desktop App',
+    blurb: 'No terminal: the desktop app installs the station for you, on macOS or Linux.',
+  },
+  {
     href: '/setup/manual',
     label: 'Manual Install',
     blurb: 'No CLI on your host: plain docker compose, same result.',
@@ -48,8 +54,8 @@ export default function SetupOverview() {
     <SetupPage
       eyebrow="SELF-HOSTED · OPEN SOURCE"
       title="Run your own SUB/WAVE."
-      meta="≈ 10 min · 4 commands · needs Navidrome + an LLM"
-      intro="SUB/WAVE points at your Navidrome library and a language model. The model is a local Ollama box by default, or any hosted provider you like. Once it's running, the AI DJ broadcasts from your homelab, picks tracks from your own collection, and takes requests from anyone you share the URL with."
+      meta="≈ 10 min · 4 commands · needs your music library + an LLM"
+      intro="SUB/WAVE points at your music library (Navidrome, Jellyfin or Plex) and a language model. The model is a local Ollama box by default, or any hosted provider you like. Once it's running, the AI DJ broadcasts from your homelab, picks tracks from your own collection, and takes requests from anyone you share the URL with."
       current="/setup"
       heroAside={
         <div className="bs-dj-glyph" aria-hidden="true">
@@ -61,7 +67,7 @@ export default function SetupOverview() {
         <div className="bs-faststart">
           <p className="bs-eyebrow">THE FAST PATH</p>
           <p>
-            Already have Docker, Navidrome, and an LLM reachable? One curl, two
+            Already have Docker, a music server, and an LLM reachable? One curl, two
             Enters, and the station is on the air. The installer chains
             straight into <code className="bs-code-inline">init</code> and{' '}
             <code className="bs-code-inline">start</code>, then{' '}
@@ -78,7 +84,9 @@ export default function SetupOverview() {
             <code className="bs-code-inline">init</code> ends with{' '}
             <em>Bring the stack up now?</em> Yes again brings up Docker. Then{' '}
             <code className="bs-code-inline">setup</code> prompts for Navidrome
-            and your LLM, persists everything, and renders the station jingles.{' '}
+            and your LLM, persists everything, and renders the station jingles.
+            On Jellyfin or Plex? Choose it in the browser wizard or Admin → Music
+            source instead.{' '}
             <Link href="/setup/quick-start" className="bs-link">
               Full walkthrough →
             </Link>
@@ -92,7 +100,13 @@ export default function SetupOverview() {
             <Link href="/setup/manual" className="bs-link">Manual Install</Link>{' '}
             covers that path.
           </p>
+          <p>
+            Rather not use a terminal?{' '}
+            <Link href="/setup/desktop" className="bs-link">The desktop app</Link>{' '}
+            can install the station for you, on macOS or Linux.
+          </p>
         </div>
+        <CloudCallout />
       </section>
 
       <section className="bs-section">

@@ -7,8 +7,13 @@ import * as settings from '../../settings.js';
 import * as llmProvider from '../../llm/provider.js';
 import { probeEmbeddingConfig } from '../../music/embeddings.js';
 import { requireAdmin } from '../../middleware/auth.js';
-import { SECRET_ENV_KEYS } from '../../setup/secrets.js';
+import { SECRET_ENV_KEYS, secretValueIssue } from '../../setup/secrets.js';
+import { OPENAI_COMPATIBLE_GATEWAYS, openaiCompatibleGateway } from '../../schemas/providers.js';
+import { applyCustomHeadersPatch } from '../../settings/vocab.js';
+import type { EmbeddingCfg } from '../../llm/provider.js';
 import { listenbrainzApiBase } from '../../broadcast/scrobble.js';
+import { buildOutcrawlRequest, buildSpecStreamRequest, isFirecrawlKey, isKeenableKey } from '../../skills/web-search.js';
+import { searchKeyMismatch } from '../../skills/search-key-policy.js';
 import { generateText, createGateway } from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -16,7 +21,13 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createDeepSeek } from '@ai-sdk/deepseek';
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { fetchWithTimeout } from '../../util/fetch-timeout.js';
-import { probeFishKey } from '../../llm/speech.js';
+import { checkDjBrain } from '../../llm/dj-brain.js';
+import { elevenLabsTtsModelIds, probeFishKey } from '../../llm/speech.js';
+import { elevenLabsKey } from '../../audio/elevenlabs.js';
+import { lastfmKeyRefusal, lastfmKeyTestMessage } from '../../music/lastfm-tag-policy.js';
+import { forgetLastfmRefusal } from '../../music/lastfm.js';
+import { resolveLastfmApiKey } from '../../music/lastfm-shared.js';
+import { unreachableLlmHint } from '../../setup/llm-reach-policy.js';
 
 // Mounted onto the parent settings router in ../settings.ts.
 export const router = express.Router();
@@ -26,8 +37,13 @@ router.get('/settings/llm/chatgpt-plan/status', requireAdmin, async (_req, res) 
   catch { res.json({ status: 'unavailable' }); }
 });
 
-// Distill a raw provider/SDK error into a one-line actionable message.
-function briefLlmError(err: unknown): string {
+// Distill a raw provider/SDK error into a one-line actionable message. With a
+// `target` (a self-hosted server: Ollama, locca, openai-compatible), a
+// connection that never opened is explained by its cause
+// (setup/llm-reach-policy.ts) rather than as undici's bare "fetch failed".
+function briefLlmError(err: unknown, target?: { url: string; name: string }): string {
+  const hint = target ? unreachableLlmHint(err, target.url, target.name) : null;
+  if (hint) return hint;
   const e = err as { message?: string; toString(): string } | null | undefined;
   const msg: string = (e?.message || e?.toString() || '').toLowerCase();
   if (msg.includes('401') || msg.includes('unauthorized') || msg.includes('invalid') && msg.includes('key') || msg.includes('incorrect api key')) {
@@ -52,7 +68,8 @@ function briefLlmError(err: unknown): string {
 
 // Non-mutating probe of one secret; builds a one-off client and never writes
 // process.env or secrets.env. `hint` disambiguates a key shared by several
-// providers (SEARCH_API_KEY is Tavily or Brave) because the UI tests before
+// providers (SEARCH_API_KEY is Tavily, Brave, Keenable, Firecrawl, Outcrawl or SpecStream;
+// DuckDuckGo, Parallel and SearXNG take none) because the UI tests before
 // saving, so the stored provider can't be trusted mid-edit; it falls back to
 // the saved provider, then Tavily. maxOutputTokens stays at 32: OpenAI's
 // Responses API rejects anything below 16.
@@ -132,7 +149,16 @@ async function probeKey(
     }
     case 'SEARCH_API_KEY': {
       const provider = hint || settings.get().search?.provider || 'tavily';
+      // Brave and Tavily searches refuse a key carrying another provider's
+      // prefix, so the probe refuses it too, before any request: a Firecrawl key
+      // pasted under Tavily must not reach Tavily (search-key-policy.ts).
+      const refused = (target: string) => {
+        const mismatch = searchKeyMismatch(target, value);
+        return mismatch ? { ok: false, message: mismatch.charAt(0).toUpperCase() + mismatch.slice(1) } : null;
+      };
       if (provider === 'brave') {
+        const refusal = refused('brave');
+        if (refusal) return refusal;
         const url = new URL('https://api.search.brave.com/res/v1/web/search');
         url.searchParams.set('q', 'test');
         url.searchParams.set('count', '1');
@@ -150,6 +176,97 @@ async function probeKey(
         }
         return { ok: true, message: '✓ Brave Search key valid' };
       }
+      if (provider === 'keenable') {
+        // keenableSearch sends only a keen_ value and runs keyless otherwise,
+        // so any other key is not a rejected key, just one that goes unused.
+        if (!isKeenableKey(value)) {
+          return { ok: false, message: 'Not a Keenable key (they start with keen_) — searches run keyless without one' };
+        }
+        const r = await fetch('https://api.keenable.ai/v1/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': value, 'X-Keenable-Title': 'subwave' },
+          body: JSON.stringify({ query: 'test', max_results: 1 }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!r.ok) {
+          return { ok: false, message: r.status === 401 || r.status === 403 ? 'Key rejected — check it\'s correct and active' : `Request failed (${r.status})` };
+        }
+        return { ok: true, message: '✓ Keenable key valid' };
+      }
+      if (provider === 'firecrawl') {
+        // firecrawlSearch refuses anything but an fc- key, so another provider's
+        // key is not sent here either.
+        if (!isFirecrawlKey(value)) {
+          return { ok: false, message: 'Not a Firecrawl key (they start with fc-)' };
+        }
+        // credit-usage rather than a search, which would spend credits on every
+        // click. It answers a bad key with a 401 all the same.
+        const r = await fetch('https://api.firecrawl.dev/v2/team/credit-usage', {
+          headers: { Authorization: `Bearer ${value}` },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!r.ok) {
+          return { ok: false, message: r.status === 401 || r.status === 403 ? 'Key rejected — check it\'s correct and active' : `Request failed (${r.status})` };
+        }
+        // A 200 proves the key, not its balance, so the count goes in the message
+        // and a drained key doesn't read as valid. A body without a count stays a
+        // plain pass: the key itself was accepted.
+        const j = await r.json().catch(() => ({})) as { data?: { remainingCredits?: unknown } };
+        const left = j?.data?.remainingCredits;
+        if (typeof left !== 'number' || !Number.isFinite(left)) {
+          return { ok: true, message: '✓ Firecrawl key valid' };
+        }
+        if (left <= 0) return { ok: false, message: 'Firecrawl key valid, but it has no credits left' };
+        return { ok: true, message: `✓ Firecrawl key valid · ${left} credit${left === 1 ? '' : 's'} left` };
+      }
+      if (provider === 'outcrawl') {
+        // Outcrawl searches refuse anything but an ock_ key, so the probe does too.
+        const refusal = refused('outcrawl');
+        if (refusal) return refusal;
+        // A one-result search, the cheapest call that proves the key.
+        const { url, init } = buildOutcrawlRequest({ query: 'test', apiKey: value, limit: 1 });
+        const r = await fetch(url, { ...init, signal: AbortSignal.timeout(10000) });
+        if (!r.ok) {
+          // Outcrawl's error body is { code, message, details }, and its docs map
+          // no HTTP status to a code, so a documented code decides first.
+          // `quota_exceeded` is a plan ceiling, either requests per minute or
+          // monthly credits, so the message names both. A body without a code
+          // falls back to the status.
+          const j = await r.json().catch(() => ({})) as { code?: unknown };
+          const code = typeof j?.code === 'string' ? j.code : '';
+          if (code === 'unauthorized' || r.status === 401 || r.status === 403) {
+            return { ok: false, message: 'Key rejected — check it\'s correct and active' };
+          }
+          if (code === 'quota_exceeded') {
+            return { ok: false, message: 'Outcrawl key valid, but the account is over its plan limit (monthly credits or requests per minute)' };
+          }
+          if (r.status === 402) return { ok: false, message: 'Outcrawl key valid, but it has no credits left' };
+          return { ok: false, message: `Request failed (${r.status})` };
+        }
+        return { ok: true, message: '✓ Outcrawl key valid' };
+      }
+      if (provider === 'specstream') {
+        // SpecStream searches refuse anything but an ss_ key, so the probe does too.
+        const refusal = refused('specstream');
+        if (refusal) return refusal;
+        // A one-result search, the cheapest call that proves the key.
+        const { url, init } = buildSpecStreamRequest({ query: 'test', apiKey: value, limit: 1 });
+        const r = await fetch(url, { ...init, signal: AbortSignal.timeout(10000) });
+        if (!r.ok) {
+          // SpecStream's public docs give no error body to read and no meaning
+          // for a keyed 401/403; a 402 is documented only for a keyless call and
+          // for a per-end-user cap this probe never sets. So the status alone
+          // decides, and neither 402 nor 403 calls the key valid: each names
+          // only what the status proves, a refused payment or a refused key.
+          if (r.status === 401) return { ok: false, message: 'Key rejected — check it\'s correct and active' };
+          if (r.status === 402) return { ok: false, message: 'SpecStream would not charge for the search (402) — check the account\'s balance and spending limits' };
+          if (r.status === 403) return { ok: false, message: 'SpecStream refused this key (403) — check it\'s active and allowed to spend' };
+          return { ok: false, message: `Request failed (${r.status})` };
+        }
+        return { ok: true, message: '✓ SpecStream key valid' };
+      }
+      const refusal = refused('tavily');
+      if (refusal) return refusal;
       const r = await fetch('https://api.tavily.com/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${value}` },
@@ -182,8 +299,15 @@ async function probeKey(
       const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
       const j = await r.json().catch(() => null) as { error?: number; message?: string } | null;
       if (!r.ok || j?.error) {
-        return { ok: false, message: j?.error === 10 ? 'Invalid API key — check your Last.fm developer credentials' : (j?.message || `Request failed (${r.status})`) };
+        // A refused key reads as the tagging run reads it (lastfm-tag-policy.ts):
+        // a valid key without Pro answers 33 here, and still scrobbles.
+        const refusal = lastfmKeyRefusal(j);
+        return { ok: false, message: refusal ? lastfmKeyTestMessage(refusal) : (j?.message || `Request failed (${r.status})`) };
       }
+      // The configured key reading now is asked again by the next tagging run,
+      // even if Last.fm refused it earlier in the process (lastfm.ts). Another
+      // value passing says nothing about the key the runs send.
+      if (value === resolveLastfmApiKey().trim()) forgetLastfmRefusal();
       return { ok: true, message: '✓ Last.fm API key valid' };
     }
     case 'LISTENBRAINZ_USER_TOKEN': {
@@ -197,8 +321,34 @@ async function probeKey(
       }
       return { ok: true, message: `✓ ListenBrainz token valid${j.user_name ? ` · user: ${j.user_name}` : ''}` };
     }
-    default:
-      return { ok: false, message: `No probe defined for ${key}` };
+    case 'DISCOGS_TOKEN': {
+      const r = await fetch('https://api.discogs.com/oauth/identity', {
+        headers: { Authorization: `Discogs token=${value}`, 'User-Agent': 'subwave/1.0 +https://github.com/perminder-klair/subwave' },
+        signal: AbortSignal.timeout(8000),
+      });
+      // 401 or 403 is the token refused, as the year lookup reads it (music/discogs.ts).
+      if (!r.ok) {
+        return { ok: false, message: r.status === 401 || r.status === 403 ? 'Token rejected — check your Discogs personal access token' : `Request failed (${r.status})` };
+      }
+      const j = await r.json().catch(() => ({})) as { username?: string };
+      return { ok: true, message: `✓ Discogs token valid${j.username ? ` · user: ${j.username}` : ''}` };
+    }
+    default: {
+      // A fixed-endpoint gateway's model list, with the key as a Bearer; no
+      // model is called, as in the CLI's probeGatewayModels. Requesty's list is
+      // public, but a bearer it can't verify is a 403 ("Invalid authorization
+      // token"), so 401 and 403 both read as a rejected key.
+      const gw = OPENAI_COMPATIBLE_GATEWAYS.find(g => g.envVar === key);
+      if (!gw) return { ok: false, message: `No probe defined for ${key}` };
+      const r = await fetch(`${gw.openaiCompatible.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${value}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!r.ok) {
+        return { ok: false, message: r.status === 401 || r.status === 403 ? 'Key rejected — check it\'s correct and active' : `Request failed (${r.status})` };
+      }
+      return { ok: true, message: `✓ ${gw.label} key valid` };
+    }
   }
 }
 
@@ -221,6 +371,8 @@ router.post('/settings/secrets/test', requireAdmin, async (req, res) => {
     }
     targetValue = envValue;
   }
+  const issue = secretValueIssue(targetValue);
+  if (issue) return res.json({ ok: false, message: issue, latencyMs: 0 });
   const t0 = Date.now();
   try {
     const result = await probeKey(
@@ -281,7 +433,7 @@ function resolveProbeHeaders(raw: unknown, stored: unknown): Record<string, stri
 // question the live path does: a gateway routing on a header rejects a call
 // without it.
 router.post('/settings/llm/probe-compat', requireAdmin, async (req, res) => {
-  const { apiKey, baseUrl, model, headers } = req.body || {};
+  const { apiKey, baseUrl, model, headers, provider } = req.body || {};
   if (!baseUrl || typeof baseUrl !== 'string' || !baseUrl.trim()) {
     return res.status(400).json({ ok: false, message: 'baseUrl is required', latencyMs: 0 });
   }
@@ -324,15 +476,36 @@ router.post('/settings/llm/probe-compat', requireAdmin, async (req, res) => {
       maxOutputTokens: 32,
       abortSignal: AbortSignal.timeout(15000),
     });
-    res.json({ ok: true, message: '✓ Bearer token accepted · model responded', latencyMs: Date.now() - t0 });
+    res.json({ ok: true, message: '✓ Model responded', latencyMs: Date.now() - t0 });
   } catch (err: unknown) {
-    res.json({ ok: false, message: briefLlmError(err), latencyMs: Date.now() - t0 });
+    // `provider` is optional: only a locca leg names itself.
+    const name = provider === 'locca' ? 'locca' : 'the server';
+    res.json({ ok: false, message: briefLlmError(err, { url: baseUrl.trim(), name }), latencyMs: Date.now() - t0 });
   }
 });
 
+// What a DJ Brain key includes (brain only, or brain + studio voice), so the
+// one-key setup wires the voice only for a plan that has one. A blank key reads
+// the openai-compatible key on file. Always 200s; never saves.
+router.post('/settings/dj-brain/check', requireAdmin, async (req, res) => {
+  const { apiKey, baseUrl } = req.body || {};
+  if (!baseUrl || typeof baseUrl !== 'string' || !baseUrl.trim()) {
+    return res.status(400).json({ ok: false, voice: false, message: 'baseUrl is required', latencyMs: 0 });
+  }
+  let key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key) {
+    await settings.load();
+    key = settings.llmKeyFor('openai-compatible');
+  }
+  res.json(await checkDjBrain(baseUrl, key));
+});
+
 // Providers whose model API returns one mixed chat+embedding list with no type
-// flag, so scope=embedding has to trim them by the name heuristic below.
-const MIXED_MODEL_LIST_PROVIDERS = new Set(['ollama', 'openai-compatible', 'locca', 'requesty']);
+// flag, so scope=embedding has to trim them by the name heuristic below. Every
+// fixed-endpoint gateway is one: its {base}/models list is passed through whole.
+const MIXED_MODEL_LIST_PROVIDERS = new Set([
+  'ollama', 'openai-compatible', 'locca', ...OPENAI_COMPATIBLE_GATEWAYS.map(gw => gw.id),
+]);
 
 // Name heuristic: almost all embedding models carry "embed", the rest come from
 // a short list of families. An unmatched model can still be typed by hand.
@@ -356,6 +529,10 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
   const timer = setTimeout(() => ctrl.abort(), 10_000);
 
   const resolveKey = (envName: string) => (process.env[envName] || '').trim() || '';
+  // The self-hosted server asked, to explain a connection that fails
+  // (setup/llm-reach-policy.ts); empty for a cloud API.
+  let target = '';
+  let targetName = 'the server';
 
   try {
     let models: string[] = [];
@@ -368,6 +545,8 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
       }
       case 'ollama': {
         const url = ollamaUrl || config.ollama.url || 'http://localhost:11434';
+        target = url;
+        targetName = 'Ollama';
         const r = await fetch(`${url}/api/tags`, { signal: ctrl.signal });
         if (!r.ok) throw new Error(`Ollama HTTP ${r.status}`);
         const data = (await r.json()) as { models?: unknown };
@@ -382,12 +561,21 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
         const url = baseUrl
           || (provider === 'locca' ? llmProvider.DEFAULT_LOCCA_BASE_URL : '');
         if (!url) throw new Error('baseUrl is required for openai-compatible');
+        target = url;
+        if (provider === 'locca') targetName = 'locca';
         await settings.load();
         // Inline key from the per-provider map (#657): both legs of a provider
         // share one entry, so it resolves by provider id, not by baseUrl.
         const apiKey = settings.llmKeyFor(provider);
         const headers: Record<string, string> = {};
         if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+        const saved = settings.get().llm;
+        const fallback = saved?.fallback;
+        const isFallback = fallback?.provider === provider && fallback?.baseUrl === url;
+        const configured = isFallback ? fallback?.headers : saved?.headers;
+        if ((isFallback || (saved?.provider === provider && saved?.baseUrl === url)) && configured) {
+          Object.assign(headers, llmProvider.customHeaders({ headers: configured }));
+        }
         const r = await fetch(`${url}/models`, { signal: ctrl.signal, headers });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const data = (await r.json()) as { data?: unknown };
@@ -472,27 +660,28 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
         break;
       }
 
+      // Cloud TTS only: the model field under Settings → TTS.
+      case 'elevenlabs': {
+        // Same resolution as voice discovery and speech: a key saved in
+        // Settings counts when ElevenLabs is the cloud provider, else the env.
+        await settings.load();
+        const apiKey = elevenLabsKey().trim();
+        if (!apiKey) throw new Error('ElevenLabs API key not set');
+        const r = await fetch('https://api.elevenlabs.io/v1/models', {
+          signal: ctrl.signal,
+          headers: { 'xi-api-key': apiKey },
+        });
+        if (!r.ok) throw new Error(`ElevenLabs HTTP ${r.status}`);
+        models = elevenLabsTtsModelIds(await r.json());
+        break;
+      }
+
       case 'openrouter': {
         const url = scope === 'embedding'
           ? 'https://openrouter.ai/api/v1/models?output_modalities=embeddings'
           : 'https://openrouter.ai/api/v1/models';
         const r = await fetch(url, { signal: ctrl.signal });
         if (!r.ok) throw new Error(`OpenRouter HTTP ${r.status}`);
-        const data = (await r.json()) as { data?: unknown };
-        models = Array.isArray(data?.data)
-          ? (data.data as { id?: unknown }[]).map((m) => m?.id).filter((id): id is string => typeof id === 'string').sort()
-          : [];
-        break;
-      }
-
-      case 'requesty': {
-        const apiKey = resolveKey('REQUESTY_API_KEY');
-        if (!apiKey) throw new Error('REQUESTY_API_KEY not set');
-        const r = await fetch(`${llmProvider.DEFAULT_REQUESTY_BASE_URL}/models`, {
-          signal: ctrl.signal,
-          headers: { 'Authorization': `Bearer ${apiKey}` },
-        });
-        if (!r.ok) throw new Error(`Requesty HTTP ${r.status}`);
         const data = (await r.json()) as { data?: unknown };
         models = Array.isArray(data?.data)
           ? (data.data as { id?: unknown }[]).map((m) => m?.id).filter((id): id is string => typeof id === 'string').sort()
@@ -522,8 +711,24 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
         break;
       }
 
-      default:
-        return res.json({ ok: false, models: [], provider, error: `unknown provider: ${provider}` });
+      default: {
+        // A fixed-endpoint OpenAI-compatible gateway: {base}/models with its key
+        // as a Bearer.
+        const gw = openaiCompatibleGateway(provider);
+        if (!gw) return res.json({ ok: false, models: [], provider, error: `unknown provider: ${provider}` });
+        const apiKey = resolveKey(gw.envVar);
+        if (!apiKey) throw new Error(`${gw.envVar} not set`);
+        const r = await fetch(`${gw.openaiCompatible.baseUrl}/models`, {
+          signal: ctrl.signal,
+          headers: { 'Authorization': `Bearer ${apiKey}` },
+        });
+        if (!r.ok) throw new Error(`${gw.label} HTTP ${r.status}`);
+        const data = (await r.json()) as { data?: unknown };
+        models = Array.isArray(data?.data)
+          ? (data.data as { id?: unknown }[]).map((m) => m?.id).filter((id): id is string => typeof id === 'string').sort()
+          : [];
+        break;
+      }
     }
 
     // Mixed-list providers only; the rest were already filtered by their API.
@@ -533,7 +738,8 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
 
     res.json({ ok: true, models, provider });
   } catch (err: unknown) {
-    res.json({ ok: false, models: [], provider, error: (err as { message?: string })?.message || 'discovery failed' });
+    const hint = target ? unreachableLlmHint(err, target, targetName) : null;
+    res.json({ ok: false, models: [], provider, error: hint || (err as { message?: string })?.message || 'discovery failed' });
   } finally {
     clearTimeout(timer);
   }
@@ -545,10 +751,22 @@ router.get('/settings/llm/models', requireAdmin, async (req, res) => {
 // query params so the bearer token never rides a URL access logs capture.
 // Always 200s with { ok, dim, code, message }.
 router.post('/settings/embedding/probe', requireAdmin, async (req, res) => {
-  const overrides: Record<string, string> = {};
-  for (const k of ['provider', 'model', 'baseUrl', 'ollamaUrl', 'apiKey']) {
+  const overrides: Partial<EmbeddingCfg> = {};
+  for (const k of ['provider', 'model', 'baseUrl', 'ollamaUrl', 'apiKey'] as const) {
     const v = (req.body || {})[k];
     if (typeof v === 'string' && v.trim()) overrides[k] = v.trim();
+  }
+  const keyIssue = overrides.apiKey ? secretValueIssue(overrides.apiKey) : null;
+  if (keyIssue) return res.json({ ok: false, dim: null, code: 'invalid', message: keyIssue });
+  if ((req.body || {}).headers !== undefined) {
+    try {
+      const saved = settings.get().embedding?.headers || {};
+      // An empty map inherits the chat leg's headers only when the probe
+      // targets the same service — resolveEmbeddingCfg owns that rule.
+      overrides.headers = applyCustomHeadersPatch(saved, req.body.headers, 'embedding');
+    } catch (err: unknown) {
+      return res.json({ ok: false, dim: null, code: 'invalid', message: (err as Error).message });
+    }
   }
   try {
     const r = await probeEmbeddingConfig(overrides);

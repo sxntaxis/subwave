@@ -1,6 +1,4 @@
 'use client';
-// A checklist, not one of the five bound shapes — wired through its own
-// `useController` on the whole `skills` array field.
 import { useController, type Control } from 'react-hook-form';
 import type { PersonasFormValues, SkillCatalogEntry } from './types';
 import { Card, Toggle } from '../ui';
@@ -20,13 +18,13 @@ export function PersonaSkillsCard({ index, control, skillCatalog }: PersonaSkill
   const enabledSkills = skillCatalog.filter(s => s.enabled !== false);
   return (
     <Card flat title="Skills" sub="autonomous segments this persona runs">
-      <p className="mb-2.5 max-w-[70ch] text-[12px] leading-[1.6] text-muted">
-        When this persona is on air, only the skills ticked here can fire. Skills
-        disabled station-wide on the <strong>Skills</strong> page are not listed.
+      <p className="mb-2.5 max-w-[70ch] text-[12px] leading-snug text-muted">
+        Only the skills ticked here can fire while this persona is on air. Skills
+        switched off on the <strong>Skills</strong> page aren&apos;t listed.
       </p>
       {enabledSkills.length === 0 ? (
         <span className="text-[12px] text-muted">
-          No skills enabled station-wide — enable some on the Skills page first
+          No skills are on station-wide. Turn some on from the Skills page.
         </span>
       ) : (
         <div className="grid gap-x-8 sm:grid-cols-2">

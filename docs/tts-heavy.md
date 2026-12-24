@@ -230,20 +230,44 @@ Remove the line to return to the CPU analyzer. This remains opt-in because the
 GPU overlay must not be enabled by default on CPU-only hosts.
 
 That swaps the `analyzer` service to the `subwave-analyzer-cuda` image (heavy +
-cu124 torch wheels) and hands it the GPU. Requirements: the NVIDIA driver +
+torch/torchaudio 2.7.1 cu128 wheels, including RTX 50-series Blackwell support)
+and hands it the GPU. Those wheels start at Turing (RTX 20-series, GTX
+16-series). For an older card, a GTX 10-series for example, add the tag named
+for its architecture to `.env`, which picks the cu124 build (torch 2.6.0):
+
+```dotenv
+ANALYZER_CUDA_TAG=pascal
+```
+
+[The tag table](internals/infrastructure.md#aio-cuda-tags) lists every card's
+tag. Leave it unset on a newer card: the overlay then follows
+`SUBWAVE_VERSION` like every other image. See the [PyTorch 2.7 release notes](https://pytorch.org/blog/pytorch-2-7/).
+Requirements: the NVIDIA driver +
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
 — nothing else; the CUDA runtime rides inside the image. The worker picks the
-device itself (`ANALYZE_DEVICE=auto`): if the GPU isn't actually visible it logs
-a warning and falls back to CPU rather than failing the pass. `ANALYZER_HEAVY`
+device itself (`ANALYZE_DEVICE=auto`): it runs one small test op on the card
+first, and if the GPU isn't visible, or the image has no kernels for it (a
+GTX 10-series card on the cu128 build reports "no kernel image"), it logs a
+warning naming the card and the image tag that suits it, then falls back to
+CPU rather than failing the pass. An explicit `ANALYZE_DEVICE=cuda` falls back
+the same way. CPU still runs CLAP and Demucs, but Demucs on CPU is slow (tens of
+seconds a track), so treat that warning as something to fix. `ANALYZER_HEAVY`
 is irrelevant while the overlay is applied — the image is overridden outright.
 
 Running the **all-in-one** container instead? It has no `analyzer` service to
-swap, so there's no overlay: pull the `subwave-aio-cuda` tag (the heavy AIO built
-on the same cu124 wheels) and hand the container the GPU directly. Steps for
-Unraid, including the driver plugin and the extra parameters, are in
+swap, so there's no overlay: pull `subwave-aio-cuda` at the tag named for your
+card's architecture ([the tag table](internals/infrastructure.md#aio-cuda-tags);
+`:latest` needs Turing or newer) and hand the container the GPU directly. Steps
+for Unraid, including the driver plugin and extra parameters, are in
 [unraid.md](unraid.md#acoustic-analysis-default-on--expressive-voices-opt-in);
 anywhere else it's `--gpus all` on your `docker run`. Everything below about
 device selection and VRAM applies there unchanged.
+
+For in-container analyzer maintenance, `pip` now targets the analyzer venv in
+both images. For example, `docker exec subwave pip list` on an AIO container
+named `subwave`, or `docker exec sub-wave-analyzer pip list` on the split stack.
+The AIO keeps system `python3` first on PATH; to run Python with analyzer
+packages, use `/opt/analyzer/venv/bin/python` explicitly.
 
 Sharing the card with a local TTS or LLM? The worker plays nice: after ~5
 minutes with no CLAP/Demucs use it drops its models out of VRAM and reloads
@@ -303,9 +327,19 @@ The default is `1`, preserving the existing single-flight pass. Values `2`–`4`
 are sensible starting points for a remote GPU, with a supported maximum of `8`.
 Each sidecar worker is an independent Python process and may load its own CLAP
 and Demucs models, so raising the value increases CPU, RAM and VRAM use as well
-as network and Navidrome/source-server demand. A mismatch is safe but effective
-parallelism is limited by the smaller usable side. This is an operator tuning
-trade-off, not a guaranteed speedup.
+as network and Navidrome/source-server demand. For the analysis pass a mismatch
+is safe, and effective parallelism is limited by the smaller usable side. With
+pick-time stems on (Settings → Stems), the pool size also decides whether a
+stem-blend render may run while a separation holds a worker: at 2 or more it
+goes ahead, expecting a free member. The controller takes the smaller of its
+own value and the one the sidecar reports on `/health` (`analyze_concurrency`),
+so a controller set higher than its sidecar no longer sends a render to wait
+behind the separation. An analyzer image from before that field reports
+nothing, and there the controller's value stands alone: a controller set
+higher costs one render per separation that waits out its budget (up to 60 s,
+holding the track sender) and falls back to the plain crossfade, so keep the
+two equal, or update the analyzer. This is an operator tuning trade-off, not a
+guaranteed speedup.
 
 A same-path state mount is therefore **recommended for throughput, but required
 only for stem caching**. Stem rendering writes into `state/stems/`; a remote
@@ -318,7 +352,10 @@ So, on the GPU host:
 services:
   analyzer:
     # -heavy is CLAP + Demucs on the CPU, and is amd64-only. For the GPU, swap
-    # in subwave-analyzer-cuda and add the `deploy:` block below.
+    # in subwave-analyzer-cuda and add the `deploy:` block below. :latest
+    # needs Turing (RTX 20-series) or newer; an older card takes the tag named
+    # for its architecture, such as subwave-analyzer-cuda:pascal for a GTX
+    # 10-series (docs/internals/infrastructure.md#aio-cuda-tags).
     image: ghcr.io/perminder-klair/subwave-analyzer-heavy:latest
     restart: unless-stopped
     ports:
@@ -421,7 +458,7 @@ COMPOSE_PROFILES=tts-heavy
 
 Then **Pull & Up** the stack as usual. `COMPOSE_PROFILES` is read by Docker
 Compose itself, so the sidecar starts without any CLI flag. See
-[`unraid.md`](unraid.md#acoustic-analysis--expressive-voices-the-tts-heavy-sidecar)
+[`unraid.md`](unraid.md#acoustic-analysis-default-on--expressive-voices-opt-in)
 for the Unraid-specific walkthrough.
 
 ### Run just one engine (Chatterbox *or* PocketTTS)
@@ -448,6 +485,22 @@ alongside `engines: [...]` (what it can speak with right now), so you can
 confirm the selection took. An empty or all-typo value falls back to loading
 both, so a bad entry never silently disables all heavy TTS.
 
+### PocketTTS languages
+
+PocketTTS speaks English, French, German, Italian, Spanish, Portuguese and
+Dutch, with one model for each. The **language set on the DJ** (Personas) picks
+the model; a blank language, or one not on that list, uses English. The voice
+doesn't matter here: any built-in voice can speak any of them, in its own accent.
+To force one language for every PocketTTS line, set **Settings → Voice → Model
+language override**.
+
+The first line in a new language downloads its model (about 220 MB), and that one
+line may air in the rescue voice while it does. Each language in use takes about
+420 MB of RAM, up to three at once.
+
+None of the 27 built-in voices needs a Hugging Face token. Only a voice you clone
+from your own `.wav` does (`HF_TOKEN`).
+
 ### A house Chatterbox voice for personas that have none
 
 Chatterbox clones a voice from a reference WAV, and normally each persona
@@ -462,8 +515,8 @@ CHATTERBOX_REFERENCE_WAV=/var/sub-wave/voices/house.wav
 ```
 
 Then `docker compose --profile tts-heavy up -d`. A persona's own voice always
-wins; this only fills the gap. The all-in-one image reads the same variable for
-its in-process Chatterbox — before #1591 the sidecar was the odd one out, and
+wins; this only fills the gap. An in-process Chatterbox (a controller image built
+with `WITH_CHATTERBOX=1`) reads the same variable — before #1591 the sidecar was the odd one out, and
 setting this with `--profile tts-heavy` did nothing.
 
 ### Let an idle engine go (memory back while the station is quiet)
@@ -592,6 +645,105 @@ see basic BPM/key working but vocal or "sounds-like" data missing, you're on the
 lean analyzer — enable the heavy tier with `ANALYZER_HEAVY=1`
 ([above](#enabling-sounds-like--vocals-the-heavy-tier)), not by pulling `tts-heavy`.
 
+### Real downbeats with Beat This
+
+Legacy grids are the default. In **Settings → Library Tagger → Advanced → Beat
+grids**, choose **Whole-track (Beat This)** to opt in to whole-recording
+measurements and use them for transitions. The same panel can prepare or
+re-measure grids. Switching back to Legacy keeps saved whole-track grids for
+later use.
+
+`ANALYZE_DOWNBEATS=beat-this` does not choose Whole-track: it enables
+[Beat This!](https://github.com/CPJKU/beat_this) for the existing head and tail
+windows only, and a station that set it keeps Legacy timing on air until an
+operator picks Whole-track here. The standard analyzer and AIO images include the CPU `small0` model.
+Whole-track records accept the pinned `small0` and `final0` exports. `small0`
+is the default. `final0` is not baked into the common images: its ONNX export
+is about 82 MB, versus 9.6 MB for `small0`. The analyzer can use it when the
+file is mounted into the container and `BEAT_THIS_MODEL` points to it. The
+CUDA analyzer runs that ONNX export through its CUDA provider; the recorded
+model and checksum identify which export produced each grid.
+
+Download the published `final0` export and check it:
+
+```bash
+sudo mkdir -p /srv/models
+sudo curl -fsSLo /srv/models/beat_this-final0.onnx \
+  https://github.com/perminder-klair/subwave/releases/download/beat-this-final0-v1/beat_this-final0.onnx
+echo "32530cda7a47f42876ee0b4f6adf33ce813be7584536f87ca069a9dff95279ed  /srv/models/beat_this-final0.onnx" | sha256sum -c -
+```
+
+Then add this to a local Compose override:
+
+```yaml
+services:
+  analyzer:
+    environment:
+      - BEAT_THIS_MODEL=/models/beat_this-final0.onnx
+    volumes:
+      - /srv/models/beat_this-final0.onnx:/models/beat_this-final0.onnx:ro
+```
+
+The `final0` export can also be rebuilt with `tools/beat-this/export.py`. An
+ONNX export is not byte-identical across machines, so a rebuild may get a
+different checksum, and the station measures only with the registered
+`final0` files (`tools/beat-this/README.md`, the model register): the release
+asset above and the first export,
+`6ea0954f813f58cd945bd9215c0ed39330e811baa428ede6576bc32149eca965`.
+The CPU ONNX runtime adds 53 MiB to the analyzer venv on amd64 and 46 MiB on
+arm64; the shipped `small0` model is 9.6 MB. These are the measured runtime
+and model deltas, independent of the rest of the image.
+
+The station prepares missing grids for eligible queued or airing tracks one
+at a time. Playback continues while the analyzer works, and a later play can
+use the saved grid.
+
+To prepare a selected track on demand, send an authenticated
+`POST /api/library/track/{id}/beat-grid` using its library track ID. The analyzer
+reads the complete recording and saves beats and downbeats in the library DB.
+The response says whether it measured a new grid or reused one for the same
+recording. Turning the setting off keeps the saved grids for re-use.
+
+On-demand preparation uses CUDA when the CUDA analyzer can run it. The API
+accepts `?device=auto`, `?device=cpu`, or `?device=gpu`. New measurements report
+the device used and the reason for any CPU fallback. Library backfills and re-measurement use CUDA when available. The **Pick-time
+device** setting controls background grid preparation on queued or airing tracks
+and defaults to CPU.
+
+In DJ mode with pair-aware transitions enabled, a saved grid can start a
+plain crossfade on a nearby outgoing downbeat. It can also capture a measured
+bar for an exit loop, align the chop gate, or time the washout echo to the
+outgoing beat. The mixer checks that its download from the music server
+matches the measured recording and uses the usual timing when the check fails
+or the measured timing does not fit.
+
+On the licence: Beat This!'s code and weights are MIT, but upstream says some
+of its training audio is copyrighted
+([CPJKU/beat_this#18](https://github.com/CPJKU/beat_this/issues/18),
+[#21](https://github.com/CPJKU/beat_this/issues/21)). That is why it stays
+opt-in, and why it will be looked at again before it is ever on by default.
+
+Two things change besides the cue bars. A track whose opening or ending has
+no steady beat (ambient, spoken, beatless) now gets no bar grid there, so it
+stops being offered for a stem blend on that side instead of blending on a
+guessed grid. And the stem blend's tempo check still uses librosa's BPM, which
+is sometimes half or double the real tempo, so a few pairs it lets through or
+holds back won't change.
+
+Existing window grids stay available until those windows are analysed again.
+To try the switch on a few familiar tracks, remeasure just their head and tail
+windows:
+
+```bash
+docker compose exec controller npx tsx src/music/analyze-library.ts --facets head,tail --ids <id>,<id>
+```
+
+A local-venv backend needs `onnxruntime==1.27.0` installed and
+`BEAT_THIS_MODEL` pointing at the model file included in the analyzer images:
+[`beat_this-small0.onnx`](https://github.com/perminder-klair/subwave/releases/download/beat-this-small0-v1/beat_this-small0.onnx)
+(sha256 `5cff50fb031bc4a4…`; `tools/beat-this/README.md` has the full hash and
+how to rebuild it).
+
 ### Running analysis without a sidecar (dev / offline)
 
 The analyzer has a third backend: a **local Python venv** with `librosa`
@@ -607,15 +759,15 @@ contributors on a dev machine; production should use a sidecar.
    a default service, so a plain `docker compose up -d` should start it — if
    nothing lists, it was stopped or scaled out. Bring it back with
    `docker compose up -d analyzer`. (On the AIO there's no separate container —
-   analysis runs in-process; skip to step 3.) If you only run the `tts-heavy`
-   sidecar for its analysis, check `docker ps --filter name=tts-heavy` instead.
+   analysis runs in-process; confirm `ANALYZE_PYTHON` is configured rather than
+   looking for a sidecar.)
 2. **Is it reachable?** `docker exec sub-wave-controller wget -qO- http://analyzer:8080/health`
-   (or `http://tts-heavy:8080/health`). No answer → check the logs:
-   `docker logs sub-wave-analyzer`.
+   No answer → check the logs: `docker logs sub-wave-analyzer`. If the analyzer
+   is hosted elsewhere, run the same `/health` check against `ANALYZE_URL`.
 3. **Did the model still warm up?** The first *sounds-like/vocals* run downloads
    CLAP/Demucs weights into the analyzer's HF cache; the `/health` probe may
    report not-ready for a minute or two on a cold start. Give it time, then
-   re-check the admin panel — the probe re-runs every ~30s, so it flips to
+   re-check the admin panel — the probe re-runs about once a minute, so it flips to
    available on its own. (Plain bpm/key/loudness needs no download.)
    If it never warms up, the download itself is the usual reason — see
    [the heavy image needs to reach huggingface.co once](#the-heavy-image-needs-to-reach-huggingfaceco-once).

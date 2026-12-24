@@ -1,20 +1,8 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-/* Dark variant. BOTH routes have to be in it. shadcn's stock recipe matches
-   [data-theme='dark'] alone, safe there because next-themes always writes the
-   attribute; this app REMOVES it (lib/theme.ts THEME_INIT_SCRIPT) to hand the
-   document back to prefers-color-scheme. A listener on a dark OS who never
-   touched the switcher then carries no attribute, and an attribute-only variant
-   left every `dark:` utility unapplied — light-tuned raw values on a fully dark
-   page. The media arm mirrors the :root block's condition exactly, the
-   :not([data-theme='light']) guard included, so a listener who pinned LIGHT on a
-   dark OS still reads light. Keep the two conditions in step.
-
-   Do NOT switch this to the `.dark` class `syncDarkClass` maintains: no CSS
-   targets it, and its prefers-color-scheme listener only feeds React state — a
-   live OS flip repaints the tokens (pure CSS) while the class goes stale, the
-   same styles-disagree-with-palette bug in a new coat. */
+/* Match both explicit dark themes and a dark OS without a light override. Keep the media condition
+   aligned with :root; the .dark class can lag behind live OS changes. */
 @custom-variant dark {
   &:where([data-theme='dark'], [data-theme='dark'] *) {
     @slot;
@@ -43,6 +31,7 @@
   --color-scrollbar: var(--scrollbar);
   --color-scrollbar-hover: var(--scrollbar-hover);
   --color-field: var(--field);
+  --color-bar: var(--bar-bg);
 
   /* Depth + hierarchy tokens (theme foundation): surface, a third ink rung under
      ink → muted, a crisp hairline vs the soft border, a second accent + tint.
@@ -119,7 +108,6 @@
     --scrollbar: rgba(22, 20, 18, 0.25);
     --scrollbar-hover: rgba(22, 20, 18, 0.5);
     --drawer-shadow: -30px 0 60px -20px rgba(0, 0, 0, 0.15);
-    --grain-color: 0.4 0.35 0.3; /* feColorMatrix RGB triplet for paper grain */
     --grain-alpha: 0.4;
     --grain-blend: multiply;
     color-scheme: light;
@@ -168,6 +156,12 @@
        gets a real value, and so the sidebar's mobile drawer resolves its fills
        even though Radix portals it to <body>, outside .admin-root. */
     --card-bg: var(--surface);
+    /* Header and footer bars (dialog and card heads, table heads, save bars):
+       one step of ink off the surface they sit on, so a bar reads as chrome and
+       not as content. Mixed from --surface, which is what a card's body is, so
+       it lifts in dark themes and shades in light ones. Opaque, because sticky
+       bars have rows scrolling under them. */
+    --bar-bg: color-mix(in oklab, var(--surface) 90%, var(--ink));
     --page-bg: color-mix(in oklab, var(--bg) 90%, var(--ink));
     /* The sidebar rail sits ~6% darker than the admin page. "Darker" flips
        direction per mode: toward --ink in light, toward black in the dark
@@ -180,6 +174,44 @@
     --sidebar-accent-foreground: var(--ink);
     --sidebar-border: var(--line);
     --sidebar-ring: var(--accent);
+    /* Booth glass: the admin rail and top bar are smoked studio glass
+       (`.admin-booth` in the ADMIN block). Smoke darkens like
+       --sidebar does: toward --ink here, toward black in the dark overrides.
+       The fills turn opaque wherever backdrop-filter is stripped (html.lite,
+       reduced motion), or text would show through an unblurred pane. */
+    --booth-smoke: var(--ink);
+    --booth-sheen: rgba(255, 255, 255, 0.55);
+    --booth-fill: color-mix(in oklab, var(--sidebar) 52%, transparent);
+    --booth-tile: color-mix(in oklab, var(--card-bg) 22%, transparent);
+    --booth-edge: color-mix(in oklab, var(--ink) 28%, transparent);
+    --booth-blur: var(--glass-frost);
+    /* Glass, one material for every pane that blurs the page (the booth, the
+       listener drawer, the classic top bar, the Observatory's controls): two
+       depths of frost and a two-sided rim. Real glass catches light on the edge
+       that faces it and darkens on the one that faces away, so a pane lights
+       its top edge (--glass-rim-light) and shades its bottom one
+       (--glass-rim-shade) rather than drawing one flat line. Both rims follow
+       the booth's sheen and smoke, so dark themes get a fainter light edge and
+       a deeper shade. The opaque fallbacks below (reduced motion, html.lite, no
+       backdrop-filter) only swap the fills; the rims stay, since they cost
+       nothing and still read as an edge on a flat pane. */
+    --glass-frost: blur(18px) saturate(1.5) brightness(0.97);
+    --glass-frost-deep: blur(28px) saturate(1.9) brightness(1.07);
+    --glass-rim-light: var(--booth-sheen);
+    --glass-rim-shade: color-mix(in oklab, var(--booth-smoke) 14%, transparent);
+    --glass-rim: inset 0 1px 0 var(--glass-rim-light), inset 0 -1px 0 var(--glass-rim-shade);
+    /* Drawer glass: the listener Sheet (components/ui/sheet.tsx) is a thin --bg
+       wash that only its backdrop blur makes readable. It turns opaque wherever
+       the booth fills do, and where backdrop-filter is unsupported, or the
+       now-playing text shows through it (#2132). */
+    --drawer-fill: color-mix(in oklab, var(--bg) 30%, transparent);
+    /* The classic skin's top bar (skins/classic/TopBar.tsx) is the same kind of
+       blurred wash, and goes opaque in the same places. */
+    --topbar-fill: color-mix(in oklab, var(--bg) 55%, transparent);
+    /* Text on an accent fill. --bg is the fallback; where relative colour is
+       supported it is near-white on a dark accent and near-black on a light
+       one, so Phosphor's amber and Blueprint's sky blue stay legible. */
+    --on-accent: var(--bg);
     /* Default display + mono faces. A theme overrides --display-font/--mono-font
      with a curated id, resolved to a family stack in lib/theme. */
     --display-font: var(--font-fraunces);
@@ -199,13 +231,14 @@
         --scrollbar: rgba(236, 230, 220, 0.25);
         --scrollbar-hover: rgba(236, 230, 220, 0.5);
         --drawer-shadow: -30px 0 60px -20px rgba(0, 0, 0, 0.7);
-        --grain-color: 0.55 0.5 0.45;
         --grain-alpha: 0.25;
         --grain-blend: screen;
         /* Admin page deepens slightly in dark mode. */
         --page-bg: color-mix(in oklab, var(--bg) 88%, var(--ink));
         /* Sidebar darker than the page — toward black, since --ink is light here. */
         --sidebar: color-mix(in oklab, var(--page-bg), #000 8%);
+        --booth-smoke: #000;
+        --booth-sheen: rgba(255, 255, 255, 0.1);
         color-scheme: dark;
     }
 }
@@ -222,13 +255,22 @@
     --scrollbar: rgba(236, 230, 220, 0.25);
     --scrollbar-hover: rgba(236, 230, 220, 0.5);
     --drawer-shadow: -30px 0 60px -20px rgba(0, 0, 0, 0.7);
-    --grain-color: 0.55 0.5 0.45;
     --grain-alpha: 0.25;
     --grain-blend: screen;
     --page-bg: color-mix(in oklab, var(--bg) 88%, var(--ink));
     /* Sidebar darker than the page — toward black, since --ink is light here. */
     --sidebar: color-mix(in oklab, var(--page-bg), #000 8%);
+    --booth-smoke: #000;
+    --booth-sheen: rgba(255, 255, 255, 0.1);
     color-scheme: dark;
+}
+
+/* Lightness 0.66 is the flip point: every built-in accent below it takes white
+   text, every one above it black. */
+@supports (color: oklch(from red l c h)) {
+    :root {
+        --on-accent: oklch(from var(--accent) clamp(0.16, (0.66 - l) * 1000, 0.99) 0 0);
+    }
 }
 
 html,
@@ -256,15 +298,10 @@ body {
 
 /* font-optical-sizing:auto lets Fraunces' opsz axis tune contrast to the rendered
    size — delicate at body, dramatic at the masthead. */
-.bs-wordmark,
-.bs-hero-title,
 .bs-section h2,
 .bs-setup-hero h1,
 .bs-step-body h3,
-.bs-navidrome-copy h2,
 .bs-news-hero h1,
-.bs-news-lead-headline,
-.bs-news-headline,
 .bs-article-head h1,
 .bs-prose h2,
 .bs-prose h3,
@@ -273,8 +310,8 @@ body {
     font-optical-sizing: auto;
 }
 
-/* The masthead wordmark + news-hero H1 relax their letter-spacing at their own
-   definitions below (those win the cascade): the tight tracking tuned for mono
+/* The news-hero H1 relaxes its letter-spacing at its own
+   definition below (that wins the cascade): the tight tracking tuned for mono
    crowds Fraunces' serifs. */
 
 /* Data face — anything that needs tabular, fixed-advance glyphs. */
@@ -285,8 +322,6 @@ body {
 .admin-root .track-row .dur,
 .admin-root .log .t,
 .admin-root .term,
-.bs-news-ver,
-.bs-frame-url,
 .bs-code,
 .bs-code-inline,
 .bs-code-lang,
@@ -326,6 +361,52 @@ body::after {
 }
 :root[data-theme="dark"] body::after {
     background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/><feColorMatrix values='0 0 0 0 0.55  0 0 0 0 0.5  0 0 0 0 0.45  0 0 0 0.4 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+}
+
+/* Theme texture + finish (--texture / --finish) dress the player stage only;
+   the admin console keeps plain surfaces. lib/theme mirrors each token onto
+   <html> as data-texture / data-finish, and an unset token leaves these inert.
+   Isolated so the overlay's z-index and blend stay inside the stage, which in
+   a showcase embed is an absolute box on someone else's page. */
+.sw-theme-stage {
+    isolation: isolate;
+}
+.sw-theme-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 90;
+    pointer-events: none;
+    display: none;
+}
+/* Scanlines every 3px under a tube vignette. */
+html[data-texture="scanline"] .sw-theme-stage::after {
+    display: block;
+    background-image:
+        repeating-linear-gradient(to bottom, rgba(0, 0, 0, 0.34) 0 1px, transparent 1px 3px),
+        radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.6) 100%);
+}
+/* An ink halftone screen over paper tooth, multiplied into the stock. It lies
+   over the type too, so it stays light enough not to speckle small text. */
+html[data-texture="halftone"] .sw-theme-stage::after {
+    display: block;
+    background-image:
+        radial-gradient(circle, color-mix(in oklab, var(--ink) 16%, transparent) 0.7px, transparent 1.25px),
+        url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='220' height='220'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .32  0 0 0 0 .26  0 0 0 0 .18  0 0 0 .6 0'/></filter><rect width='220' height='220' filter='url(%23n)'/></svg>");
+    background-size: 5px 5px, 220px 220px;
+    mix-blend-mode: multiply;
+    opacity: 0.5;
+}
+/* The finish re-filters every frame the skin paints, so lite mode drops it.
+   WebKit (html.webkit, lib/platform) drops it too: it runs url() filters in
+   software over the whole stage on every repaint, which held desktop Safari to
+   13-19 fps on AXO and janked iPads on every skin. Safari keeps the texture.
+   Filters live in components/ThemeFinishFilters.tsx. */
+html[data-finish="bloom"]:not(.lite):not(.webkit) .sw-theme-stage {
+    filter: url(#sw-finish-bloom);
+}
+html[data-finish="misregister"]:not(.lite):not(.webkit) .sw-theme-stage {
+    filter: url(#sw-finish-misregister);
 }
 
 /* Ink-tinted scrollbars used inside drawers and any internal scroll areas. */
@@ -383,51 +464,6 @@ body::after {
     }
 }
 
-/* Booth Sprite ("the buddy"). Only the keyframes live here — geometry and colour
-   are inline in components/BoothBuddy.tsx. Collapsed under reduced motion below. */
-@keyframes buddy-breathe {
-    0%,
-    100% {
-        transform: translateY(0);
-    }
-    50% {
-        transform: translateY(-2px);
-    }
-}
-@keyframes buddy-pulse {
-    0% {
-        transform: translate(-50%, -50%) scale(1);
-        opacity: 0.55;
-    }
-    100% {
-        transform: translate(-50%, -50%) scale(3.2);
-        opacity: 0;
-    }
-}
-@keyframes buddy-blink {
-    0%,
-    92%,
-    100% {
-        transform: scaleY(1);
-    }
-    96% {
-        transform: scaleY(0.12);
-    }
-}
-@keyframes buddy-z {
-    0% {
-        transform: translateY(0) translateX(0);
-        opacity: 0;
-    }
-    20% {
-        opacity: 1;
-    }
-    100% {
-        transform: translateY(-14px) translateX(5px);
-        opacity: 0;
-    }
-}
-
 /* Ripple rings behind the now-playing artwork. Each circle inherits its own --i
    so the breathing is staggered. */
 @keyframes sw-ripple {
@@ -443,16 +479,6 @@ body::after {
     animation: sw-ripple 2s ease calc(var(--i, 0) * 0.2s) infinite;
 }
 
-@keyframes sw-success-in {
-    from {
-        opacity: 0;
-        transform: translateY(6px);
-    }
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
 @keyframes sw-pulse {
     0%,
     100% {
@@ -461,9 +487,6 @@ body::after {
     50% {
         opacity: 1;
     }
-}
-.sw-success-in {
-    animation: sw-success-in 240ms ease-out both;
 }
 .sw-pulse {
     animation: sw-pulse 1.4s ease-in-out infinite;
@@ -515,17 +538,33 @@ body::after {
     animation: v3-blink 1s steps(1) infinite;
 }
 
-/* Tune-in gate — expanding ink ring on the play disc. */
+/* Tune-in gate — expanding ink ring on the play disc. A disc behind the 92px
+   button scales out to 144px and fades, the same ring the 26px box-shadow
+   spread drew, but on transform + opacity: an animated box-shadow repainted
+   the full-viewport, backdrop-blurred overlay every frame until the tap, which
+   WebKit does on the CPU. */
 @keyframes v3-tunein-pulse {
     0% {
-        box-shadow: 0 0 0 0 color-mix(in oklab, var(--ink) 35%, transparent);
+        transform: scale(1);
+        opacity: 1;
     }
     70%,
     100% {
-        box-shadow: 0 0 0 26px color-mix(in oklab, var(--ink) 0%, transparent);
+        transform: scale(1.5652);
+        opacity: 0;
     }
 }
 .v3-tunein-pulse {
+    position: relative;
+}
+.v3-tunein-pulse::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: color-mix(in oklab, var(--ink) 35%, transparent);
     animation: v3-tunein-pulse 2s ease-out infinite;
 }
 
@@ -571,19 +610,11 @@ body::after {
 }
 
 /* Art-derived ambient wash — two radial pools tinted from the current cover art
-   (hooks/useCoverColors.ts), above --bg and below all content. The tint vars are
-   registered as <color> @properties so they cross-fade on track change instead
-   of snapping. */
-@property --cover-tint {
-    syntax: "<color>";
-    inherits: false;
-    initial-value: transparent;
-}
-@property --cover-tint-2 {
-    syntax: "<color>";
-    inherits: false;
-    initial-value: transparent;
-}
+   (hooks/useCoverColors.ts), above --bg and below all content. A new tint
+   crossfades in on the hidden one of two stacked layers (classic/CoverAmbient
+   .tsx, skins/crossfade.ts), so each layer's pools paint once. Transitioning
+   the tint colours instead (registered <color> properties) repainted both
+   viewport-sized gradients every frame of the fade, on the CPU in WebKit. */
 /* TODO(skins-colocation): the .v3-cover-* block is classic-private and should
    eventually move to a co-located classic module (shared v3- primitives stay
    global). Deferred so the contrast retune below isn't tangled with a move. */
@@ -591,6 +622,15 @@ body::after {
     position: absolute;
     inset: 0;
     pointer-events: none;
+    opacity: 0;
+    transition: opacity 1.1s ease;
+}
+.v3-cover-ambient.v3-cover-ambient-on {
+    opacity: 1;
+}
+.v3-cover-ambient-layer {
+    position: absolute;
+    inset: 0;
     opacity: 0;
     background-image:
         radial-gradient(
@@ -603,18 +643,20 @@ body::after {
             color-mix(in oklab, var(--cover-tint-2) 32%, transparent) 0,
             transparent 72%
         );
-    transition:
-        --cover-tint 1.1s ease,
-        --cover-tint-2 1.1s ease,
-        opacity 1.1s ease;
+    /* Keep in step with FADE_MS in classic/CoverAmbient.tsx. */
+    transition: opacity 1.1s ease;
 }
-.v3-cover-ambient.v3-cover-ambient-on {
+.v3-cover-ambient-layer.v3-cover-ambient-front {
     opacity: 1;
 }
 /* Soft-light compresses on charcoal, so the dark pools run richer mixes to lift
-   the base. Explicit attribute + media query mirror the paper-grain pattern. */
+   the base. The blend sits on the wrapper: the two layers mix normally and the
+   pair soft-lights onto the page as one wash. Explicit attribute + media query
+   mirror the paper-grain pattern. */
 :root[data-theme="dark"] .v3-cover-ambient {
     mix-blend-mode: soft-light;
+}
+:root[data-theme="dark"] .v3-cover-ambient-layer {
     background-image:
         radial-gradient(
             64% 56% at 20% 36%,
@@ -627,12 +669,11 @@ body::after {
             transparent 72%
         );
 }
-:root[data-theme="dark"] .v3-cover-ambient.v3-cover-ambient-on {
-    opacity: 1;
-}
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) .v3-cover-ambient {
         mix-blend-mode: soft-light;
+    }
+    :root:not([data-theme="light"]) .v3-cover-ambient-layer {
         background-image:
             radial-gradient(
                 64% 56% at 20% 36%,
@@ -645,35 +686,31 @@ body::after {
                 transparent 72%
             );
     }
-    :root:not([data-theme="light"]) .v3-cover-ambient.v3-cover-ambient-on {
-        opacity: 1;
+}
+/* Reduced motion snaps the wrapper's fade (the block further down); snap the
+   tint's crossfade with it. */
+@media (prefers-reduced-motion: reduce) {
+    .v3-cover-ambient-layer {
+        transition: none;
     }
 }
 
-/* Now-playing cover — calm at rest, a CRT glitch when engaged. The channel ghosts
-   are copies of the same art (fed in via --cover on .v3-cover-frame), tinted and
-   screen-blended into chromatic-aberration fringes. "Engaged" = hover/focus OR
-   .v3-cover-live, which CenterStage toggles while the ripple waves run. The
-   hover-only lift stays off .v3-cover-live so the art doesn't jump every time the
-   DJ talks. */
+/* Cover ghosts use --cover. Keep hover lift separate from .v3-cover-live so DJ speech does not move the artwork. */
 .v3-cover-frame {
     cursor: pointer;
     transition:
         transform 0.3s cubic-bezier(0.2, 0.7, 0.2, 1),
         filter 0.3s ease;
 }
-.v3-cover-frame:hover,
 .v3-cover-frame:focus-visible {
     transform: translateY(-1px) scale(1.012);
-}
-.v3-cover-frame:focus-visible {
     outline: none;
 }
 /* Frame wakes from muted to ink on engage. */
 .v3-cover-frame .v3-cover-glitch {
     transition: border-color 0.25s ease;
 }
-.v3-cover-frame:is(:hover, :focus-visible, .v3-cover-live) .v3-cover-glitch {
+.v3-cover-frame:is(:focus-visible, .v3-cover-live) .v3-cover-glitch {
     border-color: var(--ink);
 }
 
@@ -704,11 +741,11 @@ body::after {
     background-image: linear-gradient(#16d6cf, #16d6cf), var(--cover);
     background-blend-mode: multiply;
 }
-.v3-cover-frame:is(:hover, :focus-visible, .v3-cover-live) .v3-cover-glitch::before {
+.v3-cover-frame:is(:focus-visible, .v3-cover-live) .v3-cover-glitch::before {
     opacity: 0.55;
     animation: cover-glitch-r 0.55s steps(1) infinite;
 }
-.v3-cover-frame:is(:hover, :focus-visible, .v3-cover-live) .v3-cover-glitch::after {
+.v3-cover-frame:is(:focus-visible, .v3-cover-live) .v3-cover-glitch::after {
     opacity: 0.55;
     animation: cover-glitch-c 0.55s steps(1) infinite;
 }
@@ -729,7 +766,7 @@ body::after {
     transition: opacity 0.18s ease;
     mix-blend-mode: overlay;
 }
-.v3-cover-frame:is(:hover, :focus-visible, .v3-cover-live) .v3-cover-scan {
+.v3-cover-frame:is(:focus-visible, .v3-cover-live) .v3-cover-scan {
     opacity: 0.6;
     animation: cover-scan-sweep 2.4s linear infinite;
 }
@@ -773,7 +810,7 @@ body::after {
     border-bottom-width: 1px;
     border-right-width: 1px;
 }
-.v3-cover-frame:is(:hover, :focus-visible, .v3-cover-live) .v3-cover-tick {
+.v3-cover-frame:is(:focus-visible, .v3-cover-live) .v3-cover-tick {
     opacity: 1;
     transform: scale(1);
 }
@@ -810,6 +847,35 @@ body::after {
     border-radius: 50%;
     background: var(--accent);
     box-shadow: 0 0 0 1px var(--bg);
+}
+
+/* Hover engages only where there is real hover. A touch screen keeps :hover on
+   the cover after a tap (it opens the timeline) until the next tap elsewhere,
+   which left the ghosts and scan sweeping indefinitely: a repaint of blended
+   pixels every frame on an iPad. Same declarations as the engaged rules above. */
+@media (hover: hover) {
+    .v3-cover-frame:hover {
+        transform: translateY(-1px) scale(1.012);
+    }
+    .v3-cover-frame:hover .v3-cover-glitch {
+        border-color: var(--ink);
+    }
+    .v3-cover-frame:hover .v3-cover-glitch::before {
+        opacity: 0.55;
+        animation: cover-glitch-r 0.55s steps(1) infinite;
+    }
+    .v3-cover-frame:hover .v3-cover-glitch::after {
+        opacity: 0.55;
+        animation: cover-glitch-c 0.55s steps(1) infinite;
+    }
+    .v3-cover-frame:hover .v3-cover-scan {
+        opacity: 0.6;
+        animation: cover-scan-sweep 2.4s linear infinite;
+    }
+    .v3-cover-frame:hover .v3-cover-tick {
+        opacity: 1;
+        transform: scale(1);
+    }
 }
 
 @keyframes cover-glitch-r {
@@ -875,18 +941,27 @@ body::after {
     *,
     *::before,
     *::after {
+        /* Unprefixed only: Lightning CSS reads a later -webkit- line as an
+           override of this one and drops it, which left Chrome blurring.
+           The build adds the -webkit- copy Safari needs. */
         backdrop-filter: none !important;
-        -webkit-backdrop-filter: none !important;
+    }
+    /* With no blur, the booth glass panes, the drawer and the top bar go opaque. */
+    :root {
+        --booth-fill: var(--sidebar);
+        --booth-tile: var(--card-bg);
+        --drawer-fill: var(--bg);
+        --topbar-fill: var(--bg);
     }
     .v3-drawer-content,
     .v3-drawer-overlay,
     .v3-alert-overlay,
     .v3-alert-content,
     .v3-blink,
-    .v3-tunein-pulse,
+    .v3-tunein-pulse::after,
     .v3-connecting-pulse,
-    /* The buddy animates via inline `animation:` styles, so override with
-       !important on the wrapper + every descendant span. */
+    /* The buddy (components/BoothBuddy.tsx) animates through its own module
+       classes, so override with !important on the root + every descendant. */
     .v3-buddy,
     .v3-buddy * {
         animation: none !important;
@@ -923,17 +998,27 @@ body::after {
     }
 }
 
-/* Lite (low-power) mode — toggled from the player theme menu or pinned with
-   ?lite=1 (lib/lite.ts). Drops every backdrop-filter blur and animation so weak
-   GPUs stop re-compositing every frame; measured Pi 4 win is ~170% → ~40%
-   Chromium CPU. Transitions are left alone: they fire only on interaction and
-   are not the continuous repaint cost. */
+/* Lite mode disables blur and continuous animation. Keep interaction transitions; Pi 4 Chromium CPU
+   fell from about 170% to 40%. */
 html.lite *,
 html.lite *::before,
 html.lite *::after {
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important; /* unprefixed only, as above */
     animation: none !important;
+}
+html.lite {
+    --booth-fill: var(--sidebar);
+    --booth-tile: var(--card-bg);
+    --drawer-fill: var(--bg);
+    --topbar-fill: var(--bg);
+}
+/* An engine with no backdrop-filter at all never blurs the drawer or the top
+   bar either. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    :root {
+        --drawer-fill: var(--bg);
+        --topbar-fill: var(--bg);
+    }
 }
 /* The animation kill above would leave the ripple a static ring stack for its
    3s burst — hide the rings, matching reduced-motion. */
@@ -949,11 +1034,6 @@ html.lite .sw-ripple-circle {
     letter-spacing: -0.01em;
     font-weight: 800;
     text-wrap: balance;
-}
-.v3-subtitle {
-    font-size: clamp(16px, 2vw, 28px);
-    letter-spacing: 0; /* sans needs no tracking at body/subhead sizes */
-    font-weight: 500;
 }
 .v3-eyebrow {
     font-size: 11px;
@@ -1002,10 +1082,13 @@ html.lite .sw-ripple-circle {
     --fz-dim: color-mix(in oklab, var(--ink) 55%, transparent);
     /* Top edge of the bar — lighter than full ink so it reads as a soft rule. */
     --fz-edge: color-mix(in oklab, var(--ink) 70%, transparent);
-    /* Shelf fill for the deck + the recessed well behind each dial, so the
-       instruments sit in matching wells on every theme. */
-    --fz-panel: color-mix(in oklab, var(--ink) 10%, var(--bg));
-    --fz-well: color-mix(in oklab, var(--ink) 18%, var(--bg));
+    /* Shelf fill for the deck. Opaque, so no cover wash reaches the labels, and
+       light enough that they keep their contrast with the waveform's glow at
+       its loudest on top (TransportBar's underglow). */
+    --fz-panel: color-mix(in oklab, var(--ink) 6%, var(--bg));
+    /* The recessed well behind each dial: ink over the shelf and its glow, so
+       the instruments sit in matching wells on every theme. */
+    --fz-well: color-mix(in oklab, var(--ink) 9%, transparent);
 }
 
 /* Power. The ring sits dim until tuned in, lights to accent on air, and pulses
@@ -1024,7 +1107,7 @@ html.lite .sw-ripple-circle {
     transition: background 0.15s;
 }
 .fz-power:hover {
-    background: color-mix(in oklab, var(--ink) 24%, var(--bg));
+    background: color-mix(in oklab, var(--ink) 16%, transparent);
 }
 .fz-power:disabled {
     cursor: not-allowed;
@@ -1213,15 +1296,6 @@ html.lite .sw-ripple-circle {
     background-image: radial-gradient(var(--accent) 1.3px, transparent 1.5px);
 }
 
-/* MASTHEAD NAV — inside the broadsheet header, between the rules. */
-.bs-masthead-nav {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    padding: 4px 0px 4px;
-    flex-wrap: wrap;
-}
 .bs-masthead-link {
     font-size: 11px;
     letter-spacing: 0.3em;
@@ -1234,36 +1308,6 @@ html.lite .sw-ripple-circle {
 }
 .bs-masthead-link:hover {
     color: var(--accent);
-}
-.bs-masthead-sep {
-    color: var(--muted);
-    font-size: 11px;
-}
-
-/* The separator is a ::after on this wrapper so it travels with its own word — as
-   a sibling flex item it could wrap to the start of the next line. */
-.bs-masthead-item {
-    display: inline-flex;
-    align-items: center;
-}
-.bs-masthead-item:not(:last-child)::after {
-    content: '·';
-    /* The row's 14px gap used to sit on both sides of a standalone dot, so the
-       dot needs that 14px in front and the row gap supplies the space after. */
-    margin-left: 14px;
-    color: var(--muted);
-    font-size: 11px;
-    line-height: 1;
-}
-
-/* Lifts the masthead above the article so the Community panel can hang out of it:
-   .bs-paper puts header and <main> both at z-index 1, so <main> wins on DOM order
-   and paints over the open dropdown. A Tailwind z-* utility can't fix it
-   (globals.css is unlayered and always beats @layer utilities) and neither can a
-   bare .bs-masthead-lift (.bs-paper is declared later and wins the tie) — hence
-   the element qualifier. */
-header.bs-masthead-lift {
-    z-index: 40;
 }
 
 /* Masthead "Community" dropdown (components/landing/CommunityMenu.tsx, on the
@@ -1302,90 +1346,11 @@ header.bs-masthead-lift {
     transform: rotate(180deg);
 }
 
-/* The panel hangs off the Item rather than a shared viewport (see the note in
-   components/ui/navigation-menu.tsx), so the Item is the positioning context. */
-.bs-masthead-menu li {
-    position: relative;
-}
-.bs-masthead-panel {
-    position: absolute;
-    top: calc(100% + 10px);
-    /* Centred on the trigger, then clamped into the viewport on narrow screens
-       so the panel can't hang off the edge of a phone. */
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 30;
-    max-width: calc(100vw - 24px);
-}
-.bs-masthead-panel-list {
-    list-style: none;
-    margin: 0;
-    padding: 6px;
-    display: grid;
-    gap: 2px;
-    width: 272px;
-    max-width: 100%;
-    /* --surface is near-identical to the page on every theme, which left the panel
-       looking like unstyled text over the article. The border and hard shadow
-       separate it, so the fill is the plain opaque page colour. */
-    background: var(--bg);
-    border: 1px solid var(--ink);
-    /* Hard offset, no blur. */
-    box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.18);
-}
-.bs-masthead-panel-item {
-    display: grid;
-    gap: 1px;
-    padding: 9px 11px;
-    text-decoration: none;
-    color: var(--ink);
-    transition: background-color 160ms ease;
-}
-.bs-masthead-panel-item:hover,
-.bs-masthead-panel-item:focus-visible {
-    background: rgba(0, 0, 0, 0.05);
-    outline: none;
-}
-.bs-masthead-panel-tag {
-    font-family: var(--font-mono);
-    font-size: 9px;
-    letter-spacing: 0.22em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.bs-masthead-panel-item:hover .bs-masthead-panel-tag {
-    color: var(--accent);
-}
-.bs-masthead-panel-title {
-    font-family: var(--font-display), Georgia, serif;
-    font-size: 19px;
-    font-weight: 800;
-    line-height: 1.1;
-    letter-spacing: -0.01em;
-}
-.bs-masthead-panel-blurb {
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--muted);
-}
-
-/* Six letterspaced nav items only fit one line from ~640px up (measured). Below
-   that the Community dropdown is dropped rather than letting the row wrap — every
-   destination behind it also has a Back Pages panel. `display:none` takes its
-   ::after dot with it, so the separators stay correct. The panel therefore never
-   opens below 640px and needs no narrow-screen anchoring. */
-@media (max-width: 639px) {
-    .bs-masthead-community {
-        display: none;
-    }
-}
+/* The panel and its contents are drawn by landing.module.css (cm*). */
 
 /* Phone: tighten type and gap so the remaining five hold one line down to
    ~360px. Verified at 360/375/390/430. */
 @media (max-width: 560px) {
-    .bs-masthead-nav {
-        gap: 8px 10px;
-    }
     .bs-masthead-link,
     .bs-masthead-trigger {
         font-size: 10px;
@@ -1405,45 +1370,7 @@ header.bs-masthead-lift {
     z-index: 1;
 }
 
-/* 3-column grid keeps the wordmark optically centred between the VOL dateline and
-   the ON AIR status. Below 560px the wordmark drops to its own centred line. */
-.bs-masthead-head {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
-    align-items: end;
-    gap: 24px;
-    padding: 24px 0 8px;
-}
-.bs-masthead-meta {
-    min-width: 0;
-}
-.bs-masthead-mark {
-    text-align: center;
-}
-.bs-masthead-status {
-    justify-content: flex-end;
-}
 @media (max-width: 560px) {
-    .bs-masthead-head {
-        align-items: center;
-        gap: 10px;
-        padding: 16px 0 4px;
-    }
-    /* Dateline + ON AIR status drop on mobile so the theme toggle and wordmark
-       sit together on one row. */
-    .bs-masthead-issue {
-        display: none;
-    }
-    .bs-masthead-status {
-        display: none;
-    }
-    .bs-wordmark {
-        font-size: clamp(38px, 13vw, 64px);
-    }
-    /* Tighten the nav so all five items stay on one row on narrow phones. */
-    .bs-masthead-nav {
-        gap: 7px;
-    }
     .bs-masthead-link {
         letter-spacing: 0.12em;
     }
@@ -1451,159 +1378,8 @@ header.bs-masthead-lift {
 
 /* ~320px (iPhone SE) needs a tighter step or the GitHub link drops to a row 2. */
 @media (max-width: 360px) {
-    .bs-masthead-nav {
-        gap: 5px;
-    }
     .bs-masthead-link {
         letter-spacing: 0.06em;
-    }
-}
-
-/* Masthead wordmark. Tracking relaxed from the old mono -0.04em so the serifs
-   don't collide at display size. */
-.bs-wordmark {
-    font-size: clamp(48px, 9vw, 128px);
-    line-height: 0.85;
-    letter-spacing: -0.015em;
-    font-weight: 900;
-    text-transform: uppercase;
-}
-
-/* Off-register ink plate behind the nameplate. Em offsets so the drift scales
-   with the clamp()ed wordmark; hover pulls it into register, and reduced-motion
-   readers get the settled plate outright. */
-.bs-wordmark-plate {
-    text-shadow: 0.032em 0.026em 0 color-mix(in oklab, var(--accent) 42%, transparent);
-    transition: text-shadow 280ms ease;
-}
-.bs-wordmark-plate:hover {
-    text-shadow: 0 0 0 color-mix(in oklab, var(--accent) 42%, transparent);
-}
-@media (prefers-reduced-motion: reduce) {
-    .bs-wordmark-plate,
-    .bs-wordmark-plate:hover {
-        text-shadow: none;
-        transition: none;
-    }
-}
-
-/* Slash → disc morph on nameplate hover. The slash glyph keeps its box (opacity
-   only) so the nameplate never reflows; the disc is absolutely centred over it
-   and em-sized, so the morph scales with the clamp()ed wordmark. The face spins
-   on its own inner element — the outer owns the scale/fade transition, so the two
-   transforms never fight. */
-.bs-wordmark-slash {
-    position: relative;
-    display: inline-block;
-    /* Symmetric padding keeps the mark optically centred while it spreads. */
-    transition: padding 420ms cubic-bezier(0.34, 1.3, 0.4, 1);
-}
-.bs-wordmark-plate:hover .bs-wordmark-slash {
-    padding: 0 0.09em;
-}
-.bs-wordmark-slash-glyph {
-    display: inline-block;
-    transition:
-        opacity 300ms ease,
-        transform 380ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-.bs-wordmark-plate:hover .bs-wordmark-slash-glyph {
-    opacity: 0;
-    transform: rotate(114deg) scale(0.5);
-}
-.bs-wordmark-disc {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 0.56em;
-    height: 0.56em;
-    /* -0.28em centres the box; +0.006em drops it onto the caps' optical
-       centre (baseline minus half the measured cap-ink height). */
-    margin: -0.274em 0 0 -0.28em;
-    transform: scale(0.3);
-    opacity: 0;
-    pointer-events: none;
-    transition:
-        opacity 300ms ease,
-        transform 420ms cubic-bezier(0.34, 1.3, 0.4, 1);
-}
-.bs-wordmark-plate:hover .bs-wordmark-disc {
-    opacity: 1;
-    transform: scale(1);
-}
-.bs-wordmark-disc-face {
-    display: block;
-    width: 100%;
-    height: 100%;
-    border-radius: 50%;
-    border: 1px solid var(--ink);
-    background: repeating-conic-gradient(
-        from 0deg,
-        var(--ink) 0deg 9deg,
-        transparent 9deg 18deg
-    );
-    position: relative;
-    /* Always turning (it's invisible at rest), so the disc arrives mid-spin
-       instead of starting from a standstill. */
-    animation: bs-dj-spin 4s linear infinite;
-}
-.bs-wordmark-disc-face::after {
-    content: "";
-    position: absolute;
-    inset: 33%;
-    background: var(--accent);
-    border-radius: 50%;
-    box-shadow: 0 0 0 1px var(--bg);
-}
-@media (prefers-reduced-motion: reduce) {
-    /* No morph for reduced-motion readers — the slash simply stays put. */
-    .bs-wordmark-disc {
-        display: none;
-    }
-    .bs-wordmark-slash,
-    .bs-wordmark-plate:hover .bs-wordmark-slash {
-        transition: none;
-        padding: 0;
-    }
-    .bs-wordmark-slash-glyph,
-    .bs-wordmark-plate:hover .bs-wordmark-slash-glyph {
-        transition: none;
-        opacity: 1;
-        transform: none;
-    }
-}
-
-/* Motto rule — replaces the plain .bs-rule in the masthead, so it must keep
-   reading as a rule at a glance. */
-.bs-masthead-motto {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    color: var(--accent);
-    font-size: 10px;
-}
-.bs-masthead-motto::before,
-.bs-masthead-motto::after {
-    content: "";
-    flex: 1;
-    height: 1px;
-    background: var(--ink);
-}
-.bs-masthead-motto-text {
-    color: var(--muted);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.3em;
-    text-transform: uppercase;
-    white-space: nowrap;
-}
-@media (max-width: 560px) {
-    .bs-masthead-motto {
-        gap: 8px;
-    }
-    .bs-masthead-motto-text {
-        font-size: 9px;
-        letter-spacing: 0.14em;
     }
 }
 
@@ -1636,51 +1412,40 @@ header.bs-masthead-lift {
     background: var(--ink);
     width: 100%;
 }
-.bs-rule-double {
-    height: 5px;
-    width: 100%;
-    border-top: 1px solid var(--ink);
-    border-bottom: 1px solid var(--ink);
-}
-
-/* Vertical column rule — used between the lead story and right rail. */
-.bs-column-rule {
-    width: 1px;
-    background: var(--separator-strong);
-    align-self: stretch;
-}
-
-/* Drop cap — sits on the baseline of the first three lines. */
-.bs-drop-cap::first-letter {
-    font-size: 3.6em;
-    line-height: 0.85;
-    float: left;
-    font-weight: 800;
-    color: var(--accent);
-    padding: 4px 8px 0 0;
-}
 
 /* LIVE dot — pulsing vermilion. */
 .bs-live-dot {
+    position: relative;
     display: inline-block;
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: var(--accent);
-    animation: bs-live-pulse 1.6s ease-in-out infinite;
-    box-shadow: 0 0 0 0 var(--accent);
+}
+/* The ring is its own layer on transform + opacity, like .v3-tunein-pulse: as a
+   box-shadow it repainted whatever the dot sits on every frame, which on the
+   tune-in gate is the whole blurred overlay. */
+.bs-live-dot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: inherit;
+    animation: bs-live-pulse 1.6s ease-out infinite;
 }
 @keyframes bs-live-pulse {
-    0%,
-    100% {
-        box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 70%, transparent);
+    from {
+        transform: none;
+        opacity: 0.7;
     }
-    50% {
-        box-shadow: 0 0 0 6px color-mix(in oklab, var(--accent) 0%, transparent);
+    70%,
+    to {
+        transform: scale(2.5);
+        opacity: 0;
     }
 }
 @media (prefers-reduced-motion: reduce) {
-    .bs-live-dot {
+    .bs-live-dot::after {
         animation: none;
     }
 }
@@ -1716,26 +1481,6 @@ header.bs-masthead-lift {
     color: var(--ink);
 }
 
-/* Outlined twin of .bs-tune for a secondary CTA. Defined after .bs-tune:hover so
-   its hover wins the equal-specificity match. */
-.bs-tune--ghost {
-    background: transparent;
-    color: var(--ink);
-}
-.bs-tune--ghost:hover {
-    background: var(--ink);
-    border-color: var(--ink);
-    color: var(--bg);
-}
-
-/* Hero CTA row — left-aligned button pair under the article deck. */
-.bs-hero-cta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-top: 6px;
-}
-
 /* Ghost link — used for "Open full player", footer links. */
 .bs-link {
     color: var(--ink);
@@ -1750,212 +1495,7 @@ header.bs-masthead-lift {
     border-color: var(--accent);
 }
 
-/* Architecture box — used in HowWeBroadcast. */
-.bs-box {
-    border: 1px solid var(--ink);
-    padding: 14px 16px;
-    font-size: 12px;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    font-weight: 700;
-    text-align: center;
-    background: var(--bg);
-}
-.bs-box[data-tone="accent"] {
-    background: var(--ink);
-    color: var(--bg);
-}
-.bs-arrow {
-    font-size: 18px;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-
-/* Architecture flow — stacks vertically on phones so the boxes don't overflow. */
-.bs-flow {
-    display: grid;
-    grid-template-columns: repeat(7, 1fr);
-    align-items: center;
-    gap: 8px;
-    margin-top: 28px;
-    width: 70%;
-    margin-left: auto;
-    margin-right: auto;
-}
-@media (max-width: 720px) {
-    .bs-flow {
-        grid-template-columns: 1fr;
-        gap: 6px;
-        width: 100%;
-    }
-    .bs-flow .bs-arrow {
-        transform: rotate(90deg);
-    }
-}
-
-/* Two-column landing grid — the fold split. */
-.bs-grid-split {
-    display: grid;
-    grid-template-columns: minmax(0, 6fr) 1px minmax(0, 6fr);
-    gap: clamp(20px, 3vw, 40px);
-    align-items: flex-start;
-}
-
-@media (max-width: 900px) {
-    .bs-grid-split {
-        grid-template-columns: 1fr;
-    }
-    .bs-grid-split .bs-column-rule {
-        display: none;
-    }
-}
-
 /* FRAME — browser-window mock around the embedded /listen iframe. */
-.bs-frame {
-    width: 100%;
-    border: 1px solid var(--ink);
-    background: color-mix(in oklab, var(--bg) 90%, var(--ink));
-    box-shadow:
-        0 0 0 1px var(--bg),
-        0 30px 80px -30px rgba(0, 0, 0, 0.35),
-        0 8px 24px -16px rgba(0, 0, 0, 0.2);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    position: relative;
-    isolation: isolate;
-}
-:root[data-theme="dark"] .bs-frame,
-:root:not([data-theme="light"]) .bs-frame {
-    box-shadow:
-        0 0 0 1px var(--bg),
-        0 30px 80px -30px rgba(0, 0, 0, 0.8),
-        0 8px 24px -16px rgba(0, 0, 0, 0.6);
-}
-
-/* Station tabs — picking one retunes the embedded demo player. */
-.bs-frame-tabs {
-    display: flex;
-    align-items: flex-end;
-    gap: 4px;
-    padding: 8px 10px 0;
-    background: color-mix(in oklab, var(--bg) 80%, var(--ink));
-    border-bottom: 1px solid var(--ink);
-    overflow-x: auto;
-    /* overflow-x: auto alone forces overflow-y auto too, and the tabs' -1px fuse
-       margin leaves 1px of vertical overflow — enough for a trackpad to scroll
-       the strip up/down. Sideways only. */
-    overflow-y: hidden;
-    scrollbar-width: none;
-    position: relative;
-    z-index: 2;
-}
-.bs-frame-tabs::-webkit-scrollbar {
-    display: none;
-}
-.bs-frame-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 7px 14px 8px;
-    margin-bottom: -1px; /* active tab fuses with the bar below */
-    border: 1px solid transparent;
-    border-bottom: none;
-    background: transparent;
-    color: var(--muted);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    cursor: pointer;
-    flex: 0 0 auto;
-}
-.bs-frame-tab:hover {
-    color: var(--ink);
-}
-.bs-frame-tab[data-active] {
-    background: color-mix(in oklab, var(--bg) 90%, var(--ink));
-    border-color: var(--ink);
-    color: var(--ink);
-}
-.bs-frame-tab-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--separator-strong);
-    flex: 0 0 auto;
-}
-.bs-frame-tab[data-active] .bs-frame-tab-dot {
-    background: var(--accent);
-}
-
-.bs-frame-bar {
-    display: grid;
-    grid-template-columns: auto 1fr auto;
-    align-items: center;
-    gap: 16px;
-    padding: 10px 14px;
-    background: color-mix(in oklab, var(--bg) 90%, var(--ink));
-    border-bottom: 1px solid var(--ink);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    position: relative;
-    z-index: 2;
-}
-
-.bs-frame-dots {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-}
-.bs-frame-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 1px solid var(--ink);
-    background: transparent;
-    display: inline-block;
-}
-.bs-frame-dot[data-tone="r"] {
-    background: var(--accent);
-    border-color: var(--accent);
-}
-.bs-frame-dot[data-tone="y"] {
-    background: transparent;
-}
-.bs-frame-dot[data-tone="g"] {
-    background: var(--ink);
-}
-
-.bs-frame-url {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-    padding: 6px 12px;
-    background: color-mix(in oklab, var(--ink) 6%, transparent);
-    border: 1px solid var(--separator-strong);
-    font-size: 11px;
-    letter-spacing: 0.03em;
-    color: var(--ink);
-    font-weight: 500;
-    max-width: 360px;
-    margin: 0 auto;
-}
-
-.bs-frame-live {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 10px;
-    letter-spacing: 0.3em;
-    text-transform: uppercase;
-    color: var(--accent);
-    font-weight: 700;
-}
 
 .bs-frame-screen {
     position: relative;
@@ -1980,44 +1520,8 @@ header.bs-masthead-lift {
         aspect-ratio: auto;
         height: 560px;
     }
-    .bs-frame-url {
-        max-width: 200px;
-        font-size: 10px;
-    }
-    .bs-frame-live span:not(.bs-live-dot) {
-        display: none;
-    }
 }
 
-/* HERO — tagline above, live frame in the middle, caption beneath. */
-.bs-hero {
-    display: flex;
-    flex-direction: column;
-    gap: clamp(24px, 4vw, 48px);
-    /* Padding on top only, so the feature strip sits evenly between its own top
-       rule and the rule below it. */
-    padding: clamp(16px, 2.5vw, 32px) 0 clamp(8px, 1.5vw, 16px);
-}
-.bs-hero-head {
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-}
-.bs-hero-title {
-    margin: 0;
-    font-size: clamp(36px, 5.4vw, 76px);
-    line-height: 0.98;
-    letter-spacing: -0.02em; /* display serif — relaxed from mono-era -0.035em */
-    font-weight: 800;
-    text-wrap: balance;
-}
-.bs-hero-deck {
-    margin: 0;
-    font-size: clamp(15px, 1.4vw, 19px);
-    line-height: 1.5;
-    color: var(--muted);
-    max-width: 64ch;
-}
 /* SECTION — vertical content blocks between hero and footer. */
 .bs-section {
     display: flex;
@@ -2045,177 +1549,9 @@ header.bs-masthead-lift {
     color: var(--muted);
 }
 
-/* Section tempo + band modifiers: --tight compresses a quiet section, --band
-   breaks out to full viewport width, --tinted prints on the accent tint. */
+/* --tight compresses a quiet section. */
 .bs-section--tight {
     padding: clamp(28px, 4vw, 48px) 0;
-}
-/* Full-bleed breakout past .bs-paper's centred column: percentages resolve
-   against the paper's content box, so the margin pulls the band to the viewport
-   edges and the padding walks content back. body{overflow-x:clip} absorbs the
-   scrollbar-width overshoot. */
-.bs-section--band {
-    margin-inline: calc(50% - 50vw);
-    padding-inline: calc(50vw - 50%);
-}
-/* A band's edges carry the visual break — the next section's hairline would
-   double it. */
-.bs-section--band + .bs-section {
-    border-top: 0;
-}
-.bs-section--tinted {
-    /* Raw accent-soft reads too strong as a full band; walked 40% back to paper. */
-    background: color-mix(in oklab, var(--accent-soft) 60%, var(--bg));
-    border-block: 1px solid var(--ink);
-    padding-block: clamp(48px, 6vw, 80px);
-}
-
-.bs-whatis-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: clamp(20px, 3vw, 36px);
-}
-/* Unboxed editorial card — a text block under a hairline rule, deliberately not
-   a bordered/filled box. */
-.bs-whatis-card {
-    padding: 24px 0 0;
-    border-top: 1px solid var(--separator-strong);
-}
-@media (max-width: 720px) {
-    .bs-whatis-grid {
-        grid-template-columns: 1fr;
-        gap: 28px;
-    }
-}
-
-/* Seam sheet — each swappable seam opens with a dotted patch leader (mono tag,
-   leader dots, seam name in the second ink), then copy with a FITS rail beside
-   it. Not a card grid. */
-.bs-seam {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 220px;
-    gap: 10px clamp(32px, 4vw, 64px);
-    padding: 26px 0 30px;
-}
-.bs-seam-rule {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: baseline;
-    gap: 14px;
-}
-.bs-seam-tag,
-.bs-seam-name {
-    font-family: var(--mono-font), monospace;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    white-space: nowrap;
-}
-.bs-seam-tag {
-    color: var(--ink);
-}
-.bs-seam-name {
-    color: var(--accent-2);
-}
-.bs-seam-lead {
-    flex: 1;
-    min-width: 40px;
-    border-bottom: 2px dotted color-mix(in oklab, var(--ink) 35%, transparent);
-    transform: translateY(-4px);
-}
-.bs-seam h3 {
-    margin: 4px 0 10px;
-    font-size: clamp(20px, 2.2vw, 26px);
-    line-height: 1.15;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-}
-.bs-seam-copy p {
-    margin: 0;
-    max-width: 64ch;
-    font-size: 14px;
-    line-height: 1.6;
-    color: var(--muted);
-}
-.bs-seam-fits {
-    display: flex;
-    flex-wrap: wrap;
-    align-content: flex-start;
-    gap: 6px;
-    padding-top: 10px;
-}
-.bs-seam-fits-cap {
-    width: 100%;
-    margin: 0 0 2px;
-    font-family: var(--mono-font), monospace;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-@media (max-width: 780px) {
-    .bs-seam {
-        grid-template-columns: 1fr;
-        gap: 10px 0;
-    }
-    .bs-seam-fits {
-        padding-top: 4px;
-    }
-}
-
-/* Console directory — a numbered index of the console's real departments (same
-   names as the console nav) in ruled rows, not a card grid. */
-.bs-desk-ledger {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: clamp(28px, 4vw, 64px);
-    border-top: 1px solid var(--ink);
-}
-.bs-desk-row {
-    display: grid;
-    grid-template-columns: 76px minmax(0, 1fr);
-    gap: 18px;
-    align-items: start;
-    padding: 22px 0;
-    border-bottom: 1px solid var(--separator-strong);
-}
-.bs-desk-no {
-    font-family: var(--mono-font), monospace;
-    font-size: 32px;
-    font-weight: 800;
-    line-height: 0.9;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-    color: color-mix(in oklab, var(--ink) 22%, var(--bg));
-}
-.bs-desk-dept {
-    margin-top: 7px;
-    font-family: var(--mono-font), monospace;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    color: var(--accent-2);
-}
-.bs-desk-row h3 {
-    margin: 0 0 6px;
-    font-size: 17px;
-    line-height: 1.25;
-    font-weight: 800;
-    letter-spacing: -0.01em;
-}
-.bs-desk-row p {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.55;
-    color: var(--muted);
-}
-@media (max-width: 860px) {
-    .bs-desk-ledger {
-        grid-template-columns: 1fr;
-    }
 }
 
 /* MEET THE VOICES — spinning vinyl glyph and persona card grid. */
@@ -2305,102 +1641,6 @@ header.bs-masthead-lift {
 @media (prefers-reduced-motion: reduce) {
     .player-mark[data-spinning='true'] {
         animation: none;
-    }
-}
-
-/* Air log — DJ habits printed as one hour of broadcast, the way the dash booth
-   log prints it: mono timestamp + kind chip on a right-aligned rail, the habit
-   beside it, one hairline spine with a tick per entry. Not a card grid. */
-.bs-airlog-cap {
-    margin: 0 0 2px;
-    font-family: var(--mono-font), monospace;
-    font-size: 11px;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.bs-airlog-entry {
-    display: grid;
-    grid-template-columns: 108px minmax(0, 1fr);
-    gap: 0 26px;
-}
-.bs-airlog-when {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 7px;
-    padding-top: 24px;
-    font-family: var(--mono-font), monospace;
-    font-size: 13px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink);
-}
-.bs-airlog-tag {
-    display: inline-block;
-    padding: 2px 8px;
-    border: 1px solid currentColor;
-    font-size: 9px;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-}
-.bs-airlog-tag[data-kind="pick"] {
-    color: var(--accent);
-}
-.bs-airlog-tag[data-kind="link"] {
-    color: var(--accent-2);
-}
-.bs-airlog-tag[data-kind="handoff"] {
-    color: var(--ink);
-}
-.bs-airlog-body {
-    position: relative;
-    border-left: 1px solid var(--separator-strong);
-    padding: 24px 0 26px 26px;
-}
-.bs-airlog-body::before {
-    content: "";
-    position: absolute;
-    left: -3px;
-    top: 31px;
-    width: 5px;
-    height: 5px;
-    background: var(--ink);
-}
-.bs-airlog-entry:last-child .bs-airlog-body {
-    padding-bottom: 6px;
-}
-.bs-airlog-body h3 {
-    margin: 0 0 8px;
-    font-size: clamp(19px, 2vw, 24px);
-    line-height: 1.15;
-    font-weight: 800;
-    letter-spacing: -0.015em;
-}
-.bs-airlog-body p {
-    margin: 0;
-    max-width: 62ch;
-    font-size: 14px;
-    line-height: 1.6;
-    color: var(--muted);
-}
-@media (max-width: 640px) {
-    .bs-airlog-entry {
-        grid-template-columns: 1fr;
-    }
-    .bs-airlog-when {
-        flex-direction: row;
-        align-items: center;
-        gap: 10px;
-        padding-top: 22px;
-    }
-    .bs-airlog-body {
-        border-left: 0;
-        padding: 10px 0 8px;
-    }
-    .bs-airlog-body::before {
-        display: none;
     }
 }
 
@@ -2939,7 +2179,7 @@ header.bs-masthead-lift {
 .bs-manual-nav {
     align-self: start;
     position: sticky;
-    top: 16px;
+    top: 76px; /* clear of the site header, which is always on screen */
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -3037,7 +2277,8 @@ header.bs-masthead-lift {
     gap: 8px;
     margin: clamp(18px, 3vw, 28px) 0 0;
 }
-.bs-manual-figure img {
+.bs-manual-figure img,
+.bs-manual-figure video {
     display: block;
     width: 100%;
     height: auto;
@@ -3091,201 +2332,6 @@ header.bs-masthead-lift {
     }
 }
 
-/* NAVIDROME — "works with your library" integration section. */
-.bs-navidrome {
-    gap: clamp(28px, 4vw, 44px);
-}
-
-.bs-navidrome-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-    gap: clamp(32px, 5vw, 64px);
-    align-items: start;
-}
-@media (max-width: 900px) {
-    .bs-navidrome-grid {
-        grid-template-columns: 1fr;
-    }
-}
-
-.bs-navidrome-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-}
-.bs-navidrome-copy h2 {
-    margin: 0;
-    font-size: clamp(28px, 3.4vw, 44px);
-    line-height: 1.05;
-    letter-spacing: -0.015em; /* mid heading */
-    font-weight: 800;
-    max-width: 18ch;
-}
-.bs-navidrome-copy p {
-    margin: 0;
-    font-size: clamp(14px, 1.2vw, 16px);
-    line-height: 1.55;
-}
-.bs-navidrome-copy p.muted {
-    color: var(--muted);
-    max-width: 56ch;
-}
-
-.bs-navidrome-bullets {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-}
-.bs-navidrome-bullets li {
-    font-size: 13.5px;
-    line-height: 1.5;
-    color: var(--muted);
-    padding-left: 18px;
-    position: relative;
-}
-.bs-navidrome-bullets li::before {
-    content: "→";
-    position: absolute;
-    left: 0;
-    top: 0;
-    color: var(--accent);
-    font-weight: 700;
-}
-.bs-navidrome-bullets strong {
-    color: var(--ink);
-    font-weight: 700;
-}
-
-.bs-navidrome-cta {
-    display: flex;
-    align-items: center;
-    gap: 18px;
-    flex-wrap: wrap;
-    margin-top: 6px;
-}
-
-/* Pipe diagram on the right */
-.bs-navidrome-diagram {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-}
-
-.bs-pipe-card {
-    border: 1px solid var(--ink);
-    background: var(--bg);
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-}
-.bs-pipe-card-accent {
-    background: var(--ink);
-    color: var(--bg);
-}
-.bs-pipe-card-accent .bs-pipe-sub {
-    color: color-mix(in oklab, var(--bg) 60%, transparent);
-}
-.bs-pipe-card-accent .bs-pipe-tag {
-    color: var(--accent);
-}
-
-.bs-pipe-tag {
-    font-size: 9px;
-    letter-spacing: 0.3em;
-    text-transform: uppercase;
-    font-weight: 700;
-    color: var(--muted);
-}
-.bs-pipe-row {
-    display: grid;
-    grid-template-columns: 36px 1fr auto;
-    gap: 12px;
-    align-items: center;
-}
-.bs-pipe-icon {
-    font-size: 20px;
-    color: var(--accent);
-    text-align: center;
-    width: 36px;
-    height: 36px;
-    border: 1px solid currentColor;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-.bs-pipe-card-accent .bs-pipe-icon {
-    color: var(--accent);
-}
-.bs-pipe-name {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-}
-.bs-pipe-sub {
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    color: var(--muted);
-}
-.bs-pipe-status {
-    font-size: 9px;
-    letter-spacing: 0.22em;
-    font-weight: 700;
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-}
-
-.bs-pipe-arrow {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 14px 16px;
-    font-size: 9px;
-    letter-spacing: 0.3em;
-    text-transform: uppercase;
-    font-weight: 700;
-    color: var(--muted);
-}
-.bs-pipe-line {
-    flex: 1;
-    height: 1px;
-    background: var(--separator-strong);
-    position: relative;
-}
-.bs-pipe-line::after {
-    content: "▼";
-    position: absolute;
-    right: -2px;
-    top: -7px;
-    color: var(--accent);
-    font-size: 8px;
-}
-
-.bs-navidrome-compat {
-    margin: 0;
-    padding-top: clamp(16px, 2vw, 24px);
-    border-top: 1px solid var(--separator-strong);
-    font-size: 12px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 4px;
-    line-height: 1.8;
-}
-.bs-navidrome-pill {
-    display: inline-block;
-    padding: 3px 9px;
-    border: 1px solid var(--separator-strong);
-    font-size: 11px;
-    letter-spacing: 0.04em;
-    color: var(--ink);
-}
-
 /* ADMIN — every selector is scoped under `.admin-root` so the generic class names
    (.card / .btn / .tag / .input …) can't collide with Tailwind, the player (v3-)
    or the landing (bs-) layers. */
@@ -3298,9 +2344,26 @@ header.bs-masthead-lift {
        --muted sits ~3.5:1 on the card, under the readable floor for a dense
        control panel. Derived from --ink/--bg so it tracks the palette. */
     --muted: color-mix(in oklab, var(--ink) 62%, var(--bg));
-    --muted-2: color-mix(in oklab, var(--muted) 75%, var(--bg));
+    /* Form controls: a clean fill with a softened outline that firms up under the
+       pointer. The theme's own --field is a grey step off --bg, which on a card
+       reads as a disabled control; the listener skins keep it, and so do the
+       meter troughs that read var(--field) directly. The outline stays at 3:1 or
+       better against the fill and the card. A theme picks its own with the
+       optional --field-admin and --input-admin, which have no :root value: the
+       default is the var() fallback here and in the dark rules below. */
+    --color-field: var(--field-admin, color-mix(in oklab, var(--surface) 35%, #fff));
+    --color-input: var(--input-admin, color-mix(in oklab, var(--ink) 64%, var(--bg)));
     /* --card-bg / --page-bg and the shadcn --sidebar-* family live at :root (see
-       the note there) and are inherited; only --muted is overridden locally. */
+       the note there) and are inherited. */
+}
+/* Dark: a well cut into the card rather than a pale box on it. */
+:root[data-theme="dark"] .admin-root {
+    --color-field: var(--field-admin, color-mix(in oklab, var(--bg) 82%, #000));
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .admin-root {
+        --color-field: var(--field-admin, color-mix(in oklab, var(--bg) 82%, #000));
+    }
 }
 
 .admin-root.paper {
@@ -3313,22 +2376,66 @@ header.bs-masthead-lift {
     overflow-x: clip;
 }
 
-/* Keep the page scrollbar permanently present across the admin console. Panels
-   vary wildly in height and the 120ms route cross-fade unmounts the outgoing
-   panel before the incoming one measures, so on a space-taking scrollbar the
-   viewport width jumps ~15px on every navigation and the sidebar snaps sideways.
-   NOT `scrollbar-gutter: stable`, the tidier tool but inert here: the
-   `overflow-x: clip` set on <html>/<body> stops the gutter ever being reserved —
-   measured in Chrome, the 15px jump survives it on html, on body, and with the
-   clip lifted. Scoped via :has() rather than globally because the player skins
-   are full-bleed 100vh surfaces; browsers without :has() keep the old behaviour.
-   The background match is what lets the track read as part of the admin surface
-   rather than a pale stripe — <html> paints it, outside .admin-root. */
+/* Reserve the admin scrollbar to prevent 15px navigation shifts. scrollbar-gutter did not reserve
+   space in this layout. Scope to admin because player skins fill the viewport. */
 html:has(.admin-root.paper) {
     overflow-y: scroll;
     background: var(--page-bg);
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar) transparent;
+}
+
+/* Booth glass: the signed-in shell's rail and top bar are smoked studio glass,
+   and so are the Library Observatory's filter rail and top bar, which sits
+   outside the shell. Glass needs something behind it, so the page carries a
+   sparse field of ASCII glyphs, speckled by their own noise so they read as
+   printed, in the theme's ink. It is a mask over an --ink fill, so every theme
+   and mode colours it. The layer is fixed, so nothing moves behind the rail
+   and its blur stays static; only the sticky top bar re-blurs as content
+   scrolls under it. The tokens live at :root (see --booth-fill) because the
+   mobile drawer portals outside .admin-root. */
+.admin-booth {
+    isolation: isolate;
+    --booth-ascii: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='160' font-family='monospace' font-size='11'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='1.3' numOctaves='1' seed='4'/><feColorMatrix values='0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  3.2 0 0 0 -0.9'/><feComposite in2='SourceGraphic' operator='in'/></filter><g filter='url(%23g)'><text x='15' y='34'>.</text><text x='15' y='94'>*</text><text x='15' y='134'>*</text><text x='15' y='154'>/</text><text x='27' y='34'>.</text><text x='27' y='54'>/</text><text x='27' y='134'>/</text><text x='27' y='154'>:</text><text x='39' y='14'>.</text><text x='39' y='154'>.</text><text x='51' y='134'>.</text><text x='75' y='134'>+</text><text x='87' y='114'>.</text><text x='123' y='54'>.</text><text x='135' y='114'>:</text><text x='147' y='114'>.</text><text x='159' y='74'>+</text><text x='159' y='94'>.</text><text x='159' y='154'>/</text><text x='195' y='34'>.</text><text x='207' y='34'>+</text><text x='219' y='114'>.</text></g></svg>");
+}
+.admin-booth::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background-color: color-mix(in oklab, var(--ink) 22%, transparent);
+    -webkit-mask: var(--booth-ascii) 0 0 / 240px 160px repeat;
+    mask: var(--booth-ascii) 0 0 / 240px 160px repeat;
+}
+/* Inside the rail, cards and hairlines go translucent too. Overriding the
+   tokens rather than the properties leaves the Tailwind hover and active
+   states in ui/sidebar.tsx working. */
+.admin-booth-rail,
+html:has(.admin-booth) [data-sidebar="sidebar"][data-mobile="true"] {
+    --card-bg: var(--booth-tile);
+    --color-line: var(--booth-edge);
+    --color-sidebar-border: var(--booth-edge);
+}
+.admin-booth-rail > [data-sidebar="sidebar"],
+html:has(.admin-booth) [data-sidebar="sidebar"][data-mobile="true"],
+.observatory-root .obs-rail {
+    background:
+        linear-gradient(118deg, var(--booth-sheen) 0%, transparent 24%, transparent 58%, color-mix(in srgb, var(--booth-sheen) 60%, transparent) 66%, transparent 74%),
+        linear-gradient(180deg, color-mix(in oklab, var(--booth-smoke) 16%, transparent), color-mix(in oklab, var(--booth-smoke) 5%, transparent)),
+        var(--booth-fill);
+    box-shadow: inset -1px 0 0 var(--booth-sheen), inset 0 1px 0 var(--booth-sheen);
+    -webkit-backdrop-filter: var(--booth-blur);
+    backdrop-filter: var(--booth-blur);
+}
+.admin-booth-bar {
+    background:
+        linear-gradient(180deg, color-mix(in oklab, var(--booth-smoke) 12%, transparent), color-mix(in oklab, var(--booth-smoke) 4%, transparent)),
+        var(--booth-fill);
+    border-bottom: 1px solid var(--booth-edge);
+    box-shadow: var(--glass-rim);
+    -webkit-backdrop-filter: var(--booth-blur);
+    backdrop-filter: var(--booth-blur);
 }
 
 /* Type */
@@ -3368,11 +2475,6 @@ html:has(.admin-root.paper) {
     }
 }
 
-/* Settings search jumped to this card — a two-and-a-bit second accent ring so
-   the operator can see WHICH of six near-identical cards the result landed on.
-   Set as a DOM attribute rather than React state: the flash outlives the scroll
-   animation and belongs to no component's data. Respects reduced motion by
-   holding the ring steady instead of fading it. */
 .admin-root .card[data-flash] {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
@@ -3424,7 +2526,16 @@ html:has(.admin-root.paper) {
     gap: 10px;
     padding: 10px 14px;
     border-bottom: 1px solid var(--ink);
+    background: var(--bar-bg);
     flex-wrap: wrap;
+}
+/* A bar is a step darker than the card (lighter in dark themes), so the quiet
+   text on it steps toward the ink to stay readable. --muted-foreground is the
+   theme's own muted, which .admin-root does not override. */
+.bg-bar,
+.admin-root .card-head,
+.sw-seg .sw-head {
+    --color-muted: color-mix(in oklab, var(--muted-foreground) 65%, var(--ink));
 }
 .admin-root .card-head .title {
     font-size: 11px;
@@ -3626,20 +2737,20 @@ html:has(.admin-root.paper) {
     height: 5px;
     transform: translateY(-50%);
 }
-/* Flat — used inside EditorDialog so stacked sections read as one continuous form
-   separated by hairline rules. No side padding: the dialog supplies the gutter. */
+/* Flat — used inside EditorDialog so stacked sections read as one continuous form.
+   Each section opens with a filled title strip, which is what separates it from the
+   one above. No side padding: the dialog supplies the gutter. */
 .admin-root .card.is-flat {
     border: 0;
     background: transparent;
-    border-top: 1px solid var(--soft-border);
-    padding: 26px 0;
+    padding: 14px 0;
 }
 .admin-root .card.is-flat:first-child {
-    border-top: 0;
     padding-top: 0;
 }
 .admin-root .card.is-flat > .card-head {
-    padding: 0 0 14px;
+    padding: 10px 14px;
+    margin-bottom: 16px;
     border-bottom: 0;
 }
 .admin-root .card.is-flat > .card-body {
@@ -4122,7 +3233,6 @@ html:has(.admin-root.paper) {
 .admin-root .lib-hero-sub b { color: var(--ink); font-weight: 700; }
 
 /* coverage */
-.admin-root .lib-cov-big { font-size: 30px; font-weight: 800; letter-spacing: -0.02em; line-height: 1; }
 .admin-root .lib-bar {
     height: 8px; width: 100%;
     background: var(--field);
@@ -4134,6 +3244,102 @@ html:has(.admin-root.paper) {
     background: var(--accent);
     transition: width 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
+/* counts readout (LibraryCounts.tsx): the sum, the band that draws it to scale,
+   and the band's key. One theme colour a figure. */
+.admin-root .lib-tally { display: grid; gap: 7px; }
+.admin-root .lib-tally-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 24px; }
+.admin-root .lib-tally-sum { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.admin-root .lib-tally-side { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 20px; }
+.admin-root .lib-tally-key { justify-content: flex-start; }
+/* the sign wraps with the figure after it */
+.admin-root .lib-tally-term { display: inline-flex; align-items: baseline; gap: 10px; }
+.admin-root .lib-tally-op { font-size: 16px; color: var(--muted); }
+.admin-root .lib-fig {
+    --c: var(--ink);
+    display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; padding: 0; border: 0;
+    background: transparent; color: var(--ink); font-family: inherit; font-size: 11px; line-height: 1.5;
+    text-align: left; text-decoration: none; cursor: help;
+}
+.admin-root .lib-fig > svg { flex: none; align-self: center; color: var(--c); }
+.admin-root .lib-fig-link { cursor: pointer; }
+.admin-root .lib-fig-link:hover .lib-fig-k { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.admin-root .lib-fig:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.admin-root .lib-fig--air { --c: var(--accent); }
+.admin-root .lib-fig--never { --c: var(--accent-2); }
+.admin-root .lib-fig--needs { --c: var(--danger); }
+.admin-root .lib-fig--needs-clear { --c: var(--muted); }
+.admin-root .lib-fig-k { color: var(--muted); white-space: nowrap; }
+.admin-root .lib-fig-n { font-weight: 700; color: var(--c); }
+.admin-root .lib-fig-s { color: var(--muted); }
+.admin-root .lib-tally-sum .lib-fig-n { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+.admin-root .lib-swatch { flex: none; align-self: center; width: 8px; height: 8px; }
+.admin-root .lib-swatch.seg-ready { height: 3px; }
+/* portalled out of .admin-root by Radix, so not scoped under it */
+.lib-count-tip {
+    max-width: 300px; border-radius: 0; border: 1px solid var(--ink); background: var(--surface);
+    color: var(--ink); box-shadow: 2px 2px 0 var(--ink); font-size: 11.5px; line-height: 1.5; padding: 8px 10px;
+}
+.admin-root .lib-band {
+    display: flex; height: 12px; background: var(--field); border: 1px solid var(--separator-strong); overflow: hidden;
+}
+.admin-root .lib-band > span, .admin-root .lib-band-ready > span { display: block; height: 100%; transition: width 0.5s cubic-bezier(0.2, 0.7, 0.2, 1); }
+/* a few blocked tracks in a big library still show */
+.admin-root .lib-band .seg-some { min-width: 3px; }
+/* DJ-ready, on the band's own scale */
+.admin-root .lib-band-ready { height: 3px; margin-top: -4px; background: var(--separator-soft); }
+.admin-root .seg-aired { background: var(--accent); }
+.admin-root .seg-rest { background: color-mix(in oklab, var(--accent) 35%, transparent); }
+.admin-root .seg-never { background: var(--accent-2); }
+.admin-root .seg-ready { background: var(--ink); }
+/* Library jobs board: one button per job, its state on the second line. Ink
+   border and tracked caps, the admin's own button face, so they read as buttons. */
+.admin-root .lib-doors-wrap { container-type: inline-size; }
+/* Four doors: one, two or four a row by the card's own width, never three and an orphan. */
+.admin-root .lib-doors { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 420px) { .admin-root .lib-doors { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (min-width: 820px) { .admin-root .lib-doors { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.admin-root .lib-door {
+    display: flex; align-items: center; gap: 10px; text-align: left; font-family: inherit; cursor: pointer;
+    padding: 8px 12px; border: 1px solid var(--ink); background: var(--card-bg); color: var(--ink);
+    transition: background 0.12s;
+}
+.admin-root .lib-door > svg { flex: none; }
+.admin-root .lib-door:hover { background: var(--ink-soft); }
+.admin-root .lib-door:active { background: var(--ink); color: var(--bg); }
+.admin-root .lib-door:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.admin-root .lib-door:disabled { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
+.admin-root .lib-door-title { display: block; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; }
+.admin-root .lib-door-state { display: block; margin-top: 1px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.admin-root .lib-door:active .lib-door-state { color: inherit; }
+.admin-root .lib-door-state--done::before { content: "✓ "; }
+.admin-root .lib-door-arrow { transition: transform 0.12s; }
+.admin-root .lib-door:hover .lib-door-arrow { transform: translateX(3px); }
+.admin-root .lib-door--primary { border-color: var(--accent); background: var(--accent); color: var(--bg); }
+.admin-root .lib-door--primary:hover { background: color-mix(in oklab, var(--accent) 88%, var(--ink)); }
+.admin-root .lib-door--primary .lib-door-state { color: color-mix(in oklab, var(--bg) 85%, transparent); }
+
+/* status list under the tiles: one fact a row, the glyph column says whose move it is */
+.admin-root .lib-status { list-style: none; margin: 12px 0 0; padding: 0; border-top: 1px solid var(--separator-strong); }
+.admin-root .lib-status-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+    padding: 9px 2px; border-bottom: 1px solid var(--separator-strong);
+}
+.admin-root .lib-status-glyph {
+    flex: none; align-self: flex-start; width: 22px; height: 22px; margin-top: 1px;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid currentColor; border-radius: 50%; color: var(--muted);
+}
+.admin-root .lib-status-row--todo .lib-status-glyph { color: var(--accent); background: var(--accent-soft); }
+.admin-root .lib-status-row--blocked .lib-status-glyph { color: var(--danger); background: color-mix(in oklab, var(--danger) 10%, transparent); }
+/* The basis lets the action drop under the text on a narrow screen, where its
+   left padding lines it up with the title. */
+.admin-root .lib-status-body { flex: 1 1 260px; min-width: 0; }
+.admin-root .lib-status-title { display: block; font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.admin-root .lib-status-row--ok .lib-status-title,
+.admin-root .lib-status-row--auto .lib-status-title { font-weight: 600; }
+.admin-root .lib-status-detail { display: block; margin-top: 2px; max-width: 110ch; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+.admin-root .lib-status-detail code { font-size: 11px; }
+.admin-root .lib-status-action { flex: none; margin-left: auto; padding-left: 34px; }
 /* indeterminate run progress (e.g. library walk — no total known yet) */
 .admin-root .lib-bar.indet > span {
     width: 30% !important;
@@ -4215,33 +3421,50 @@ html:has(.admin-root.paper) {
 .admin-root .lib-pass.on .box svg { display: block; }
 .admin-root .lib-pass-name { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; display: block; color: var(--ink); }
 .admin-root .lib-pass-hint { font-size: 11px; color: var(--muted); line-height: 1.45; margin-top: 3px; display: block; }
+/* An option that rides on the step above it: indented, lighter, tucked under. */
+.admin-root .lib-pass.sub { width: auto; margin: -4px 0 0 26px; padding: 9px 12px; border-style: dashed; }
+.admin-root .lib-pass.sub.on { border-style: solid; }
 
-/* tabs — content-sized cells, horizontal scroll on narrow screens (no wrap) */
-.admin-root .lib-tabs {
-    display: flex; border: 1px solid var(--ink); flex-wrap: nowrap;
-    overflow-x: auto; background: var(--card-bg);
+/* Genres tab: one genre a row, the whole row is the tick target */
+.admin-root .lib-genre-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; cursor: pointer; }
+.admin-root .lib-genre-row:hover { background: var(--ink-soft); }
+.admin-root .lib-genre-row.on { background: var(--accent-soft); }
+.admin-root .lib-genre-bar { flex: none; width: 120px; height: 4px; background: var(--ink-soft); }
+.admin-root .lib-genre-bar > span { display: block; height: 100%; background: var(--muted); }
+@media (max-width: 640px) { .admin-root .lib-genre-bar { width: 56px; } }
+
+/* tabs: three captioned groups; each group is one ink-bordered run of cells,
+   and the groups wrap as whole units on a narrow screen */
+.admin-root .lib-tabs { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+.admin-root .lib-tabgroup { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1 1 auto; }
+.admin-root .lib-tabgroup-cap {
+    font-size: 9px; letter-spacing: 0.16em; text-transform: uppercase; font-weight: 700; color: var(--muted);
+}
+.admin-root .lib-tabgroup-row {
+    display: flex; flex-wrap: wrap; border: 1px solid var(--ink); background: var(--card-bg);
 }
 .admin-root .lib-tab {
-    /* fill the strip but never shrink below content — narrow screens scroll */
     flex: 1 0 auto; font-family: inherit; background: transparent;
-    border: 0; border-left: 1px solid var(--ink); cursor: pointer; color: var(--ink);
-    padding: 10px 18px; text-align: left; white-space: nowrap;
-    display: flex; align-items: center; gap: 10px;
-    transition: background 0.12s;
+    /* A ring instead of a left border, so a wrapped row still has its dividers. */
+    border: 0; box-shadow: 0 0 0 0.5px var(--ink); cursor: pointer; color: var(--ink);
+    padding: 10px 14px; white-space: nowrap;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    transition: background 0.12s, color 0.12s;
 }
-.admin-root .lib-tab:first-child { border-left: 0; }
 .admin-root .lib-tab:hover { background: var(--ink-soft); }
+.admin-root .lib-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
 .admin-root .lib-tab.on { background: var(--ink); color: var(--bg); }
 .admin-root .lib-tab svg { flex: none; }
-.admin-root .lib-tab-name {
-    font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; font-weight: 700;
-    display: block;
+.admin-root .lib-tab-name { font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; font-weight: 700; }
+.admin-root .lib-tab-count { font-size: 10px; color: var(--muted); }
+.admin-root .lib-tab-count--alert {
+    color: var(--bg); background: var(--accent); padding: 1px 5px; font-weight: 700;
 }
-.admin-root .lib-tab-sub {
-    font-size: 9px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted);
-    display: block; margin-top: 2px;
-}
-.admin-root .lib-tab.on .lib-tab-sub { color: color-mix(in oklab, var(--bg) 60%, transparent); }
+.admin-root .lib-tab.on .lib-tab-count:not(.lib-tab-count--alert) { color: color-mix(in oklab, var(--bg) 65%, transparent); }
+/* The open tab's content. The floor keeps the page from getting shorter when a
+   long tab gives way to a short or still-loading one, which is what made the
+   page jump: the browser had to pull the scroll position up to fit. */
+.admin-root .lib-tabpanel { min-height: calc(100dvh - 8rem); display: grid; align-content: start; gap: 1.25rem; }
 
 /* filter chips */
 .admin-root .lib-chip {
@@ -4286,14 +3509,8 @@ html:has(.admin-root.paper) {
 .admin-root .lib-colhead,
 .admin-root .lib-row {
     display: grid;
-    /* Leading 16px column is the row-selection checkbox. The trailing actions
-       column is FIXED, not auto: header and rows are sibling grids, so an auto
-       track resolves to 0 in the empty-celled header and ~240px in the rows,
-       skewing every fr column between them. 240px is measured: five 36px buttons
-       + four 6px gaps = 204px, and the heart runs to ~63px at its capped "99+"
-       label — 231px worst case. Keep in step with the button cluster in
-       library/TrackTable.tsx; it is justify-end, so overflow spills LEFT over the
-       mood/energy column rather than being clipped. */
+    /* Header and rows are sibling grids, so their action columns need the same fixed width. Keep
+       240px aligned with library/TrackTable.tsx; auto would misalign the other columns. */
     grid-template-columns: 16px 56px minmax(0, 2fr) minmax(0, 1fr) 240px;
     gap: 14px; align-items: center;
 }
@@ -4305,13 +3522,39 @@ html:has(.admin-root.paper) {
 .admin-root .lib-row.flash { animation: lib-flash 1.1s ease-out; }
 @keyframes lib-flash { 0% { background: var(--accent-soft); } 100% { background: transparent; } }
 
-.admin-root .lib-thumb {
+:is(.admin-root, .observatory-root) .lib-thumb {
     width: 56px; height: 56px; border: 1px solid var(--ink);
     display: flex; align-items: center; justify-content: center;
     font-weight: 800; font-size: 15px; flex: none; overflow: hidden;
     background: var(--ink-soft); color: var(--muted);
 }
-.admin-root .lib-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+:is(.admin-root, .observatory-root) .lib-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* The cover is the row's play button (library/TrackTable.tsx PreviewButton). */
+:is(.admin-root, .observatory-root) .lib-play { position: relative; display: block; flex: none; padding: 0; border: 0; background: none; cursor: pointer; }
+:is(.admin-root, .observatory-root) .lib-play:disabled { cursor: default; }
+:is(.admin-root, .observatory-root) .lib-play-icon {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--on-accent); background: color-mix(in oklab, var(--accent) 72%, transparent);
+    opacity: 0; transition: opacity 0.12s;
+}
+:is(.admin-root, .observatory-root) .lib-play:hover .lib-play-icon,
+:is(.admin-root, .observatory-root) .lib-play:focus-visible .lib-play-icon,
+:is(.admin-root, .observatory-root) .lib-play-on .lib-play-icon { opacity: 1; }
+:is(.admin-root, .observatory-root) .lib-play:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* No hover on touch: a quiet badge says the cover plays. */
+@media (hover: none) {
+    :is(.admin-root, .observatory-root) .lib-play:not(.lib-play-on) .lib-play-icon {
+        opacity: 1; inset: auto 0 0 auto; width: 22px; height: 22px;
+    }
+}
+/* The preview's progress bar, under its row. */
+:is(.admin-root, .observatory-root) .lib-preview {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 16px 10px; border-bottom: 1px dashed var(--separator-strong);
+    background: var(--ink-soft);
+}
+:is(.admin-root, .observatory-root) .lib-preview-time { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 34px; }
+:is(.admin-root, .observatory-root) .lib-preview-time:first-child { text-align: right; }
 .admin-root .lib-title { font-size: 13px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .admin-root .lib-artist { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
 /* album — third line of the title cell */
@@ -4337,6 +3580,27 @@ html:has(.admin-root.paper) {
     color: var(--danger);
     border: 1px solid color-mix(in oklab, var(--danger) 40%, transparent);
     background: color-mix(in oklab, var(--danger) 12%, transparent);
+}
+/* Blocked tab: the entry's kind, one theme colour each so a track, an album
+   and an artist entry tell apart at a glance. The counts readout's own palette
+   (.lib-fig--*): never play is accent-2, so a track entry takes it; an
+   album the accent; an artist the ink. One width for all three, so the
+   titles line up whatever the kind. */
+.admin-root .lib-ktag { font-weight: 600; min-width: 52px; justify-content: center; }
+.admin-root .lib-ktag-track {
+    color: var(--accent-2);
+    border-color: color-mix(in oklab, var(--accent-2) 50%, transparent);
+    background: color-mix(in oklab, var(--accent-2) 12%, transparent);
+}
+.admin-root .lib-ktag-album {
+    color: var(--accent);
+    border-color: color-mix(in oklab, var(--accent) 50%, transparent);
+    background: color-mix(in oklab, var(--accent) 12%, transparent);
+}
+.admin-root .lib-ktag-artist {
+    color: var(--ink);
+    border-color: color-mix(in oklab, var(--ink) 45%, transparent);
+    background: color-mix(in oklab, var(--ink) 8%, transparent);
 }
 /* "needs tags" marker — icon-only chip (tooltip carries the words) */
 .admin-root .lib-needs {
@@ -4389,142 +3653,15 @@ html:has(.admin-root.paper) {
     max-width: 60ch;
 }
 
-/* Dateline strip — category pill + date + version + reading time. */
-.bs-news-dateline {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    margin: 0;
-    font-size: 11px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.bs-news-tag {
-    display: inline-block;
-    padding: 2px 9px;
-    border: 1px solid var(--accent);
-    color: var(--accent);
-    font-size: 10px;
-    letter-spacing: 0.22em;
-    font-weight: 700;
-}
-.bs-news-ver {
-    font-variant-numeric: tabular-nums;
-    color: var(--accent-2); /* version numbers as second-ink data */
-    font-weight: 700;
-}
-.bs-news-read {
-    color: var(--muted);
-}
-
-/* Lead story — the newest dispatch, the page's one boxed card. */
-.bs-news-lead {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: clamp(20px, 3vw, 32px);
-    background: var(--surface);
-    border: 1px solid var(--ink);
-    color: inherit;
-    text-decoration: none;
-}
-.bs-news-lead-headline {
-    margin: 0;
-    font-size: clamp(30px, 4.6vw, 56px);
-    line-height: 1.02;
-    letter-spacing: -0.02em; /* display serif */
-    font-weight: 800;
-    text-wrap: balance;
-    max-width: 20ch;
-    transition: color 120ms;
-}
-.bs-news-lead:hover .bs-news-lead-headline {
-    color: var(--accent);
-}
-.bs-news-lead-deck {
-    margin: 0;
-    font-size: clamp(16px, 1.5vw, 20px);
-    line-height: 1.5;
-    color: var(--muted);
-    max-width: 56ch;
-}
-
-/* "Read the full dispatch →" — accent call-to-action used on lead + cards. */
-.bs-news-more {
-    font-size: 11px;
-    letter-spacing: 0.22em;
-    text-transform: uppercase;
-    font-weight: 700;
-    color: var(--accent);
-    transition: gap 120ms;
-}
-
-/* Archive grid — the remaining dispatches, each under a top hairline. */
-.bs-news-grid {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-    gap: clamp(24px, 3vw, 44px);
-    padding-top: clamp(28px, 4vw, 44px);
-}
-.bs-news-item {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding-top: 20px;
-    border-top: 1px solid var(--separator-strong);
-    min-width: 0;
-}
-.bs-news-headline {
-    margin: 0;
-    font-size: clamp(20px, 2.2vw, 26px);
-    line-height: 1.12;
-    letter-spacing: -0.01em; /* small heading */
-    font-weight: 800;
-    text-wrap: balance;
-}
-.bs-news-headline a {
-    color: var(--ink);
-    text-decoration: none;
-    transition: color 120ms;
-}
-.bs-news-headline a:hover {
-    color: var(--accent);
-}
-.bs-news-excerpt {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.55;
-    color: var(--muted);
-}
-.bs-news-item .bs-news-more {
-    margin-top: auto;
-}
 .bs-news-empty {
     padding: 40px 0;
     font-size: 15px;
     color: var(--muted);
 }
 
-/* Article page */
-.bs-news-back {
-    display: inline-block;
-    margin: clamp(16px, 3vw, 28px) 0 8px;
-    font-size: 11px;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
-    font-weight: 700;
-    color: var(--muted);
-    text-decoration: none;
-    transition: color 120ms;
-}
-.bs-news-back:hover {
-    color: var(--accent);
-}
+/* The long-form page head and prose, for /privacy and /terms, which stand
+   outside the shared header. The news pages are set in
+   components/news/*.module.css and share none of this. */
 .bs-article-head {
     display: flex;
     flex-direction: column;
@@ -4577,8 +3714,9 @@ html:has(.admin-root.paper) {
 .bs-prose p {
     margin: 0 0 1.2em;
 }
-/* Figures / screenshots: full column width, thin ink frame. */
-.bs-prose img {
+/* Figures / screenshots / video: full column width, thin ink frame. */
+.bs-prose img,
+.bs-prose video {
     display: block;
     width: 100%;
     height: auto;
@@ -4931,39 +4069,6 @@ html:has(.admin-root.paper) {
     gap: 14px;
 }
 
-/* Community-skill card — the station-grid column, text-first. Reuses
-   .bs-stations-grid for layout. */
-.bs-skill-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding-top: 20px;
-    border-top: 1px solid var(--separator-strong);
-    min-width: 0;
-}
-.bs-skill-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-}
-.bs-skill-name {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: clamp(19px, 2vw, 24px);
-    font-weight: 800;
-    letter-spacing: -0.01em;
-    line-height: 1.05;
-}
-.bs-skill-cadence {
-    flex: none;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
 .bs-skill-brief {
     display: block;
     margin: 0;
@@ -5013,173 +4118,6 @@ html:has(.admin-root.paper) {
 }
 .bs-skill-brief-block[open] .bs-skill-brief-close {
     display: inline;
-}
-.bs-skill-tags {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-.bs-skill-tag {
-    font-family: var(--font-mono);
-    font-size: 9px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--muted);
-    border: 1px solid var(--separator-strong);
-    padding: 3px 7px;
-}
-.bs-skill-credit {
-    margin: 2px 0 0;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.bs-skill-credit-link {
-    font-weight: 700;
-    color: var(--accent);
-    text-decoration: underline;
-    text-decoration-thickness: 1.5px;
-    text-underline-offset: 2px;
-}
-
-/* Community-app card (/apps) — the station-grid column with optional
-   submitter-supplied art (screenshot plate, square icon); the card is laid out
-   so a missing one leaves no gap. Reuses .bs-stations-grid for layout. */
-.bs-app-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding-top: 20px;
-    border-top: 1px solid var(--separator-strong);
-    min-width: 0;
-}
-/* Fixed ratio so a run of cards keeps a straight baseline whatever the submitter
-   uploaded, and a slow or dead image host can't reflow the grid. */
-.bs-app-plate {
-    position: relative;
-    width: 100%;
-    aspect-ratio: 16 / 10;
-    overflow: hidden;
-    border: 1px solid var(--separator-strong);
-    background: var(--separator-strong);
-}
-.bs-app-plate-img {
-    object-fit: cover;
-}
-.bs-app-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-}
-.bs-app-icon {
-    flex: none;
-    width: 44px;
-    height: 44px;
-    object-fit: cover;
-    border: 1px solid var(--separator-strong);
-}
-.bs-app-headtext {
-    min-width: 0;
-}
-.bs-app-name {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: clamp(19px, 2vw, 24px);
-    font-weight: 800;
-    letter-spacing: -0.01em;
-    line-height: 1.05;
-}
-.bs-app-name-link {
-    color: inherit;
-    text-decoration: none;
-    transition: color 120ms;
-}
-.bs-app-name-link:hover,
-.bs-app-name-link:focus-visible {
-    color: var(--accent);
-    text-decoration: underline;
-    text-decoration-thickness: 2px;
-    text-underline-offset: 3px;
-}
-.bs-app-type {
-    display: block;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.bs-app-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    margin: 2px 0 0;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-}
-.bs-app-get {
-    font-weight: 700;
-    color: var(--accent);
-}
-.bs-app-source {
-    color: var(--muted);
-}
-.bs-app-get:hover,
-.bs-app-source:hover {
-    text-decoration: underline;
-    text-underline-offset: 3px;
-}
-
-/* Type filter (/apps). components/apps/AppTypeFilter.tsx sets data-filter on this
-   wrapper and the rules below hide the cards that don't match, so the cards stay
-   server components with no client JS. One rule per type because CSS can't
-   compare one attribute against another. Chips only render for types present in
-   the catalog, so a selection can never empty the grid. */
-.bs-apps-filter {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 0 0 clamp(18px, 3vw, 28px);
-}
-.bs-apps-chip {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--muted);
-    border: 1px solid var(--separator-strong);
-    padding: 6px 12px;
-    background: none;
-    cursor: pointer;
-    transition:
-        color 0.2s,
-        border-color 0.2s;
-}
-.bs-apps-chip:hover {
-    color: var(--ink);
-    border-color: var(--ink);
-}
-.bs-apps-chip[aria-pressed='true'] {
-    color: var(--bg);
-    background: var(--ink);
-    border-color: var(--ink);
-}
-.bs-apps-filterwrap[data-filter='mobile'] .bs-app-card:not([data-type='mobile']),
-.bs-apps-filterwrap[data-filter='web'] .bs-app-card:not([data-type='web']),
-.bs-apps-filterwrap[data-filter='desktop'] .bs-app-card:not([data-type='desktop']),
-.bs-apps-filterwrap[data-filter='terminal'] .bs-app-card:not([data-type='terminal']),
-.bs-apps-filterwrap[data-filter='bot'] .bs-app-card:not([data-type='bot']),
-.bs-apps-filterwrap[data-filter='skin'] .bs-app-card:not([data-type='skin']),
-.bs-apps-filterwrap[data-filter='integration'] .bs-app-card:not([data-type='integration']) {
-    display: none;
 }
 
 /* Live strip — ON AIR + current track, or Offline / Checking. */
@@ -5241,7 +4179,10 @@ html:has(.admin-root.paper) {
 
 /* LIBRARY OBSERVATORY — full-bleed data-art view (web/app/observatory). Scoped
    under .observatory-root and built entirely on the existing tokens, so it
-   auto-flips light/dark and inherits the global paper grain. */
+   auto-flips light/dark and inherits the global paper grain. The full page
+   wears the admin's booth glass (its root carries .admin-booth, its top bar
+   .admin-booth-bar, and the rail joins the glass rule there); the landing
+   embed stays plain. */
 .observatory-root {
     --obs-page: color-mix(in oklab, var(--bg) 96%, var(--ink));
     height: 100vh;
@@ -5254,6 +4195,13 @@ html:has(.admin-root.paper) {
     overflow: hidden;
 }
 .observatory-root button { font-family: inherit; }
+/* The Observatory sits outside .admin-root, so it gets its own --danger (the
+   rail's "LAST RUN FAILED" line). The admin's #c5302a, lifted for dark. */
+.observatory-root { --danger: #c5302a; }
+:root[data-theme="dark"] .observatory-root { --danger: #ff6b5e; }
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .observatory-root { --danger: #ff6b5e; }
+}
 
 /* Landing-page embed. The box owns the aspect ratio; observatory-root fills it as
    two columns — the constellation stage and the right rail — stacked on phones. */
@@ -5269,6 +4217,12 @@ html:has(.admin-root.paper) {
     .obs-embed-box { aspect-ratio: auto; height: 760px; }
 }
 .observatory-root.obs-embed {
+    /* :root worked these out from its own ink and paper, and the landing page
+       swaps the two around this: worked out again here, or the card heads print
+       pale on pale. */
+    --bar-bg: color-mix(in oklab, var(--bg) 88%, var(--ink));
+    --ink-soft: color-mix(in oklab, var(--ink) 8%, transparent);
+    --separator-strong: color-mix(in oklab, var(--ink) 25%, transparent);
     height: 100%;
     width: 100%;
     display: grid;
@@ -5294,6 +4248,9 @@ html:has(.admin-root.paper) {
     pointer-events: none;
 }
 .obs-embed-side { min-height: 0; }
+/* In a page, a swipe up or down belongs to the page; the map keeps the sideways
+   drag and the pinch. */
+.observatory-root.obs-embed .cmap { touch-action: pan-y; }
 @media (max-width: 720px) {
     .observatory-root.obs-embed {
         grid-template-columns: 1fr;
@@ -5311,7 +4268,7 @@ html:has(.admin-root.paper) {
 .observatory-root .t-eyebrow.accent { color: var(--accent); }
 
 /* top bar */
-.observatory-root .obs-top { display: flex; align-items: center; gap: 14px; padding: 13px 22px; border-bottom: 1px solid var(--ink); background: var(--bg); flex: none; z-index: 5; }
+.observatory-root .obs-top { display: flex; align-items: center; gap: 14px; padding: 13px 22px; flex: none; z-index: 5; }
 .observatory-root .obs-top-l { display: flex; align-items: center; gap: 13px; }
 .observatory-root .obs-back { border: 1px solid var(--ink); background: transparent; color: var(--ink); font-size: 9px; letter-spacing: 0.18em; text-transform: uppercase; font-weight: 700; padding: 7px 10px; cursor: pointer; text-decoration: none; transition: background 0.12s, color 0.12s; }
 .observatory-root .obs-back:hover { background: var(--ink); color: var(--bg); }
@@ -5328,10 +4285,34 @@ html:has(.admin-root.paper) {
 .observatory-root .obs-stat { font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
 
 /* main grid */
-.observatory-root .obs-main { flex: 1; display: grid; grid-template-columns: 236px minmax(0, 1fr) 372px; grid-template-rows: minmax(0, 1fr); min-height: 0; }
+.observatory-root .obs-main { --obs-rail-w: 236px; --obs-side-w: 372px; flex: 1; display: grid; grid-template-columns: var(--obs-rail-w) minmax(0, 1fr) var(--obs-side-w); grid-template-rows: minmax(0, 1fr); min-height: 0; }
+
+/* Folding side panels (desktop only: below 900px they stack under the map).
+   A folded panel is a spine that names what it holds, and the top bar's two
+   toggles and [ / ] fold either side. The widths snap rather than animate:
+   every frame of a width transition would resize the WebGL stage and its
+   bloom targets. */
+.observatory-root .obs-fold { display: none; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; border: 1px solid var(--separator-strong); background: transparent; color: var(--ink); cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+.observatory-root .obs-fold:hover { background: var(--ink-soft); border-color: var(--ink); }
+.observatory-root .obs-fold svg { width: 15px; height: 15px; }
+.observatory-root .obs-spine { display: none; flex-direction: column; align-items: center; gap: 12px; width: 100%; height: 100%; min-height: 0; padding: 14px 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; transition: background 0.12s, color 0.12s; }
+.observatory-root .obs-spine:hover { background: var(--ink-soft); color: var(--ink); }
+.observatory-root .obs-spine svg { width: 16px; height: 16px; flex: none; }
+.observatory-root .obs-spine-label { writing-mode: vertical-rl; font-size: 10px; letter-spacing: 0.24em; text-transform: uppercase; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 0; }
+@media (min-width: 901px) {
+    .observatory-root .obs-fold { display: inline-flex; }
+    .observatory-root .obs-main.rail-shut { --obs-rail-w: 40px; }
+    .observatory-root .obs-main.side-shut { --obs-side-w: 40px; }
+    .observatory-root .obs-main.rail-shut .obs-rail,
+    .observatory-root .obs-main.side-shut .obs-side { padding: 0; overflow: hidden; }
+    .observatory-root .obs-main.rail-shut .obs-rail > :not(.obs-spine),
+    .observatory-root .obs-main.side-shut .obs-side > :not(.obs-spine) { display: none; }
+    .observatory-root .obs-main.rail-shut .obs-rail > .obs-spine,
+    .observatory-root .obs-main.side-shut .obs-side > .obs-spine { display: flex; }
+}
 
 /* filter rail */
-.observatory-root .obs-rail { border-right: 1px solid var(--ink); background: var(--bg); padding: 18px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+.observatory-root .obs-rail { border-right: 1px solid var(--booth-edge); padding: 18px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
 .observatory-root .rail-search { display: flex; align-items: center; gap: 8px; border: 1px solid var(--ink); background: var(--field); padding: 0 10px; }
 .observatory-root .rail-search-ico { color: var(--accent); font-size: 13px; }
 .observatory-root .rail-search input { flex: 1; background: transparent; border: 0; outline: none; font-family: inherit; font-size: 12px; color: var(--ink); padding: 10px 0; }
@@ -5347,7 +4328,7 @@ html:has(.admin-root.paper) {
 .observatory-root .flt-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .observatory-root .flt-chip { border: 1px solid var(--separator-strong); background: transparent; color: var(--ink); font-size: 10px; letter-spacing: 0.04em; text-transform: lowercase; font-weight: 500; padding: 5px 9px; cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s; }
 .observatory-root .flt-chip:hover { background: var(--ink-soft); border-color: var(--ink); }
-.observatory-root .flt-chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.observatory-root .flt-chip.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .observatory-root .rail-foot { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--separator-strong); display: flex; flex-direction: column; gap: 10px; }
 .observatory-root .rail-count { font-size: 13px; font-weight: 700; letter-spacing: 0.02em; }
 .observatory-root .rail-count .ad-muted { font-size: 10px; letter-spacing: 0.16em; }
@@ -5363,7 +4344,6 @@ html:has(.admin-root.paper) {
 .observatory-root .stage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 16px 22px 12px; border-bottom: 1px solid var(--separator-strong); flex: none; }
 .observatory-root .stage-head > div:first-child { flex: 1; min-width: 0; }
 .observatory-root .stage-title { font-size: clamp(15px, 1.5vw, 21px); font-weight: 800; letter-spacing: -0.01em; line-height: 1.12; max-width: 34ch; margin-top: 5px; text-wrap: balance; }
-.observatory-root .stage-hint { flex: none; text-align: right; line-height: 1.8; padding-top: 4px; max-width: 130px; }
 .observatory-root .cmap { flex: 1; position: relative; min-height: 0; overflow: hidden; touch-action: none; }
 .observatory-root .cmap-svg { width: 100%; height: 100%; display: block; }
 .observatory-root .wire-line { stroke-dashoffset: 0; animation: obs-wirein 0.5s ease both; }
@@ -5371,23 +4351,23 @@ html:has(.admin-root.paper) {
 .observatory-root .cmap-ripple { animation: obs-rippleanim 1.8s ease-out infinite; }
 @keyframes obs-rippleanim { 0% { r: 10px; opacity: 0.7; } 100% { r: 46px; opacity: 0; } }
 .observatory-root .cmap-zoom { position: absolute; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 6px; }
-.observatory-root .cmap-zoom button { width: 34px; height: 34px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-size: 17px; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: center; line-height: 1; }
+.observatory-root .cmap-zoom button { width: 34px; height: 34px; border: 1px solid var(--gx-edge); background: var(--gx-glass); box-shadow: inset 0 1px 0 var(--gx-sheen); -webkit-backdrop-filter: var(--booth-blur); backdrop-filter: var(--booth-blur); color: var(--ink); font-size: 17px; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: center; line-height: 1; }
 .observatory-root .cmap-zoom button:hover { background: var(--ink); color: var(--bg); }
 .observatory-root .cmap-zoom .cmap-reset { height: auto; width: 34px; font-size: 7px; letter-spacing: 0.1em; padding: 6px 0; writing-mode: vertical-rl; }
-.observatory-root .cmap-legend { position: absolute; left: 16px; bottom: 16px; border: 1px solid var(--ink); background: var(--bg); padding: 9px 12px; display: flex; flex-direction: column; gap: 7px; min-width: 208px; }
+.observatory-root .cmap-legend { position: absolute; left: 16px; bottom: 16px; border: 1px solid var(--gx-edge); background: var(--gx-glass); box-shadow: inset 0 1px 0 var(--gx-sheen); -webkit-backdrop-filter: var(--booth-blur); backdrop-filter: var(--booth-blur); padding: 9px 12px; display: flex; flex-direction: column; gap: 7px; min-width: 208px; }
 .observatory-root .legend-ramp { display: flex; align-items: center; gap: 8px; }
-.observatory-root .lr-bar { flex: 1; height: 8px; background: linear-gradient(90deg, #4a443d, #d94b2a); }
+.observatory-root .lr-bar { flex: 1; height: 8px; }
 .observatory-root .legend-keys { display: flex; flex-direction: column; gap: 5px; font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
 .observatory-root .legend-keys span { display: flex; align-items: center; gap: 7px; }
 .observatory-root .lk { width: 9px; height: 9px; display: inline-block; }
 .observatory-root .lk.hollow { background: transparent !important; border: 1.4px solid; }
 
 /* side panel */
-.observatory-root .obs-side { border-left: 1px solid var(--ink); background: var(--obs-page); overflow-y: auto; min-width: 0; }
+.observatory-root .obs-side { border-left: 1px solid var(--ink); overflow-y: auto; min-width: 0; }
 .observatory-root .obs-stack { display: flex; flex-direction: column; gap: 14px; padding: 16px; }
 .observatory-root .obs-card { background: var(--bg); }
 .observatory-root .ad-card { border: 1px solid var(--ink); }
-.observatory-root .ad-card-head { display: flex; align-items: center; gap: 9px; padding: 9px 12px; border-bottom: 1px solid var(--ink); flex-wrap: wrap; }
+.observatory-root .ad-card-head { display: flex; align-items: center; gap: 9px; padding: 9px 12px; border-bottom: 1px solid var(--ink); background: var(--bar-bg); flex-wrap: wrap; }
 .observatory-root .ad-card-title { font-size: 10px; letter-spacing: 0.24em; text-transform: uppercase; font-weight: 700; }
 .observatory-root .ad-card-sub { font-size: 9px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
 .observatory-root .ad-card-right { margin-left: auto; }
@@ -5423,25 +4403,6 @@ html:has(.admin-root.paper) {
 .observatory-root .tr-x { font-size: 8px; color: var(--muted); }
 
 /* song shape (per-track acoustic timeline) */
-.observatory-root .songshape { display: flex; flex-direction: column; gap: 7px; }
-.observatory-root .ss-row { display: flex; align-items: center; gap: 9px; }
-.observatory-root .ss-label { font-size: 9px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); width: 40px; flex: none; font-weight: 700; }
-.observatory-root .ss-lane { position: relative; flex: 1; background: var(--field); overflow: hidden; }
-.observatory-root .ss-lane-pace { height: 44px; }
-.observatory-root .ss-lane-thin { height: 12px; }
-.observatory-root .ss-pace-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-.observatory-root .ss-pace { fill: var(--accent); fill-opacity: 0.22; stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.observatory-root .ss-sect { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--ink); opacity: 0.35; }
-.observatory-root .ss-intro { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--accent); }
-/* Outro (tail) marker on the pace lane: a cold end is a flat tint to the edge,
-   a fade-out a gradient that visually fades — mirrors what the audio does. */
-.observatory-root .ss-outro { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--muted); background: color-mix(in oklab, var(--ink) 14%, transparent); pointer-events: auto; }
-.observatory-root .ss-outro-fade { background: linear-gradient(90deg, color-mix(in oklab, var(--accent) 26%, transparent), transparent); }
-.observatory-root .ss-swatch-outro { background: color-mix(in oklab, var(--ink) 30%, transparent); }
-.observatory-root .ss-swatch-outro.fade { background: linear-gradient(90deg, var(--accent), transparent); }
-.observatory-root .ss-vox { position: absolute; top: 2px; bottom: 2px; background: var(--accent); opacity: 0.8; }
-.observatory-root .ss-key { position: absolute; top: 0; bottom: 0; }
-.observatory-root .ss-note { position: absolute; left: 6px; top: 50%; transform: translateY(-50%); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
 .observatory-root .ss-legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; padding-left: 49px; }
 .observatory-root .ss-legend-item { display: inline-flex; align-items: center; gap: 4px; font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
 .observatory-root .ss-swatch { width: 9px; height: 9px; flex: none; }
@@ -5457,7 +4418,7 @@ html:has(.admin-root.paper) {
 .observatory-root .meter-cells { flex: 1; display: flex; gap: 2px; }
 .observatory-root .meter-cell { flex: 1; height: 11px; background: var(--field); }
 .observatory-root .meter-cell.on { background: var(--accent); }
-.observatory-root .meter-v { font-size: 11px; width: 34px; text-align: right; color: var(--muted); }
+.observatory-root .meter-v { font-size: 11px; min-width: 34px; white-space: nowrap; text-align: right; color: var(--muted); }
 
 /* pills */
 .observatory-root .pill-row { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -5468,21 +4429,23 @@ html:has(.admin-root.paper) {
 .observatory-root .dossier-head { display: flex; align-items: center; justify-content: space-between; }
 .observatory-root .dossier-back { border: 1px solid var(--ink); background: transparent; color: var(--ink); font-size: 9px; letter-spacing: 0.18em; text-transform: uppercase; font-weight: 700; padding: 7px 11px; cursor: pointer; }
 .observatory-root .dossier-back:hover { background: var(--ink); color: var(--bg); }
-.observatory-root .dossier-title-block { border-bottom: 1px solid var(--separator-strong); padding-bottom: 14px; }
 .observatory-root .dossier-title { font-size: clamp(24px, 2.6vw, 34px); font-weight: 800; letter-spacing: -0.02em; line-height: 1; margin: 6px 0 4px; text-wrap: balance; }
 .observatory-root .dossier-artist { font-size: 14px; font-weight: 500; color: var(--muted); }
-.observatory-root .dossier-strip { background: var(--bg); }
 .observatory-root .dossier-lyric { font-size: 13px; line-height: 1.6; font-weight: 400; color: var(--ink); font-style: normal; border-left: 2px solid var(--accent); padding-left: 12px; }
 .observatory-root .mixlist { display: flex; flex-direction: column; }
 .observatory-root .mix-row { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px dashed var(--separator-strong); background: transparent; border-left: 0; border-right: 0; border-top: 0; cursor: pointer; text-align: left; width: 100%; transition: background 0.12s; }
 .observatory-root .mix-row:last-child { border-bottom: 0; }
 .observatory-root .mix-row:hover { background: var(--ink-soft); }
 .observatory-root .mix-dot { width: 9px; height: 9px; flex: none; }
+/* Drawn sleeves (observatory/Sleeve.tsx), for the landing page's invented records. */
+.observatory-root .mix-sleeve { width: 34px; height: 34px; flex: none; }
+.obs-tip .tip-sleeve { display: block; width: 100%; aspect-ratio: 1; margin-bottom: 8px; }
+.sleeve-name { font-family: var(--font-anton), var(--font-space-grotesk), sans-serif; text-transform: uppercase; }
+.sleeve-by { font-family: var(--font-sans), system-ui, sans-serif; font-weight: 700; }
 .observatory-root .mix-tt { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .observatory-root .mix-title { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .observatory-root .mix-artist { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .observatory-root .mix-meta { font-size: 10px; color: var(--muted); flex: none; }
-.observatory-root .dossier-foot { display: flex; flex-direction: column; gap: 4px; line-height: 1.6; padding-top: 4px; }
 
 /* tooltip */
 .obs-tip { position: fixed; z-index: 400; pointer-events: none; border: 1px solid var(--ink); background: var(--bg); padding: 9px 11px; min-width: 170px; max-width: 240px; box-shadow: 4px 4px 0 var(--separator-strong); font-family: var(--font-mono); color: var(--ink); }
@@ -5505,29 +4468,41 @@ html:has(.admin-root.paper) {
 .observatory-root .obs-side::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); }
 
 @media (max-width: 1180px) {
-    .observatory-root .obs-main { grid-template-columns: 210px minmax(0, 1fr) 330px; }
+    .observatory-root .obs-main { --obs-rail-w: 210px; --obs-side-w: 330px; }
 }
 /* galaxy stage (WebGL renderer). The map is always night — bloom needs a dark
-   ground in both site themes — so the stage re-declares the theme vars locally
-   and everything inside inherits a coherent dark palette. */
+   ground in every theme — so the stage re-declares the theme vars locally and
+   everything inside inherits a coherent dark palette. ConstellationGalaxy sets
+   --bg/--ink/--muted and the label inks inline from the live theme
+   (observatory/palette.ts); the values here are Classic's night, for the
+   moment before it does. The overlays are smoked glass over the stars, with
+   a fixed sheen because the stage is dark whatever the site's mode. */
 .observatory-root .cmap-galaxy {
     --bg: #0d0b09;
     --ink: #ece6dc;
     --muted: #9b948a;
-    --separator-strong: rgba(236, 230, 220, 0.25);
-    --ink-soft: rgba(236, 230, 220, 0.08);
-    --field: rgba(236, 230, 220, 0.07);
-    background: #0d0b09;
+    --gx-scene: #8d867b;
+    --gx-track: #cfc8bb;
+    --separator-strong: color-mix(in oklab, var(--ink) 25%, transparent);
+    --ink-soft: color-mix(in oklab, var(--ink) 8%, transparent);
+    --field: color-mix(in oklab, var(--ink) 7%, transparent);
+    --gx-glass: color-mix(in oklab, var(--bg) 55%, transparent);
+    --gx-edge: color-mix(in oklab, var(--ink) 26%, transparent);
+    --gx-sheen: rgba(255, 255, 255, 0.1);
+    background: var(--bg);
 }
-/* heat-ramp legend: dark ink start is lifted, matching the stars' night lift */
-.observatory-root .cmap-galaxy .lr-bar { background: linear-gradient(90deg, #6a635a, #d94b2a); }
+/* With no blur (lite, reduced motion), the glass goes opaque. */
+html.lite .observatory-root .cmap-galaxy { --gx-glass: var(--bg); }
+@media (prefers-reduced-motion: reduce) {
+    .observatory-root .cmap-galaxy { --gx-glass: var(--bg); }
+}
 
 /* label layer — one transformed inner div; each label counter-scales via --inv
    so pan/zoom is a single style write, never a re-layout */
 .observatory-root .cmap-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .observatory-root .cmap-labels-inner { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
-.observatory-root .cmap-glabel { position: absolute; left: 0; top: 0; transform-origin: 0 0; font-size: 12px; letter-spacing: 0.3em; text-transform: uppercase; font-weight: 700; color: #8d867b; opacity: var(--gop, 0); white-space: nowrap; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); transition: opacity 0.25s ease; animation: obs-glabel-in 1.2s ease 0.5s backwards; }
-.observatory-root .cmap-tlabel { position: absolute; left: 0; top: 0; transform-origin: 0 0; font-size: 10px; letter-spacing: 0.05em; font-weight: 500; color: #cfc8bb; white-space: nowrap; text-shadow: 0 1px 5px rgba(0, 0, 0, 0.95); animation: obs-tlabel-in 0.3s ease backwards; }
+.observatory-root .cmap-glabel { position: absolute; left: 0; top: 0; transform-origin: 0 0; font-size: 12px; letter-spacing: 0.3em; text-transform: uppercase; font-weight: 700; color: var(--gx-scene); opacity: var(--gop, 0); white-space: nowrap; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9); transition: opacity 0.25s ease; animation: obs-glabel-in 1.2s ease 0.5s backwards; }
+.observatory-root .cmap-tlabel { position: absolute; left: 0; top: 0; transform-origin: 0 0; font-size: 10px; letter-spacing: 0.05em; font-weight: 500; color: var(--gx-track); white-space: nowrap; text-shadow: 0 1px 5px rgba(0, 0, 0, 0.95); animation: obs-tlabel-in 0.3s ease backwards; }
 .observatory-root .cmap-tlabel.acc { color: var(--accent); font-weight: 700; }
 @keyframes obs-glabel-in { from { opacity: 0; } }
 @keyframes obs-tlabel-in { from { opacity: 0; } }
@@ -5536,7 +4511,7 @@ html:has(.admin-root.paper) {
    failed load must never masquerade as a fresh install */
 .observatory-root .obs-error { display: flex; align-items: center; gap: 14px; padding: 8px 22px; border-bottom: 1px solid var(--accent); background: color-mix(in oklab, var(--accent) 9%, var(--bg)); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; flex: none; z-index: 4; }
 .observatory-root .obs-error button { margin-left: auto; flex: none; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 9px; letter-spacing: 0.18em; text-transform: uppercase; font-weight: 700; padding: 4px 10px; cursor: pointer; transition: background 0.12s, color 0.12s; }
-.observatory-root .obs-error button:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.observatory-root .obs-error button:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
 .observatory-root .obs-error button:disabled { cursor: default; opacity: 0.6; }
 
 /* search jump-to dropdown */
@@ -5552,13 +4527,13 @@ html:has(.admin-root.paper) {
 .observatory-root .rail-proj { display: flex; flex-direction: column; gap: 6px; }
 .observatory-root .rail-proj-live { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 700; }
 .observatory-root .rail-proj-log { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: none; letter-spacing: 0.04em; }
+.observatory-root .rail-proj-error { color: var(--danger); text-transform: none; letter-spacing: 0.04em; overflow-wrap: anywhere; }
 
 /* dossier queue-on-air */
 .observatory-root .dossier-queue { margin-top: 12px; width: 100%; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 10px; letter-spacing: 0.2em; text-transform: uppercase; font-weight: 700; padding: 9px 0; cursor: pointer; transition: background 0.12s, color 0.12s; }
-.observatory-root .dossier-queue:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.observatory-root .dossier-queue:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
 .observatory-root .dossier-queue:disabled { cursor: default; }
-.observatory-root .dossier-queue.done { background: var(--accent); color: #fff; opacity: 0.85; }
-.observatory-root .dossier-queue-err { margin-top: 6px; color: var(--accent); text-transform: none; letter-spacing: 0.04em; }
+.observatory-root .dossier-queue.done { background: var(--accent); color: var(--on-accent); opacity: 0.85; }
 
 /* keyboard focus on the map (tabIndex=0 — arrows pan, +/- zoom) */
 .observatory-root .cmap-galaxy:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -5574,7 +4549,228 @@ html:has(.admin-root.paper) {
     .observatory-root:not(.obs-embed) .obs-rail { border-right: 0; border-bottom: 1px solid var(--ink); overflow-y: visible; }
     .observatory-root:not(.obs-embed) .obs-side { border-left: 0; overflow-y: visible; }
     .observatory-root:not(.obs-embed) .rail-foot { margin-top: 0; }
-    .observatory-root:not(.obs-embed) .stage-hint { display: none; }
+}
+
+/* Rail controls sit on booth glass, so an unfilled button reads as the glass
+   itself. Off, they are a solid paper tile with an inset sheen; hovered, a
+   step toward ink; on, ink or accent as before. */
+.observatory-root .obs-rail .flt-tog:not(.on),
+.observatory-root .obs-rail .flt-chip:not(.on) {
+    background: color-mix(in oklab, var(--bg) 88%, transparent);
+    border-color: color-mix(in oklab, var(--ink) 18%, transparent);
+    box-shadow: inset 0 1px 0 var(--booth-sheen), 0 1px 0 color-mix(in oklab, var(--ink) 8%, transparent);
+}
+.observatory-root .obs-rail .flt-tog:not(.on):hover,
+.observatory-root .obs-rail .flt-chip:not(.on):hover {
+    background: color-mix(in oklab, var(--ink) 9%, var(--bg));
+    border-color: var(--ink);
+}
+.observatory-root .obs-rail .flt-chip-more:not(.on) { background: transparent; box-shadow: none; border-style: dashed; }
+.observatory-root .obs-rail .flt-tog:focus-visible,
+.observatory-root .obs-rail .flt-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Dossier, second pass: a record sleeve, instrument readouts, the score,
+   the on-air log, pedigree and analysis passes. */
+.observatory-root .dossier-sleeve { position: relative; display: flex; gap: 16px; align-items: flex-start; padding-bottom: 14px; border-bottom: 1px solid var(--separator-strong); overflow: hidden; }
+.observatory-root .sleeve-art { position: relative; flex: none; width: 96px; height: 96px; margin-right: 26px; }
+.observatory-root .sleeve-art .lib-play,
+.observatory-root .sleeve-art .lib-thumb { position: relative; z-index: 1; width: 96px; height: 96px; font-size: 30px; box-shadow: 3px 3px 0 color-mix(in oklab, var(--ink) 18%, transparent); }
+.observatory-root .sleeve-art .lib-play .lib-thumb { box-shadow: none; }
+.observatory-root .sleeve-letter { display: flex; }
+/* The sleeve is opaque, so the record reads as behind it, not through it. */
+.observatory-root .sleeve-art .lib-thumb { background: color-mix(in oklab, var(--ink) 9%, var(--bg)); }
+/* The record half out of its sleeve; it slides further and turns while the preview is this track. */
+.observatory-root .sleeve-disc {
+    position: absolute; z-index: 0; top: 4px; left: 4px; width: 88px; height: 88px; border-radius: 50%;
+    background:
+        radial-gradient(circle, var(--accent) 0 15%, color-mix(in oklab, var(--accent) 70%, var(--ink)) 15% 17%, transparent 17%),
+        repeating-radial-gradient(circle, color-mix(in oklab, var(--ink) 92%, var(--bg)) 0 1.2px, color-mix(in oklab, var(--ink) 78%, var(--bg)) 1.2px 2.6px);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ink) 60%, transparent);
+    transform: translateX(22px);
+    transition: transform 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.observatory-root .sleeve-disc::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: linear-gradient(125deg, transparent 38%, rgba(255, 255, 255, 0.16) 47%, transparent 56%); }
+.observatory-root .sleeve-art:has(.lib-play-on) .sleeve-disc { transform: translateX(40px); animation: obs-disc-spin 1.8s linear infinite; }
+@keyframes obs-disc-spin { from { transform: translateX(40px) rotate(0); } to { transform: translateX(40px) rotate(360deg); } }
+.observatory-root .sleeve-text { position: relative; flex: 1; min-width: 0; }
+.observatory-root .sleeve-year { position: absolute; right: -4px; top: -10px; font-size: 68px; font-weight: 800; line-height: 1; letter-spacing: -0.04em; color: transparent; -webkit-text-stroke: 1px color-mix(in oklab, var(--ink) 16%, transparent); pointer-events: none; user-select: none; }
+.observatory-root .sleeve-kicker { position: relative; display: flex; align-items: center; gap: 6px; }
+.observatory-root .sleeve-e { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 13px; background: var(--ink); color: var(--bg); font-size: 8px; font-weight: 800; letter-spacing: 0; }
+.observatory-root .sleeve-text .dossier-title { position: relative; margin-top: 4px; }
+.observatory-root .sleeve-text .dossier-artist { position: relative; }
+.observatory-root .sleeve-album { position: relative; margin-top: 5px; font-style: italic; text-transform: none; letter-spacing: 0.02em; }
+
+.observatory-root .readouts { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--ink); background: var(--bg); }
+.observatory-root .readout { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 11px 10px 10px; border-left: 1px solid var(--separator-strong); min-width: 0; }
+.observatory-root .readout:first-child { border-left: 0; }
+.observatory-root .readout-v { display: flex; align-items: center; gap: 7px; font-size: 19px; font-weight: 800; line-height: 1; min-height: 22px; }
+.observatory-root .readout-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: obs-beat 0.5s ease-out infinite; }
+@keyframes obs-beat { 0% { transform: scale(1.5); opacity: 1; } 60% { transform: scale(0.8); opacity: 0.45; } 100% { transform: scale(0.8); opacity: 0.45; } }
+.observatory-root .readout-ring { width: 22px; height: 22px; flex: none; }
+.observatory-root .readout-ring circle { fill: none; stroke: color-mix(in oklab, var(--ink) 28%, transparent); stroke-width: 1; }
+.observatory-root .readout-ring circle.dot { fill: var(--accent); stroke: none; }
+.observatory-root .readout-energy { align-items: flex-end; gap: 3px; }
+.observatory-root .readout-energy i { width: 6px; background: var(--field); }
+.observatory-root .readout-energy i.on { background: var(--accent); }
+.observatory-root .readout-energy em { font-style: normal; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; margin-left: 5px; align-self: center; }
+.observatory-root .readout-span { position: absolute; left: 10px; right: 10px; top: 37px; height: 3px; background: var(--field); }
+.observatory-root .readout-span i { position: absolute; top: 0; bottom: 0; background: var(--ink); }
+
+.observatory-root .airstats { display: grid; grid-template-columns: 0.8fr 1.1fr 1.3fr; gap: 0; border-top: 1px dashed var(--separator-strong); border-bottom: 1px dashed var(--separator-strong); padding: 10px 2px; }
+.observatory-root .airstats > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.observatory-root .airstats-v { font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.observatory-root .score { display: flex; flex-direction: column; gap: 9px; }
+.observatory-root .score-body { display: flex; gap: 8px; }
+.observatory-root .score-labels { display: flex; flex-direction: column; gap: 3px; width: 38px; flex: none; }
+.observatory-root .score-label { display: flex; align-items: center; font-size: 8px; letter-spacing: 0.14em; color: var(--muted); font-weight: 700; }
+.observatory-root .score-tracks { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.observatory-root .score-lane { position: relative; overflow: hidden; background: var(--field); }
+.observatory-root .score-lane-wave { height: 66px; }
+.observatory-root .score-lane-pace { height: 30px; }
+.observatory-root .score-lane-thin { height: 11px; }
+.observatory-root .score-lane-ruler { height: 13px; background: transparent; overflow: visible; }
+.observatory-root .score-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.observatory-root .score-peak { fill: var(--ink); }
+.observatory-root .score-peak.cut { fill: var(--muted); opacity: 0.35; }
+.observatory-root .score-pace { fill: var(--accent); fill-opacity: 0.22; stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.observatory-root .score-pace.ghost { fill: var(--ink); fill-opacity: 0.12; stroke: var(--muted); }
+.observatory-root .score-trim { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(135deg, color-mix(in oklab, var(--ink) 20%, transparent) 0 1.5px, transparent 1.5px 5px); }
+.observatory-root .score-outro { position: absolute; top: 0; bottom: 0; background: color-mix(in oklab, var(--ink) 10%, transparent); border-left: 1px dashed var(--muted); }
+.observatory-root .score-outro.fade { background: linear-gradient(90deg, color-mix(in oklab, var(--accent) 22%, transparent), transparent); }
+.observatory-root .score-vox { position: absolute; top: 2px; bottom: 2px; background: var(--accent); opacity: 0.85; }
+.observatory-root .score-vox.tail { background: transparent; border: 1px solid var(--accent); opacity: 1; }
+.observatory-root .score-key { position: absolute; top: 0; bottom: 0; }
+.observatory-root .score-bar { position: absolute; top: 4px; bottom: 0; width: 1px; background: color-mix(in oklab, var(--ink) 35%, transparent); }
+.observatory-root .score-bar.phrase { top: 0; background: var(--ink); }
+.observatory-root .score-note { position: absolute; left: 6px; top: 50%; transform: translateY(-50%); font-size: 8px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.observatory-root .score-tick-l { position: absolute; top: 2px; transform: translateX(-50%); font-size: 8px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.observatory-root .score-tick-l:first-child { transform: none; }
+.observatory-root .score-tick-l.end { transform: none; }
+.observatory-root .score-overlay { position: absolute; left: 0; right: 0; top: 0; bottom: 16px; pointer-events: none; }
+.observatory-root .score-sect { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dotted color-mix(in oklab, var(--ink) 40%, transparent); }
+.observatory-root .score-sect i { position: absolute; top: 2px; left: 3px; font-style: normal; font-size: 7px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); white-space: nowrap; background: color-mix(in oklab, var(--bg) 70%, transparent); padding: 0 2px; }
+.observatory-root .score-intro { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--accent); }
+.observatory-root .score-audible { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--ink); }
+.observatory-root .score-cue { position: absolute; top: -4px; bottom: 0; width: 0; border-left: 2px solid var(--accent); }
+.observatory-root .score-cue b { position: absolute; top: 0; font-size: 7px; letter-spacing: 0.14em; font-weight: 800; background: var(--accent); color: var(--on-accent); padding: 1px 3px; }
+.observatory-root .score-cue.in b { left: 0; }
+.observatory-root .score-cue.out b { right: 0; }
+.observatory-root .score-read { display: flex; flex-wrap: wrap; gap: 4px 12px; padding-left: 46px; letter-spacing: 0.1em; }
+.observatory-root .score-read b { font-weight: 800; color: var(--ink); }
+.observatory-root .score-legend { padding-left: 46px; }
+
+.observatory-root .airlog { display: flex; flex-direction: column; gap: 10px; }
+.observatory-root .airlog-line { position: relative; height: 30px; margin: 0 4px; border-bottom: 1px solid var(--ink); }
+.observatory-root .airlog-line i { position: absolute; bottom: -4px; width: 7px; height: 7px; margin-left: -3.5px; border-radius: 50%; background: var(--ink); }
+.observatory-root .airlog-line i.last { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 25%, transparent); }
+.observatory-root .airlog-end { position: absolute; top: 0; font-size: 8px; text-transform: none; letter-spacing: 0.06em; color: var(--muted); }
+.observatory-root .airlog-end.l { left: 0; }
+.observatory-root .airlog-end.r { right: 0; }
+.observatory-root .airlog-row { display: flex; align-items: center; gap: 10px; padding: 6px 2px; border-bottom: 1px dashed var(--separator-strong); font-size: 11px; }
+.observatory-root .airlog-row:last-child { border-bottom: 0; }
+.observatory-root .airlog-when { width: 86px; flex: none; color: var(--muted); font-size: 10px; }
+.observatory-root .airlog-show { flex: 1; min-width: 0; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.observatory-root .pedigree { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 9px 10px; margin: 0; font-size: 11px; line-height: 1.45; }
+.observatory-root .pedigree dt { padding-top: 2px; }
+.observatory-root .pedigree dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.observatory-root .ped-flag { display: inline-block; margin-left: 6px; padding: 1px 6px; border: 1px dashed var(--separator-strong); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+.observatory-root .ped-flag.ok { border-style: solid; border-color: var(--accent); color: var(--accent); }
+.observatory-root .ped-path { display: block; margin-top: 3px; font-family: var(--font-mono); font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.observatory-root .passes { display: flex; flex-direction: column; gap: 10px; }
+.observatory-root .passes-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.observatory-root .pass { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border: 1px solid var(--separator-strong); font-size: 9px; letter-spacing: 0.12em; font-weight: 700; }
+.observatory-root .pass i { font-style: normal; font-size: 10px; width: 10px; text-align: center; }
+.observatory-root .pass em { margin-left: auto; font-style: normal; color: var(--muted); }
+.observatory-root .pass.ok i { color: var(--accent); }
+.observatory-root .pass.unmeasurable { border-style: dashed; color: var(--muted); }
+.observatory-root .pass.failed { border-color: var(--danger); color: var(--danger); }
+.observatory-root .pass.none { border-style: dotted; color: var(--muted); }
+.observatory-root .passes-notes { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; text-transform: none; letter-spacing: 0.03em; }
+.observatory-root .passes-notes b { font-weight: 800; letter-spacing: 0.12em; margin-right: 4px; }
+.observatory-root .passes-notes .failed { color: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+    .observatory-root .readout-pulse,
+    .observatory-root .sleeve-art:has(.lib-play-on) .sleeve-disc { animation: none !important; }
+}
+html.lite .observatory-root .readout-pulse,
+html.lite .observatory-root .sleeve-art .sleeve-disc { animation: none !important; }
+
+/* Live layer, lasso, sound search and the console's dossier controls. */
+.observatory-root button.obs-live { border: 1px solid transparent; background: transparent; color: var(--ink); font-family: inherit; padding: 5px 8px; cursor: pointer; transition: border-color 0.12s; }
+.observatory-root button.obs-live:hover { border-color: var(--separator-strong); }
+.observatory-root button.obs-live:not(.on) { color: var(--muted); }
+.observatory-root .obs-live-dot.off { background: var(--muted); }
+.observatory-root .obs-live-dot.off::after { display: none; }
+.observatory-root .obs-refresh { display: inline-flex; }
+.observatory-root .obs-refresh:disabled { cursor: default; opacity: 0.6; }
+.observatory-root .obs-top-reset:disabled { cursor: default; opacity: 0.45; }
+.observatory-root .obs-top-reset:disabled:hover { background: transparent; color: var(--ink); }
+
+.observatory-root .rail-search-mode { margin-bottom: 6px; }
+.observatory-root .rail-search-mode .flt-tog { padding: 6px 4px; font-size: 9px; }
+.observatory-root .rail-sound { display: flex; align-items: center; gap: 8px; margin-top: 7px; text-transform: none; letter-spacing: 0.04em; }
+.observatory-root .rail-sound > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.observatory-root .rail-x { flex: none; border: 1px solid var(--separator-strong); background: transparent; color: var(--ink); width: 22px; height: 22px; cursor: pointer; font-size: 13px; line-height: 1; }
+.observatory-root .rail-x:hover { border-color: var(--ink); }
+
+.observatory-root .stage-head { align-items: center; padding: 10px 22px; }
+.observatory-root .stage-head-l { flex: 1; min-width: 0; }
+.observatory-root .stage-head .stage-title { font-size: 13px; font-weight: 600; letter-spacing: 0; max-width: none; margin-top: 3px; line-height: 1.3; }
+.observatory-root .stage-onair { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 46%; border: 1px solid var(--accent); background: transparent; color: var(--ink); padding: 6px 12px; cursor: pointer; text-align: left; font-family: inherit; transition: background 0.12s; }
+.observatory-root .stage-onair:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 10%, transparent); }
+.observatory-root .stage-onair:disabled { cursor: default; border-color: var(--separator-strong); }
+.observatory-root .stage-onair .obs-live-dot { flex: none; }
+.observatory-root .stage-onair-t { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.observatory-root .stage-onair-title { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.observatory-root .stage-onair-next { flex: none; }
+.observatory-root .stage-tool { display: inline-flex; align-items: center; gap: 6px; flex: none; border: 1px solid var(--separator-strong); background: transparent; color: var(--ink); font-family: inherit; font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; font-weight: 700; padding: 7px 10px; cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s; }
+.observatory-root .stage-tool svg { width: 13px; height: 13px; }
+.observatory-root .stage-tool:hover { border-color: var(--ink); }
+.observatory-root .stage-tool.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
+.observatory-root .cmap-livelabel { position: absolute; left: 0; top: 0; transform-origin: 0 0; font-size: 9px; letter-spacing: 0.18em; font-weight: 800; color: var(--accent); white-space: nowrap; text-shadow: 0 1px 5px rgba(0, 0, 0, 0.95); }
+.observatory-root .cmap-livelabel.on { font-size: 10px; letter-spacing: 0.24em; }
+
+.observatory-root .obs-bar-btn { width: 100%; border: 0; background: transparent; color: inherit; font-family: inherit; text-align: left; cursor: pointer; transition: background 0.12s; }
+.observatory-root .obs-bar-btn:hover { background: var(--ink-soft); }
+.observatory-root .obs-bar-btn.on .obs-bar-l { color: var(--accent); font-weight: 700; }
+.observatory-root .obs-bar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.observatory-root .kw-pick { display: flex; align-items: center; gap: 8px; }
+
+.observatory-root .nb-tabs { display: inline-flex; gap: 0; }
+.observatory-root .nb-tab { border: 1px solid var(--separator-strong); border-left-width: 0; background: transparent; color: var(--muted); font-family: inherit; font-size: 8px; letter-spacing: 0.12em; font-weight: 700; padding: 4px 6px; cursor: pointer; }
+.observatory-root .nb-tab:first-child { border-left-width: 1px; }
+.observatory-root .nb-tab.on { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.observatory-root .mix-row:disabled { cursor: default; opacity: 0.55; }
+.observatory-root .mix-row:disabled:hover { background: transparent; }
+
+.observatory-root .dossier-blocked { border: 1px solid var(--danger); color: var(--danger); padding: 7px 10px; text-transform: none; letter-spacing: 0.04em; font-weight: 700; }
+.observatory-root .dossier-tools { display: flex; flex-direction: column; gap: 8px; }
+.observatory-root .dossier-tools .dossier-queue { margin-top: 0; flex: 1; }
+.observatory-root .dossier-toolrow { display: flex; gap: 6px; }
+.observatory-root .dossier-tool { flex: none; border: 1px solid var(--separator-strong); background: transparent; color: var(--ink); font-family: inherit; font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; padding: 9px 10px; cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s; }
+.observatory-root .dossier-tool:hover:not(:disabled) { border-color: var(--ink); }
+.observatory-root .dossier-tool:disabled { cursor: default; opacity: 0.55; }
+.observatory-root .dossier-tool.on { border-color: var(--accent); color: var(--accent); }
+.observatory-root .dossier-tool.danger { border-color: var(--danger); color: var(--danger); }
+.observatory-root .dossier-preview .lib-preview { padding: 6px 8px; border: 1px solid var(--separator-strong); border-bottom-style: solid; }
+.observatory-root .dossier-outcome { text-transform: none; letter-spacing: 0.04em; }
+.observatory-root .dossier-outcome.err { color: var(--danger); }
+.observatory-root .dossier-outcome.ok { color: var(--muted); }
+
+.observatory-root .sel-actions { display: flex; flex-direction: column; gap: 8px; }
+.observatory-root .sel-field { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.observatory-root .sel-field .obs-maxsel { flex: 1; min-width: 0; }
+.observatory-root .sel-input { border: 1px solid var(--separator-strong); background: var(--field); color: var(--ink); font-family: inherit; font-size: 12px; padding: 8px 10px; outline: none; }
+.observatory-root .sel-input:focus { border-color: var(--accent); }
+
+@media (max-width: 900px) {
+    .observatory-root:not(.obs-embed) .stage-head { flex-wrap: wrap; }
+    .observatory-root:not(.obs-embed) .stage-onair { max-width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5593,11 +4789,222 @@ html:has(.admin-root.paper) {
 .sw-seg textarea:focus, .sw-seg input:focus { border-color: var(--accent) !important; }
 .sw-seg ::placeholder { color: var(--muted); opacity: 0.75; }
 .sw-seg .sw-ghost:hover { background: var(--ink-soft); }
-.sw-seg .sw-title:focus { border-bottom-color: var(--accent) !important; }
 .sw-seg .sw-dropcap::first-letter {
     font-size: 2.7em; font-weight: 800; float: left; line-height: 0.74;
     color: var(--accent); padding: 4px 9px 0 0;
 }
-/* Hairline dividers matching .card.is-flat, so the editor reads as one form. */
-.sw-seg .sw-section { border-top: 1px solid var(--soft-border); padding: 26px 0; }
-.sw-seg .sw-section:first-child { border-top: 0; padding-top: 0; }
+/* Sections and their title strips, matching .card.is-flat. */
+.sw-seg .sw-section { padding: 14px 0; }
+.sw-seg .sw-section:first-child { padding-top: 0; }
+.sw-seg .sw-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
+    padding: 10px 14px; background: var(--bar-bg); color: var(--ink);
+    font-size: 11px; font-weight: 700; letter-spacing: 0.22em; text-transform: uppercase;
+}
+
+/* SITE REFRESH — the public pages under the shared header (manual, setup, news,
+   stations, apps, the community pages, cloud, 404) in the landing page's
+   language: the condensed display face in capitals, the header's side margins,
+   flat ink buttons. Everything here is scoped to .bs-paper, which the landing
+   page and the player do not use, and overrides the broadsheet rules above
+   rather than replacing them. */
+.bs-paper {
+    /* Every heading in here that asks for the display face gets the landing
+       page's. It has one weight, so a bolder request must not be faked. */
+    --font-display: var(--font-anton);
+    font-synthesis-weight: none;
+    max-width: none;
+    padding: 8px clamp(16px, 3.4vw, 48px) clamp(48px, 5vw, 72px);
+}
+.bs-paper .bs-section h2,
+.bs-paper .bs-setup-hero h1,
+.bs-paper .bs-step-body h3,
+.bs-paper .bs-news-hero h1 {
+    font-weight: 400;
+    font-style: normal;
+    letter-spacing: 0;
+    line-height: 0.98;
+    text-transform: uppercase;
+}
+.bs-paper .bs-setup-hero h1,
+.bs-paper .bs-news-hero h1 {
+    font-size: clamp(52px, 8.4vw, 120px);
+    line-height: 0.92;
+}
+.bs-paper .bs-section h2 {
+    font-size: clamp(36px, 4.6vw, 64px);
+    max-width: 26ch;
+}
+.bs-paper .bs-step-body h3 {
+    font-size: clamp(22px, 2.2vw, 28px);
+    line-height: 1.05;
+}
+/* The section label loses its hairline and its wide tracking. */
+.bs-paper .bs-eyebrow {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+}
+.bs-paper .bs-eyebrow::after {
+    display: none;
+}
+/* Sections part on the header's ink rule, not a hairline. */
+.bs-paper .bs-section {
+    border-top: 2px solid var(--ink);
+}
+/* Buttons: the landing page's flat ink block. */
+.bs-paper .bs-tune {
+    min-height: 52px;
+    padding: 0 24px;
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0;
+    text-transform: none;
+}
+/* The closing strip on the stations, 404 and error pages. */
+.bs-paper .bs-station-cta {
+    align-items: center;
+}
+.bs-paper .bs-station-cta-copy {
+    font-size: clamp(24px, 2.6vw, 36px);
+    font-weight: 400;
+    letter-spacing: 0;
+    line-height: 1.02;
+    text-transform: uppercase;
+}
+.bs-paper .bs-station-cta-link,
+.bs-paper .bs-station-cta-help {
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0;
+    text-transform: none;
+}
+.bs-paper .bs-station-cta-help {
+    color: var(--ink);
+}
+
+/* Previous / next, under a manual page. */
+.bs-paper .bs-manual-pagelinks {
+    border-top: 2px solid var(--ink);
+}
+.bs-paper .bs-manual-pagelink {
+    font-size: clamp(20px, 2vw, 26px);
+    font-family: var(--font-display);
+    font-weight: 400;
+    letter-spacing: 0;
+    line-height: 1.05;
+    text-transform: uppercase;
+}
+.bs-paper .bs-manual-pagelink span {
+    font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0;
+    text-transform: none;
+}
+/* Lists in the guides read at body size, in ink, on a reading measure. Now the
+   pages run the full width, the old small grey lines ran far too long. */
+.bs-paper .bs-list {
+    max-width: 72ch;
+    padding-left: 22px;
+    color: var(--ink);
+    font-size: 16px;
+}
+.bs-paper .bs-list li {
+    margin-bottom: 8px;
+}
+.bs-paper .bs-list li::marker {
+    color: var(--accent);
+    font-weight: 800;
+}
+.bs-paper ol.bs-list {
+    list-style: decimal;
+}
+
+/* THE GUIDES (manual and setup): documentation, so it is set as a reading
+   page. One column on a reading measure beside the contents, headings a size
+   down from the showcase pages, body text at a size and colour to read, and
+   sections close enough together to follow. */
+.bs-paper .bs-manual-layout {
+    grid-template-columns: 220px minmax(0, 880px);
+}
+@media (max-width: 860px) {
+    .bs-paper .bs-manual-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+.bs-paper .bs-manual-content .bs-setup-hero {
+    gap: 14px;
+    padding: clamp(20px, 3vw, 36px) 0 clamp(16px, 2vw, 24px);
+}
+.bs-paper .bs-manual-content .bs-setup-hero h1 {
+    font-size: clamp(44px, 5.4vw, 76px);
+    line-height: 0.95;
+}
+.bs-paper .bs-manual-content .bs-setup-hero p {
+    color: var(--ink);
+    font-size: clamp(18px, 1.5vw, 21px);
+    line-height: 1.45;
+}
+.bs-paper .bs-manual-content .bs-section {
+    gap: 14px;
+    padding: clamp(28px, 3.2vw, 40px) 0;
+}
+.bs-paper .bs-manual-content .bs-section h2 {
+    max-width: none;
+    font-size: clamp(28px, 2.8vw, 38px);
+    line-height: 1.02;
+}
+.bs-paper .bs-manual-content .bs-section > .bs-eyebrow {
+    margin-bottom: -6px;
+    font-size: 12px;
+}
+.bs-paper .bs-manual-content .bs-section p {
+    max-width: 72ch;
+    font-size: 17px;
+    line-height: 1.6;
+}
+/* Bulleted and numbered, each item a short paragraph of its own. */
+.bs-paper .bs-manual-content .bs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-left: 24px;
+    font-size: 17px;
+    line-height: 1.55;
+    list-style: square;
+}
+.bs-paper .bs-manual-content ol.bs-list {
+    list-style: decimal;
+}
+.bs-paper .bs-manual-content .bs-list li {
+    margin: 0;
+    padding-left: 4px;
+}
+.bs-paper .bs-manual-content .bs-kbd {
+    margin: 0 1px;
+}
+/* Boxes: the fast path, callouts and the split panels take the ink rule. */
+.bs-paper .bs-manual-content .bs-callout {
+    border-width: 2px;
+}
+.bs-paper .bs-manual-content .bs-faststart {
+    border-width: 2px 2px 2px 6px;
+}
+.bs-paper .bs-manual-content .bs-callout p,
+.bs-paper .bs-manual-content .bs-faststart p {
+    font-size: 16px;
+    line-height: 1.55;
+}
+.bs-paper .bs-manual-content .bs-manual-pagelinks {
+    margin-top: clamp(20px, 3vw, 36px);
+}
+.bs-paper .bs-manual-content .bs-doc-table {
+    font-size: 15px;
+}
+.bs-paper .bs-manual-content .bs-doc-table td {
+    color: var(--ink);
+}
+.bs-paper .bs-manual-content .bs-doc-table th {
+    border-bottom: 2px solid var(--ink);
+}

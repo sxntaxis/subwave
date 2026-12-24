@@ -8,16 +8,20 @@ export {
   activeModelLabel,
   providerName,
   activeOllamaUrl,
-  loccaBaseUrl,
   DEFAULT_LOCCA_BASE_URL,
-  DEFAULT_REQUESTY_BASE_URL,
   OPENROUTER_APP_HEADERS,
   customHeaders,
   noThinkFetch,
 } from './internal/provider/registry.js';
 
-export { primaryLeg, fallbackLeg, probeLegReachable, promptDiscoverySteps } from './internal/provider/legs.js';
+export { primaryLeg, fallbackLeg, legLabel, pickModelLabel, probeLegReachable, warmCompatDetection } from './internal/provider/legs.js';
 export type { Leg } from './internal/provider/legs.js';
+
+export {
+  detectCompatibleMode,
+  cachedCompatDetection,
+} from './internal/provider/compat-detect.js';
+export type { CompatDetection } from './internal/provider/compat-detect.js';
 
 export {
   embeddingModel,
@@ -26,6 +30,7 @@ export {
   embeddingEnabled,
   embeddingProviderInfo,
   embeddingInfoOf,
+  embeddingBaseUrl,
   resolveEmbeddingCfg,
   buildEmbeddingModel,
   isHeavyEmbeddingModel,
@@ -34,3 +39,5 @@ export {
 } from './internal/provider/embedding.js';
 export type { EmbeddingCfg, EmbeddingTextPrefixes } from './internal/provider/embedding.js';
 export { planModels, planSession } from './internal/provider/chatgpt-plan.js';
+
+export { sentAwayFromVendor } from './internal/provider/capabilities.js';

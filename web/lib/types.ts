@@ -4,9 +4,17 @@
 
 export type StationLocale = 'en-GB' | 'en-US';
 
+/** GET /state's `streamIdleWindow`: the latest idle pause, as ages in ms when
+ *  the server answered. `endedMsAgo` is null while it lasts. */
+export interface IdleWindow {
+  startedMsAgo: number;
+  endedMsAgo: number | null;
+}
+
 /** `subsonic_id` drives MediaSession artwork via the `/api/cover/:id` proxy;
  *  jingles and scanning have no id. */
 export interface NowPlayingTrack {
+  outputStartedAt?: number;
   title?: string;
   artist?: string;
   album?: string;
@@ -22,9 +30,11 @@ export interface NowPlayingTrack {
 }
 
 export interface WeatherContext {
+  /** Simplified WMO: clear | cloudy | foggy | rainy | snowy | stormy | unknown. */
   condition?: string;
   temp?: number;
   location?: string;
+  isDay?: boolean;
 }
 
 export interface FestivalContext {
@@ -33,6 +43,10 @@ export interface FestivalContext {
 }
 
 export interface TimeContext {
+  /** The controller's day period (context.ts PERIOD_TABLE): early-morning,
+   *  morning, midday, afternoon, drive-time, evening, late-evening,
+   *  after-hours. */
+  period?: string;
   show?: string;
   vibe?: string;
 }
@@ -60,7 +74,12 @@ export interface SchedulePersona {
 export interface ScheduleShow {
   id: string;
   name: string;
+  /** The DJ's brief. Listener surfaces read it only through `showBlurb`, as
+   *  the fallback for an unset `description`. */
   topic: string;
+  /** Listener-facing blurb (#2358). '' when unset; absent from an older
+   *  controller. Render with `showBlurb`, never directly. */
+  description?: string;
   /** Lead mood — moods[0], derived server-side for back-compat. */
   mood: string;
   /** Full multi-value mood list (#929). */
@@ -170,31 +189,57 @@ export interface PickWhy {
 }
 
 export interface QueueEntry {
+  /** The row's own id (S2), which a queue edit addresses: a track id is not
+   *  unique in the queue. Absent on an older controller. */
+  qid?: string;
+  /** Who chose it: 'ai', 'request', 'operator'. */
+  source?: string;
   /** Per-airing pick comment, retained with the queue/history item. */
   reason?: string;
   /** Machine facts behind a pick that has no prose — rendered as the AIR log's
    *  receipt for THIS airing. Absent on a listener request or a manual push. */
   why?: PickWhy;
-  startedAt?: string;
-  endedAt?: string;
   title?: string;
   artist?: string;
   album?: string;
   subsonic_id?: string;
   requestedBy?: string;
-  /** ISO timestamp present on history entries. */
+  /** ISO timestamp on older payloads; the live controller sends the three
+   *  below instead. All are live-edge. */
   t?: string;
+  /** When the track started airing; set once it reaches the air. */
+  startedAt?: string;
+  /** The on-air row only: when it was first heard, after a between-tracks
+   *  jingle (#2519). Can sit in the future while the jingle plays. Absent when
+   *  nothing delayed it, and on an older controller. */
+  heardAt?: string;
+  endedAt?: string;
+  /** When it joined the queue — earlier than it aired, often by minutes. */
+  queuedAt?: string;
   /** True once the controller has handed this item to Liquidsoap. */
   sent?: boolean;
   /** The track arrives via a pre-rendered stem blend rather than a plain
    *  crossfade. Stamped once the seam's clip is queued, so it's definitive,
    *  not a prediction (#1257). */
   stemSeam?: boolean;
+  /** A rendered Stem Beats clip follows this track. */
+  stemBeats?: boolean;
+  /** This track arrives via a rendered Stem Beats clip. */
+  stemBeatsIn?: boolean;
   /** The operator block this row was queued as part of (#1622 FR 4) — a whole
    *  album, or a run of tracks for an artist show. Identity only: nothing on
    *  the air path branches on it. `index`/`size` are stamped from the plan, so
    *  a half-played block still reads "9 of 11". */
   block?: { id: string; label: string; index: number; size: number };
+  /** Current and upcoming rows: playable seconds after silence trim and any
+   *  stamped cue, the same measure as /now-playing's. Absent when unmeasured. */
+  duration?: number;
+  /** Upcoming rows: the forecast start, live-edge like `startedAt`. Absent
+   *  when the on-air clock or any length ahead is unknown. */
+  airsAt?: string;
+  /** Upcoming rows: no queue edit can move or remove this row (a pause-and-
+   *  talk break is in the mixer ahead of it). Absent otherwise. */
+  locked?: boolean;
   [key: string]: unknown;
 }
 
@@ -211,6 +256,7 @@ export interface RequestTrack {
 export interface RequestResult {
   success: boolean;
   pending?: boolean;
+  outcome?: 'matched' | 'substituted' | 'cooldown' | 'already-queued' | 'chat' | 'no-match' | 'unsupported' | 'error';
   ack?: string;
   track?: RequestTrack;
   queuePosition?: number;
@@ -220,38 +266,65 @@ export interface RequestResult {
   status?: RequestStatus;
 }
 
-export interface DjLogEntry {
-  t?: string;
-  text?: string;
-  [key: string]: unknown;
-}
-
-/** `/state` response. */
+/** `/state` response. The booth log (`djLog`) is operator diagnostics and is
+ *  not part of this public read; older controllers still send it. */
 export interface StationState {
+  /** Queue's live-edge current item. A buffered listener may still hear the prior track. */
   current?: QueueEntry | null;
   /** Station-wide aired speech covering the retained song history. */
   airMessages?: SessionTurn[];
   /** Effective live-edge progress origin and optional idle-pause boundary. */
   playbackTiming?: { startedAt: number; pausedAt: number | null } | null;
   upcoming: QueueEntry[];
+  /** Human-readable description of the imminent seam from the public queue projection. */
+  nextTransition?: string | null;
+  /** What `upcoming[].airsAt` means: 'fade-start' is the instant the item's
+   *  fade in begins, with each seam's overlap already taken off. Absent on an
+   *  older controller, whose airsAt is the previous item's end. */
+  airsAtIs?: 'fade-start';
+  /** What the on-air clock counts from: 'heard' means a track after a
+   *  between-tracks jingle counts from `current.heardAt`, when it was first
+   *  heard (#2519). Absent on an older controller, which counts from the
+   *  stamp taken as the outgoing track's tail was fed. */
+  airsAtFrom?: 'heard';
   history: QueueEntry[];
-  djLog: DjLogEntry[];
   timezone?: string;
   locale?: StationLocale;
   /** Operator player defaults. `skin` indexes components/skins;
    *  `tuneInOverlay` gates the tap-to-tune gate (default on). */
   ui?: { boothBuddy?: boolean; skin?: string; tuneInOverlay?: boolean };
+  /** Whether the operator has the Lyrics panel on. Absent on an older controller. */
+  lyrics?: { enabled?: boolean };
+  /** Whether listener requests are open now (the station switch, or a show on
+   *  air that closes them). `reason` says which, `message` is the line to show
+   *  instead of the form. Absent on an older controller = open
+   *  (lib/requestsOpen.ts). */
+  requests?: { open?: boolean; reason?: 'station' | 'show'; message?: string };
   /** Private-station flags (#478) — booleans only, never credentials.
    *  `privatePlayer` swaps the player pages for a "private station" screen;
    *  `listenerAuth` means the mounts demand the shared listener password
    *  before tune-in. Absent on older controllers = fully public. */
   privacy?: { privatePlayer?: boolean; listenerAuth?: boolean };
+  /** The programme is held by the idle gate (no listeners). */
+  streamIdle?: boolean;
+  /** The latest idle pause as ages in ms when the server answered; null
+   *  before the first since the controller started or once the mounts
+   *  restarted, absent on an older one (#2072, lib/idleSkip.ts). useStationFeed's copy drops it: the ages
+   *  change on every poll. */
+  streamIdleWindow?: IdleWindow | null;
 }
 
 /** `role` arrives as 'segment' for spoken bits and is reclassified to 'voice'
  *  by `turnClass()`. */
 export type SessionRole = 'segment' | 'dj' | 'track' | 'system' | string;
 
+/** After a hard roll, GET /session briefly leads with the previous show's
+ *  tail (`meta.carried: true`, `meta.carriedFrom`, `meta.personaName`) and
+ *  one `role: 'event'`, `kind: 'show-boundary'` separator whose
+ *  `meta.boundary` is `{ at, show, persona, fromShow, fromSessionId }` (#1690).
+ *  See isCarriedTurn / isShowBoundary in lib/sessionFeed.
+ *  Spoken turns also carry `meta.airedAt` (the live-edge moment the words
+ *  began, #1382) and `meta.durationMs` (the clip's length, #1848). */
 export interface SessionTurn {
   t?: string | number;
   role?: SessionRole;

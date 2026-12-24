@@ -1,10 +1,12 @@
 'use client';
 
 import type { ChangeEvent } from 'react';
+import { settingsForm } from './settings/form-state';
+import { atPath, samePath, sameForm, countLeafDiffs, dirtyPaths, restorePaths, ownsErrorPath, mergePatchErrors, unsavedAnywhere } from './settings/form-diff';
+import { archivesSavePayload, dangerSavePayload, stemsSavePayload } from './settings/save-payload';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { notify, errorMessage } from '../../lib/notify';
-import { normalizeStationLocale } from '../../lib/format';
 import { useAdminAuth } from '../../lib/adminAuth';
 import {
   AdminResponseError,
@@ -23,40 +25,55 @@ import { cn } from '../../lib/cn';
 import { fieldAria } from '../../lib/form';
 import ArchivesPanel from './ArchivesPanel';
 import BackupPanel from './BackupPanel';
+import StemCacheUsageCard from './StemCacheUsageCard';
+import { STEM_CACHE_CONFIRM, StemCacheField, stemCacheWrite } from './settings/StemCacheField';
+import StemCacheCleanupPanel from './StemCacheCleanupPanel';
+import OrphanStemsPanel from './OrphanStemsPanel';
+import DbMaintenancePanel from './DbMaintenancePanel';
 import {
   SETTINGS_AAC_BITRATES,
   SETTINGS_MP3_BITRATES,
   SETTINGS_OPUS_BITRATES,
-  TRANSITION_EFFECTS,
 } from '@/lib/schemas.generated';
 import { AlertTriangle } from 'lucide-react';
 import {
-  SectionHeader, SaveBar, SettingsFieldError, ELEVENLABS_VS_DEFAULTS, FISH_TTS_DEFAULTS,
-  headerRows,
+  SectionHeader, SaveBar, SettingsFieldError, NowBanner,
   type FormState, type FormUpdater, type SettingsData, type SaveSettings,
   type LoudnessSource, type TransitionEffect,
 } from './settings/shared';
+import { useHosted } from './HostedContext';
 import {
-  SECTIONS, SECTION_GROUPS, RESTART_PATHS, sectionById, type SectionId,
+  SECTIONS, SECTION_GROUPS, RESTART_PATHS, STEM_FORM_KEYS, sectionById, type SectionId,
 } from './settings/registry';
 import { Advanced, SectionChromeProvider } from './settings/section-chrome';
 import { SettingsSearch, type SettingsJump } from './settings/SettingsSearch';
+import { deepLinkJump, type SettingsQuery } from './settings/settings-link';
 import { TtsSection } from './settings/TtsSection';
+import { DjBehaviourSection } from './settings/DjBehaviourSection';
 import { LlmSection } from './settings/LlmSection';
-import { BrainSection } from './settings/BrainSection';
 import { SearchSection } from './settings/SearchSection';
 import { LibrarySection } from './settings/LibrarySection';
 import { StationSection } from './settings/StationSection';
 import { ThemeSection } from './settings/ThemeSection';
-import { ScrobbleSection } from './settings/ScrobbleSection';
-import { LikesSection } from './settings/LikesSection';
-import { NavidromeSection } from './settings/NavidromeSection';
+import { ListenersSection } from './settings/ListenersSection';
+import { MusicSourceSection } from './settings/MusicSourceSection';
+import { MusicSelectionSection } from './settings/MusicSelectionSection';
 import {
+  useLlmSwapMutation,
   useSettingsMutation,
   useSettingsQuery,
+  useStemUsageQuery,
 } from './settings/queries';
+import { fmtGb, pickTimeOvershoot, stemBudgetImpact } from './settings/stem-budget';
+import { needsStemGridOptIn, optInToStemGrids } from './settings/stem-grid-opt-in';
+import {
+  cloudSaveSnapshot, cloudSaveReadReady, rebaselineSavedPatch, reconcileSavedCloud,
+  adoptServerPaths, committedReadReady, LLM_SWAP_FORM_KEYS,
+  type PendingCloudSave, type PendingCommittedRead,
+} from './settings/form-reconciliation';
 
-// Operator copy for the shared transition vocabulary; a drift test pins the labels to the schema's order.
+// Operator copy for the shared transition vocabulary. The drift test keeps
+// these labels in the schema's order and ensures every gesture has a hint.
 const TRANSITION_EFFECT_FIELDS = [
   {
     id: 'sweep',
@@ -90,169 +107,38 @@ const TRANSITION_EFFECT_FIELDS = [
   },
 ] as const satisfies readonly { id: TransitionEffect; label: string; hint: string }[];
 
-/** Read one dotted path out of the form. Undefined for a missing branch. */
-function atPath(form: FormState | null, path: string): unknown {
-  let node: unknown = form;
-  for (const key of path.split('.')) {
-    if (!node || typeof node !== 'object') return undefined;
-    node = (node as Record<string, unknown>)[key];
-  }
-  return node;
-}
-
-const samePath = (a: FormState | null, b: FormState | null, path: string) =>
-  JSON.stringify(atPath(a, path) ?? null) === JSON.stringify(atPath(b, path) ?? null);
-
-/** How many individual controls differ between two form branches. Counts LEAVES. */
-function countLeafDiffs(a: unknown, b: unknown): number {
-  if (JSON.stringify(a ?? null) === JSON.stringify(b ?? null)) return 0;
-  const plain = (v: unknown): v is Record<string, unknown> =>
-    !!v && typeof v === 'object' && !Array.isArray(v);
-  // An array is one control (TTS corrections, compat params), not one per row.
-  if (!plain(a) || !plain(b)) return 1;
-  let n = 0;
-  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    n += countLeafDiffs(a[key], b[key]);
-  }
-  return n;
-}
-
-/**
- * The paths a section owns that differ from the last saved baseline. Diffing the
- * BASELINE (which only moves on a successful save) is what keeps the count real.
- */
-function dirtyPaths(
-  form: FormState | null,
-  baseline: FormState | null,
-  paths: readonly string[],
-): string[] {
-  if (!form || !baseline) return [];
-  return paths.filter(path => !samePath(form, baseline, path));
-}
-
-// The three encoder vocabularies, taken from the mirror rather than re-typed so a
-// value added to the schema can't be missing (or offered and then refused) here.
+// The three encoder vocabularies, from the mirror rather than re-typed. radio.liq
+// has a literal `%mp3(bitrate=…)` branch per value, so each set is genuinely
+// fixed — but "fixed" is why a hand-copied list is dangerous rather than safe:
+// it drifts silently the one time a value IS added, offering the operator a
+// bitrate the schema then refuses (or hiding one it would have accepted).
 const MP3_BITRATES = SETTINGS_MP3_BITRATES;
 const OPUS_BITRATES = SETTINGS_OPUS_BITRATES;
 const AAC_BITRATES = SETTINGS_AAC_BITRATES;
 
 /**
- * Settings keys a save posts under a name the FormState does NOT use.
- * `rebaselineSavedPatch` re-homes the VALUES (audio.stemCache* is edited as
- * `transitions.*`); anything scoping by FormState key has to follow the same map.
+ * How long a search jump waits for its target card to mount, in animation
+ * frames (~1s at 60Hz). Generous on purpose: the cost of waiting is invisible
+ * — the scroll simply happens on the frame the card appears — while the cost of
+ * giving up early is a jump that silently does nothing.
  */
-const FORM_KEY_ALIASES: Record<string, readonly string[]> = {
-  transitions: ['audio'],
-};
-
-/** Does `path` belong to any of these FormState keys, alias included? */
-function ownsErrorPath(formKeys: readonly string[], path: string): boolean {
-  const under = (key: string) => path === key || path.startsWith(`${key}.`);
-  return formKeys.some(key => under(key) || (FORM_KEY_ALIASES[key] ?? []).some(under));
-}
-
-/**
- * Replace exactly the errors belonging to the keys this patch carried, scoped by
- * TOP-LEVEL key: a `{beds: …}` save owns every `beds.*` error and nothing else.
- * Merging keeps stale messages; clearing wipes another section's live error.
- */
-function mergePatchErrors(
-  prev: Record<string, string>,
-  patch: Record<string, unknown>,
-  next: Record<string, string> | undefined,
-): Record<string, string> {
-  const owned = Object.keys(patch);
-  const isOwned = (path: string) =>
-    owned.some((key) => path === key || path.startsWith(`${key}.`));
-  const out: Record<string, string> = {};
-  for (const [path, message] of Object.entries(prev)) {
-    if (!isOwned(path)) out[path] = message;
-  }
-  for (const [path, message] of Object.entries(next || {})) out[path] = message;
-  return out;
-}
-
-/** How long a search jump waits for its target card to mount, in frames. */
 const JUMP_MAX_FRAMES = 60;
 
-/**
- * Collector for the number boxes in a whole-block save. Archives and the danger
- * zone post EVERY field, and neither coercion fails safely: `Number('')` is a
- * valid 0 (a 0s listener buffer), `parseInt('')` posts as null and fails the whole
- * block. So a blank box refuses the save and names itself; an explicit 0 parses.
- */
-function numberFields() {
-  const bad: Record<string, string> = {};
-  const read = (path: string, raw: string, parse: (s: string) => number) => {
-    const text = String(raw).trim();
-    // Blank is checked before the parser, not by it: Number('') is a finite 0.
-    const n = text ? parse(text) : NaN;
-    if (Number.isFinite(n)) return n;
-    bad[path] = 'enter a number';
-    return 0;
-  };
-  return {
-    bad,
-    int: (path: string, raw: string) => read(path, raw, t => parseInt(t, 10)),
-    float: (path: string, raw: string) => read(path, raw, t => parseFloat(t)),
-    num: (path: string, raw: string) => read(path, raw, Number),
-  };
-}
-
-const sameForm = (a: FormState, b: FormState) => JSON.stringify(a) === JSON.stringify(b);
-
-/** Mark only the fields represented by a successful patch as clean. */
-function rebaselineSavedPatch(
-  baseline: FormState,
-  current: FormState,
-  patch: Record<string, unknown>,
-): FormState {
-  const next = JSON.parse(JSON.stringify(baseline)) as FormState;
-  const isRecord = (value: unknown): value is Record<string, unknown> =>
-    !!value && typeof value === 'object' && !Array.isArray(value);
-  const adopt = (
-    target: Record<string, unknown>,
-    source: Record<string, unknown>,
-    shape: Record<string, unknown>,
-  ) => {
-    for (const [key, value] of Object.entries(shape)) {
-      if (!(key in source)) continue;
-      if (isRecord(value) && isRecord(target[key]) && isRecord(source[key])) {
-        adopt(target[key], source[key], value);
-      } else {
-        target[key] = source[key];
-      }
-    }
-  };
-
-  const nextRecord = next as unknown as Record<string, unknown>;
-  const currentRecord = current as unknown as Record<string, unknown>;
-  for (const [key, value] of Object.entries(patch)) {
-    if (key === 'audio' && isRecord(value)) {
-      adopt(
-        next.transitions as unknown as Record<string, unknown>,
-        current.transitions as unknown as Record<string, unknown>,
-        value,
-      );
-      continue;
-    }
-    if (key === 'tts' && isRecord(value)) {
-      adopt(
-        next.tts as unknown as Record<string, unknown>,
-        current.tts as unknown as Record<string, unknown>,
-        value,
-      );
-      if (isRecord(value.kokoro) && 'lang' in value.kokoro) {
-        next.kokoroLang = current.kokoroLang;
-      }
-      continue;
-    }
-    adopt(nextRecord, currentRecord, { [key]: value });
-  }
-  return next;
-}
-
-export default function SettingsPanel() {
+export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) {
+  // Hosted: the box agent owns max listeners (no editable field, and no number:
+  // the listener and bitrate ceilings are guards for the box's shared port,
+  // not published plan limits, so no copy presents them as one). The
+  // stream pickers offer only bitrates under the ceiling (the controller drops
+  // anything higher on save) and FLAC is off.
+  const { maxBitrate } = useHosted();
+  const underCeiling = (values: readonly number[]) => (maxBitrate ? values.filter(br => br <= maxBitrate) : values);
+  const ceilingHint = maxBitrate ? <> Up to {maxBitrate} kbps, the highest quality available on this station · Managed by SUB/WAVE Cloud.</> : null;
+  // Hosted (SUB/WAVE Cloud): the LLM provider page is the agent's, so it goes;
+  // the voice page stays for what the operator still owns (see TtsSection).
+  const sections = useMemo(
+    () => SECTIONS.filter(s => s.id !== 'llm' || !hosted),
+    [hosted],
+  );
   const { adminFetch, needsAuth, hydrated } = useAdminAuth();
   const settingsQuery = useSettingsQuery<SettingsData>({
     adminFetch,
@@ -261,21 +147,38 @@ export default function SettingsPanel() {
   });
   const data = settingsQuery.data ?? null;
   const err = settingsQuery.error ? errorMessage(settingsQuery.error) : null;
+  // The stem cache's stored size, for the budget field's "cache used"
+  // line and the lowered-budget warning. The snapshot, never a walk.
+  const stemUsageQuery = useStemUsageQuery({ adminFetch, enabled: hydrated && !needsAuth });
+  const stemUsageResponse = stemUsageQuery.data;
+  const stemUsage = stemUsageResponse?.usage ?? null;
+  const [confirmStemBudget, setConfirmStemBudget] = useState(false);
   const [commandBusy, setBusy] = useState(false);
   const [form, setForm] = useState<FormState | null>(null);
   const formBaselineRef = useRef<FormState | null>(null);
   const appliedRevisionRef = useRef(0);
   const pendingFormRevisionRef = useRef<{ revision: number; form: FormState } | null>(null);
+  const [pendingCloudSave, setPendingCloudSave] = useState<PendingCloudSave | null>(null);
+  // A committed LLM swap whose llm/embedding keys still have to be adopted from
+  // a read that reflects it (see the hydration effect).
+  const [pendingSwapRead, setPendingSwapRead] = useState<PendingCommittedRead | null>(null);
   const [pendingRestart, setPendingRestart] = useState(false);
+  const [confirmStemCache, setConfirmStemCache] = useState(false);
+  const [gridOptIn, setGridOptIn] = useState<'style' | 'enable' | 'save' | null>(null);
+  const [gridOptedIn, setGridOptedIn] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const [activeSection, setActiveSection] = useState<SectionId>('station');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  // Portal target for the one sticky save bar. Null while nothing is unsaved.
+  const lengthModeAria = fieldAria('max-track-length-mode',
+    fieldErrors.maxTrackLengthMode ? { message: fieldErrors.maxTrackLengthMode } : undefined);
+  // Portal target for the one sticky save bar. Null while nothing is unsaved,
+  // which is what makes every section's SaveBar render nothing when clean.
   const [saveSlot, setSaveSlot] = useState<HTMLElement | null>(null);
   // Dirtiness reported by a section whose state does not ride FormState.
   const [localDirty, setLocalDirty] = useState<Record<string, boolean>>({});
-  // Advanced disclosure, per section — remembered while the panel is open.
+  // Advanced disclosure, per section — remembered while the panel is open so
+  // flipping away to check another section and back does not re-collapse it.
   const [advOpen, setAdvOpen] = useState<Record<string, boolean>>({});
   const router = useRouter();
 
@@ -286,302 +189,93 @@ export default function SettingsPanel() {
   const refresh = async () => { await settingsQuery.refetch(); };
 
   const saveMutation = useSettingsMutation<SettingsData>({ adminFetch });
-  const busy = commandBusy || saveMutation.isPending;
+  const swapMutation = useLlmSwapMutation<SettingsData>({ adminFetch });
+  const busy = commandBusy || saveMutation.isPending || swapMutation.isPending;
 
-  // Jingles / SFX / Beds live on /admin/imaging; their old ?section deep-links are
-  // forwarded. Read through useSearchParams so client-side navigations land too.
+  // Jingles / SFX / Beds now live on /admin/imaging; their old ?section
+  // deep-links are forwarded so existing bookmarks survive. Read through
+  // useSearchParams, not a one-shot window.location, so client-side navigations
+  // land too — NavidromeBanner links here from /admin/settings itself, where
+  // only the query changes.
   const searchParams = useSearchParams();
   useEffect(() => {
-    const s = searchParams.get('section');
-    if (s === 'jingles' || s === 'sfx' || s === 'beds') {
-      router.replace(`/admin/imaging?tab=${s}`);
+    const requested = searchParams.get('section');
+    if (requested === 'jingles' || requested === 'sfx' || requested === 'beds') {
+      router.replace(`/admin/imaging?tab=${requested}`);
       return;
     }
-    if (s && SECTIONS.some(x => x.id === s)) setActiveSection(s as SectionId);
-  }, [router, searchParams]);
+    // Retired tab ids, so an old bookmark or doc link still lands somewhere.
+    // `brain` was DJ Brain's own tab; it is a source on LLM provider now. A
+    // hosted station has no LLM page, so the link falls through to Station.
+    const RENAMED: Record<string, SectionId> = { danger: 'broadcast', likes: 'listeners', scrobble: 'listeners', orphans: 'stems', brain: 'llm' };
+    const s = requested && RENAMED[requested] ? RENAMED[requested] : requested;
+    if (s && sections.some(x => x.id === s)) setActiveSection(s as SectionId);
+  }, [router, searchParams, sections]);
 
   useEffect(() => {
     if (!data?.values) return;
-    const v = data.values;
-    const nextForm: FormState = {
-      crossfadeDuration: String(v.crossfadeDuration ?? ''),
-      ducking: {
-        voice: String(v.ducking?.voice ?? 0.22),
-        intro: String(v.ducking?.intro ?? 0.3),
-      },
-      maxTrackSeconds: String(v.maxTrackSeconds ?? 0),
-      fadeAtShowEnd: v.fadeAtShowEnd === true,
-      silenceTrim: {
-        enabled: v.silenceTrim?.enabled ?? false,
-        minGapMs: String(v.silenceTrim?.minGapMs ?? 1500),
-      },
-      transitions: {
-        pairDrain: v.transitions?.pairDrain ?? true,
-        stemBlends: v.transitions?.stemBlends ?? false,
-        // Absent reads as ON, matching settings/transition-effects.ts.
-        effects: Object.fromEntries(
-          TRANSITION_EFFECTS.map(k => [k, v.transitions?.effects?.[k] !== false]),
-        ) as Record<TransitionEffect, boolean>,
-        stemCache: v.audio?.stemCache ?? false,
-        stemCacheGb: String(v.audio?.stemCacheGb ?? 15),
-      },
-      archive: {
-        enabled: v.archive?.enabled ?? false,
-        bitrate: String(v.archive?.bitrate ?? 128),
-        retentionDays: String(v.archive?.retentionDays ?? 30),
-      },
-      stream: {
-        opusEnabled: v.stream?.opusEnabled ?? true,
-        opusBitrate: String(v.stream?.opusBitrate ?? 96),
-        flacEnabled: v.stream?.flacEnabled ?? false,
-        aacEnabled: v.stream?.aacEnabled ?? false,
-        aacBitrate: String(v.stream?.aacBitrate ?? 192),
-        bitrate: String(v.stream?.bitrate ?? 192),
-        bufferSeconds: String(v.stream?.bufferSeconds ?? 22),
-        oggIcyMetadata: v.stream?.oggIcyMetadata ?? true,
-        idleWhenEmpty: v.stream?.idleWhenEmpty ?? false,
-        idleAfterMinutes: String(v.stream?.idleAfterMinutes ?? 10),
-        maxListeners: String(v.stream?.maxListeners ?? 100),
-        countryHeader: v.stream?.countryHeader ?? '',
-        geoipDbPath: v.stream?.geoipDbPath ?? '',
-      },
-      loudness: {
-        targetLufs: String(v.loudness?.targetLufs ?? -14),
-        maxBoostDb: String(v.loudness?.maxBoostDb ?? 6),
-        source: v.loudness?.source ?? 'replaygain-then-measured',
-      },
-      station: v.station ?? '',
-      stationDescription: v.stationDescription ?? '',
-      timezone: v.timezone ?? '',
-      locale: normalizeStationLocale(v.locale),
-      privacy: {
-        privatePlayer: v.privacy?.privatePlayer ?? false,
-        listenerAuth: v.privacy?.listenerAuth ?? false,
-        // Arrives as the 'set' sentinel ('' when unset) — never the secret.
-        password: v.privacy?.password ?? '',
-        publishPersonaSouls: v.privacy?.publishPersonaSouls ?? false,
-      },
-      requests: {
-        enabled: v.requests?.enabled !== false,
-        maxPending: String(v.requests?.maxPending ?? 6),
-        cooldownSec: String(v.requests?.cooldownSec ?? 60),
-        perIpHourlyCap: String(v.requests?.perIpHourlyCap ?? 8),
-        globalHourlyCap: String(v.requests?.globalHourlyCap ?? 30),
-        repeatCooldownMin: String(v.requests?.repeatCooldownMin ?? 120),
-        onePendingPerIp: v.requests?.onePendingPerIp !== false,
-      },
-      kokoroLang: v.tts?.kokoro?.lang ?? '',
-      // Absent (a settings.json predating the key) reads as OFF, like settings.load().
-      djTalkOnlyBetweenTracks: v.djTalkOnlyBetweenTracks === true,
-      // Absent (a settings.json predating the key) reads as the 5-minute default.
-      handoverOffsetMinutes: String(v.handover?.offsetMinutes ?? 5),
-      weather: {
-        lat: String(v.weather?.lat ?? ''),
-        lng: String(v.weather?.lng ?? ''),
-        locationName: v.weather?.locationName ?? '',
-        onAirLocation: v.weather?.onAirLocation ?? '',
-        units: v.weather?.units === 'imperial' ? 'imperial' : 'metric',
-      },
-      tts: {
-        // Absent (a settings.json predating the key) reads as ON, like settings.load().
-        enabled: v.tts?.enabled !== false,
-        defaultEngine: v.tts?.defaultEngine ?? 'piper',
-        // Absent block = off, matching the controller's normalizeTtsFallback().
-        fallback: {
-          enabled: v.tts?.fallback?.enabled === true,
-          engine: v.tts?.fallback?.engine ?? 'piper',
-          voice: v.tts?.fallback?.voice ?? '',
-          cloudProvider: v.tts?.fallback?.cloudProvider ?? 'openai',
-        },
-        kokoro: { voice: v.tts?.kokoro?.voice ?? 'bf_isabella' },
-        chatterbox: { referenceVoice: v.tts?.chatterbox?.referenceVoice ?? '' },
-        pocketTts: { voice: v.tts?.pocketTts?.voice ?? 'alba' },
-        cloud: {
-          enabled: v.tts?.cloud?.enabled ?? false,
-          provider: v.tts?.cloud?.provider ?? 'openai',
-          model: v.tts?.cloud?.model ?? '',
-          voice: v.tts?.cloud?.voice ?? '',
-          baseUrl: v.tts?.cloud?.baseUrl ?? '',
-          voiceStability: typeof v.tts?.cloud?.voiceStability === 'number' ? v.tts.cloud.voiceStability : ELEVENLABS_VS_DEFAULTS.voiceStability,
-          voiceStyle: typeof v.tts?.cloud?.voiceStyle === 'number' ? v.tts.cloud.voiceStyle : ELEVENLABS_VS_DEFAULTS.voiceStyle,
-          voiceSimilarityBoost: typeof v.tts?.cloud?.voiceSimilarityBoost === 'number' ? v.tts.cloud.voiceSimilarityBoost : ELEVENLABS_VS_DEFAULTS.voiceSimilarityBoost,
-          voiceUseSpeakerBoost: typeof v.tts?.cloud?.voiceUseSpeakerBoost === 'boolean' ? v.tts.cloud.voiceUseSpeakerBoost : ELEVENLABS_VS_DEFAULTS.voiceUseSpeakerBoost,
-          temperature: typeof v.tts?.cloud?.temperature === 'number' ? v.tts.cloud.temperature : FISH_TTS_DEFAULTS.temperature,
-          topP: typeof v.tts?.cloud?.topP === 'number' ? v.tts.cloud.topP : FISH_TTS_DEFAULTS.topP,
-          latency: v.tts?.cloud?.latency === 'low'
-            ? 'low'
-            : v.tts?.cloud?.latency === 'balanced'
-              ? 'balanced'
-              : FISH_TTS_DEFAULTS.latency,
-          // Extra openai-compatible body fields (#1317). Text pairs on the wire.
-          compatParams: Array.isArray(v.tts?.cloud?.compatParams)
-            ? v.tts.cloud.compatParams.map(p => ({ key: String(p?.key ?? ''), value: String(p?.value ?? '') }))
-            : [],
-        },
-        remote: { url: v.tts?.remote?.url ?? '' },
-        // Per-engine voice level (dB), keyed by engine id — `pocket-tts` (hyphen).
-        gainDb: {
-          piper: 0,
-          kokoro: 0,
-          chatterbox: 0,
-          'pocket-tts': 0,
-          cloud: 0,
-          remote: 0,
-          ...(v.tts?.gainDb || {}),
-        },
-        // Per-engine speech speed (×), keyed by engine id — `pocket-tts` (hyphen).
-        speed: {
-          piper: 1,
-          kokoro: 1,
-          chatterbox: 1,
-          'pocket-tts': 1,
-          cloud: 1,
-          remote: 1,
-          ...(v.tts?.speed || {}),
-        },
-        corrections: (v.tts?.corrections || []).map(c => ({ from: c.from ?? '', to: c.to ?? '' })),
-      },
-      llm: {
-        provider: v.llm?.provider ?? 'ollama',
-        model: v.llm?.model ?? '',
-        ollamaUrl: v.llm?.ollamaUrl ?? '',
-        numCtx: typeof v.llm?.numCtx === 'number' ? v.llm.numCtx : 16384,
-        repeatPenalty: typeof v.llm?.repeatPenalty === 'number' ? v.llm.repeatPenalty : 1.15,
-        // Stored providerBaseUrls win; otherwise the legacy single baseUrl seeds.
-        providerBaseUrls: (() => {
-          const llmAny = v.llm as ({ provider?: string; baseUrl?: string; providerBaseUrls?: Record<string, string> }) | undefined;
-          const stored = llmAny?.providerBaseUrls;
-          if (stored && typeof stored === 'object') return { ...stored };
-          const legacy = llmAny?.baseUrl ?? '';
-          const prov = llmAny?.provider ?? 'ollama';
-          return legacy ? { [prov]: legacy } : {};
-        })(),
-        headers: headerRows(v.llm?.headers),
-        reasoning: !!v.llm?.reasoning,
-        toolChoice: v.llm?.toolChoice === 'auto' ? 'auto' : 'required',
-        pickerAgent: !!v.llm?.pickerAgent,
-        // Fallback must track the controller's default (config.ts, 250).
-        noRepeatWindow: String(typeof v.llm?.noRepeatWindow === 'number' ? v.llm.noRepeatWindow : 250),
-        artistVarietyWindow: String(typeof v.llm?.artistVarietyWindow === 'number' ? v.llm.artistVarietyWindow : 5),
-        requestWebResolve: !!v.llm?.requestWebResolve,
-        agentTimeoutMs: typeof v.llm?.agentTimeoutMs === 'number' ? v.llm.agentTimeoutMs : 45000,
-        pauseWhenEmpty: !!v.llm?.pauseWhenEmpty,
-        dailyTokenCap: typeof v.llm?.dailyTokenCap === 'number' ? v.llm.dailyTokenCap : 0,
-        budgetSoftPct: typeof v.llm?.budgetSoftPct === 'number' ? v.llm.budgetSoftPct : 80,
-        exemptRequests: v.llm?.exemptRequests !== false,
-        maxOutputTokens: typeof v.llm?.maxOutputTokens === 'number' ? v.llm.maxOutputTokens : 0,
-        discoverySteps: typeof v.llm?.discoverySteps === 'number' ? v.llm.discoverySteps : 0,
-        fallback: {
-          enabled: !!v.llm?.fallback?.enabled,
-          provider: v.llm?.fallback?.provider ?? 'ollama',
-          model: v.llm?.fallback?.model ?? '',
-          ollamaUrl: v.llm?.fallback?.ollamaUrl ?? '',
-          numCtx: typeof v.llm?.fallback?.numCtx === 'number' ? v.llm.fallback.numCtx : 16384,
-          repeatPenalty: typeof v.llm?.fallback?.repeatPenalty === 'number' ? v.llm.fallback.repeatPenalty : 1.15,
-          discoverySteps: typeof v.llm?.fallback?.discoverySteps === 'number' ? v.llm.fallback.discoverySteps : 0,
-          providerBaseUrls: (() => {
-            const fbAny = v.llm?.fallback as ({ provider?: string; baseUrl?: string; providerBaseUrls?: Record<string, string> }) | undefined;
-            const stored = fbAny?.providerBaseUrls;
-            if (stored && typeof stored === 'object') return { ...stored };
-            const legacy = fbAny?.baseUrl ?? '';
-            const prov = fbAny?.provider ?? 'ollama';
-            return legacy ? { [prov]: legacy } : {};
-          })(),
-          headers: headerRows(v.llm?.fallback?.headers),
-          reasoning: !!v.llm?.fallback?.reasoning,
-        },
-      },
-      search: {
-        provider: v.search?.provider ?? 'duckduckgo',
-        // GET /settings returns apiKey redacted to 'set' | ''.
-        apiKey: v.search?.apiKey ?? '',
-        baseUrl: v.search?.baseUrl ?? '',
-        searxngEngines: v.search?.searxngEngines ?? '',
-      },
-      embedding: {
-        enabled: v.embedding?.enabled ?? true,
-        provider: v.embedding?.provider ?? '',
-        model: v.embedding?.model ?? '',
-        providerBaseUrls: (() => {
-          const stored = (v.embedding as { providerBaseUrls?: Record<string, string> })?.providerBaseUrls;
-          if (stored && typeof stored === 'object') return { ...stored };
-          // Legacy migration keys by the EFFECTIVE provider (own, else the chat provider).
-          const legacy = v.embedding?.baseUrl ?? '';
-          const prov = v.embedding?.provider || v.llm?.provider || '';
-          return legacy && prov ? { [prov]: legacy } : {};
-        })(),
-        ollamaUrl: v.embedding?.ollamaUrl ?? '',
-        seedCount: String(v.embedding?.seedCount ?? 0),
-        knnNeighbours: String(v.embedding?.knnNeighbours ?? 10),
-        moodVoteThreshold: String(v.embedding?.moodVoteThreshold ?? 0.4),
-        confidenceThreshold: String(v.embedding?.confidenceThreshold ?? 0.35),
-        maxActiveLearningRounds: String(v.embedding?.maxActiveLearningRounds ?? 3),
-        audioFusionWeight: String(v.embedding?.audioFusionWeight ?? 0.5),
-        batchSize: String(v.embedding?.batchSize ?? 25),
-        enrichment: {
-          lastfmTags: v.embedding?.enrichment?.lastfmTags ?? false,
-          lyrics: v.embedding?.enrichment?.lyrics ?? true,
-        },
-      },
-      scrobble: {
-        lastfm: {
-          enabled: !!v.scrobble?.lastfm?.enabled,
-          // 'set' sentinel from getRedacted() — round-trips harmlessly.
-          apiKey: v.scrobble?.lastfm?.apiKey ?? '',
-          apiSecret: v.scrobble?.lastfm?.apiSecret ?? '',
-          sessionKey: v.scrobble?.lastfm?.sessionKey ?? '',
-          username: v.scrobble?.lastfm?.username ?? '',
-        },
-        listenbrainz: {
-          enabled: !!v.scrobble?.listenbrainz?.enabled,
-          userToken: v.scrobble?.listenbrainz?.userToken ?? '',
-          username: v.scrobble?.listenbrainz?.username ?? '',
-          baseUrl: v.scrobble?.listenbrainz?.baseUrl ?? '',
-        },
-        navidrome: {
-          enabled: !!v.scrobble?.navidrome?.enabled,
-        },
-      },
-      picker: {
-        // 0 = off, and that IS the shipped default; an absent key must read as off.
-        albumHours: String(typeof v.picker?.albumHours === 'number' ? v.picker.albumHours : 0),
-        // Same rule: absent reads as 0 = no floor.
-        minTrackLengthSeconds: String(
-          typeof v.picker?.minTrackLengthSeconds === 'number' ? v.picker.minTrackLengthSeconds : 0,
-        ),
-      },
-      likes: {
-        enabled: v.likes?.enabled ?? true,
-        starInNavidrome: v.likes?.starInNavidrome ?? true,
-        influenceDj: !!v.likes?.influenceDj,
-        maxTracks: String(v.likes?.maxTracks ?? 10),
-        windowDays: String(v.likes?.windowDays ?? 30),
-      },
-    };
+    const nextForm = settingsForm(data.values);
     const revision = settingsQuery.dataUpdatedAt;
     if (revision && appliedRevisionRef.current !== revision) {
       pendingFormRevisionRef.current = { revision, form: nextForm };
     }
     const pending = pendingFormRevisionRef.current;
     if (!pending) return;
+    let displayed = form;
+    if (displayed && formBaselineRef.current && pendingCloudSave
+      && cloudSaveReadReady(pendingCloudSave, revision)) {
+      const reconciled = reconcileSavedCloud(
+        formBaselineRef.current, displayed, pendingCloudSave.snapshot, nextForm.tts.cloud,
+      );
+      displayed = reconciled.form;
+      formBaselineRef.current = reconciled.baseline;
+      setPendingCloudSave(null);
+    }
+    // The swap wrote llm/embedding on the server. Adopt them now even when
+    // another section's unsaved edit is holding this revision back: left
+    // stale, the LLM page would show the pre-swap legs and the next save of
+    // either section would post them straight back over the swap.
+    if (displayed && formBaselineRef.current && pendingSwapRead
+      && committedReadReady(pendingSwapRead, revision)) {
+      const adopted = adoptServerPaths(formBaselineRef.current, displayed, nextForm, LLM_SWAP_FORM_KEYS);
+      displayed = adopted.form;
+      formBaselineRef.current = adopted.baseline;
+      setPendingSwapRead(null);
+    }
     const baseline = formBaselineRef.current;
-    const clean = !form || !baseline || sameForm(form, baseline);
-    if (!clean) return;
+    const clean = !displayed || !baseline || sameForm(displayed, baseline);
+    if (!clean) {
+      if (displayed !== form) setForm(displayed);
+      return;
+    }
+    // Compare against the rendered form: reconciliation may have restored
+    // omitted fields only in `displayed`, even when the GET was unchanged.
     if (!form || !sameForm(form, pending.form)) setForm(pending.form);
     formBaselineRef.current = pending.form;
     appliedRevisionRef.current = pending.revision;
     pendingFormRevisionRef.current = null;
-  }, [data, form, settingsQuery.dataUpdatedAt]);
+  }, [data, form, settingsQuery.dataUpdatedAt, pendingCloudSave, pendingSwapRead]);
 
   const saveSettings: SaveSettings = async (patch) => {
+    const submitted = form;
+    const cloudSnapshot = submitted ? cloudSaveSnapshot(submitted, patch) : null;
     try {
       const j = await saveMutation.mutateAsync(patch);
-      // The refetch may resolve while this form is still dirty.
-      if (form) {
+      // The refetch may resolve while this local form is still dirty against
+      // its old baseline. Mark only submitted fields clean: an edit in another
+      // settings section must continue to hold the queued revision back.
+      if (submitted) {
         const baseline = formBaselineRef.current;
         formBaselineRef.current = baseline
-          ? rebaselineSavedPatch(baseline, form, patch)
-          : form;
+          ? rebaselineSavedPatch(baseline, submitted, patch)
+          : submitted;
+      }
+      if (cloudSnapshot) {
+        // Wake hydration even if the authoritative GET rendered before this
+        // continuation. After a failed GET, wait for a later successful poll.
+        setPendingCloudSave({
+          snapshot: cloudSnapshot, refreshedAt: j.refreshedAt, refreshAfter: Date.now(),
+        });
       }
       setFieldErrors((prev) => mergePatchErrors(prev, patch, undefined));
       if (j.requiresRestart) setPendingRestart(true);
@@ -594,6 +288,29 @@ export default function SettingsPanel() {
         : undefined;
       setFieldErrors((prev) => mergePatchErrors(prev, patch, body?.fieldErrors));
       notify.err(errorMessage(e));
+      return false;
+    }
+  };
+
+  /**
+   * "Swap with primary". The controller builds and saves the swap, so there is
+   * no submitted patch to re-baseline: the swapped keys are adopted from the
+   * authoritative read instead (pendingSwapRead, applied in the hydration
+   * effect, or by a later poll if that read failed).
+   */
+  const swapLlmLegs = async (): Promise<boolean> => {
+    try {
+      const j = await swapMutation.mutateAsync();
+      setPendingSwapRead({ refreshedAt: j.refreshedAt, refreshAfter: Date.now() });
+      if (j.requiresRestart) setPendingRestart(true);
+      if (j.refreshError) notify.err(`swapped, but refresh failed: ${j.refreshError}`);
+      else notify.ok('swapped: the backup is now the primary');
+      if (j.keyNotPinned) {
+        notify.err('swapped, but the Library tagger could not keep the primary’s API key (too long to store): if embeddings stop working, set an embedding key in Library tagger');
+      }
+      return true;
+    } catch (e) {
+      notify.err(`swap failed: ${errorMessage(e)}`);
       return false;
     }
   };
@@ -637,11 +354,14 @@ export default function SettingsPanel() {
     } finally { setBusy(false); }
   };
 
-  /** Post a whole-block patch, unless a number box in it was left blank. */
-  const saveBlock = (n: ReturnType<typeof numberFields>, patch: Record<string, unknown>) => {
-    const blanks = Object.keys(n.bad);
+  /**
+   * Post a whole-block patch — unless a number box in it was left blank, in
+   * which case name the box and save nothing. See `save-payload.ts`.
+   */
+  const saveBlock = ({ patch, fieldErrors }: ReturnType<typeof dangerSavePayload> | ReturnType<typeof archivesSavePayload> | ReturnType<typeof stemsSavePayload>) => {
+    const blanks = Object.keys(fieldErrors);
     if (blanks.length > 0) {
-      setFieldErrors(prev => mergePatchErrors(prev, patch, n.bad));
+      setFieldErrors(prev => mergePatchErrors(prev, patch, fieldErrors));
       notify.err(blanks.length === 1
         ? 'a number field is empty — fill it in before saving'
         : `${blanks.length} number fields are empty — fill them in before saving`);
@@ -650,64 +370,69 @@ export default function SettingsPanel() {
     saveSettings(patch);
   };
 
-  /** Archives and the danger zone fold their per-card saves into one block post. */
+  /**
+   * Archives and Broadcast & mixer used to carry a Save button per card — one for
+   * the bitrate, one for the retention window, one for each stream mount. Each
+   * now folds into the section's one save.
+   *
+   * Posting the whole block is safe rather than noisy: `settings.update()`
+   * change-gates every field in these two blocks against the CURRENT value
+   * before deciding it changed, so an untouched field posted alongside an
+   * edited one neither writes nor flags a restart. What it is NOT safe against
+   * is a blank number box, which is why both go through `saveBlock`.
+   */
   const saveArchives = () => {
-    if (!form) return;
-    const n = numberFields();
-    saveBlock(n, {
-      archive: {
-        enabled: form.archive.enabled,
-        bitrate: n.int('archive.bitrate', form.archive.bitrate),
-        retentionDays: n.int('archive.retentionDays', form.archive.retentionDays),
-      },
-    });
+    if (form) saveBlock(archivesSavePayload(form));
   };
 
-  const saveDanger = () => {
-    if (!form) return;
-    const n = numberFields();
-    saveBlock(n, {
-      crossfadeDuration: n.float('crossfadeDuration', form.crossfadeDuration),
-      ducking: {
-        voice: n.float('ducking.voice', form.ducking.voice),
-        intro: n.float('ducking.intro', form.ducking.intro),
-      },
-      maxTrackSeconds: n.int('maxTrackSeconds', form.maxTrackSeconds),
-      fadeAtShowEnd: form.fadeAtShowEnd,
-      silenceTrim: {
-        enabled: form.silenceTrim.enabled,
-        minGapMs: n.int('silenceTrim.minGapMs', form.silenceTrim.minGapMs),
-      },
-      transitions: {
-        pairDrain: form.transitions.pairDrain,
-        stemBlends: form.transitions.stemBlends,
-        effects: form.transitions.effects,
-      },
-      audio: {
-        stemCache: form.transitions.stemCache,
-        stemCacheGb: n.num('audio.stemCacheGb', form.transitions.stemCacheGb),
-      },
-      loudness: {
-        targetLufs: n.float('loudness.targetLufs', form.loudness.targetLufs),
-        maxBoostDb: n.float('loudness.maxBoostDb', form.loudness.maxBoostDb),
-        source: form.loudness.source,
-      },
-      stream: {
-        idleWhenEmpty: form.stream.idleWhenEmpty,
-        idleAfterMinutes: n.int('stream.idleAfterMinutes', form.stream.idleAfterMinutes),
-        opusEnabled: form.stream.opusEnabled,
-        opusBitrate: n.int('stream.opusBitrate', form.stream.opusBitrate),
-        flacEnabled: form.stream.flacEnabled,
-        oggIcyMetadata: form.stream.oggIcyMetadata,
-        aacEnabled: form.stream.aacEnabled,
-        aacBitrate: n.int('stream.aacBitrate', form.stream.aacBitrate),
-        bitrate: n.int('stream.bitrate', form.stream.bitrate),
-        bufferSeconds: n.num('stream.bufferSeconds', form.stream.bufferSeconds),
-        maxListeners: n.int('stream.maxListeners', form.stream.maxListeners),
-        countryHeader: form.stream.countryHeader,
-        geoipDbPath: form.stream.geoipDbPath,
-      },
-    });
+  const saveBroadcast = () => {
+    if (form) saveBlock(dangerSavePayload(form));
+  };
+  const saveStems = () => {
+    if (form) saveBlock(stemsSavePayload(form));
+  };
+  const hasWholeTrackGrids = gridOptedIn || data?.values?.audio?.wholeTrackBeatGrids === true;
+  const confirmStemGridOptIn = async () => {
+    const intent = gridOptIn;
+    setBusy(true);
+    try {
+      await optInToStemGrids(adminFetch);
+      setGridOptedIn(true);
+      await refresh();
+      if (intent === 'style' || intent === 'enable') {
+        setForm(f => f ? {
+          ...f,
+          transitions: { ...f.transitions, stemsStyle: 'new-style', ...(intent === 'enable' ? { stemsEnabled: true } : {}) },
+        } : f);
+      }
+      notify.ok('Whole-track Beat This grids enabled');
+      if (intent === 'save') {
+        if (stemBudgetCut) setConfirmStemBudget(true);
+        else saveStems();
+      }
+    } catch (e) {
+      notify.err(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // The budget's save path: a budget lowered under what the cache holds
+  // makes the next hourly sweep delete the difference, so that save asks
+  // first. An unchanged budget (even one already under the cache) and a
+  // raised one save straight through.
+  const stemBudgetCut = form
+    && form.transitions.stemsEnabled
+    && formBaselineRef.current
+    && Number(form.transitions.stemCacheGb) < Number(formBaselineRef.current.transitions.stemCacheGb)
+    ? stemBudgetImpact(stemUsage, Number(form.transitions.stemCacheGb))
+    : null;
+  const saveStemsGuarded = () => {
+    if (form?.transitions.stemsEnabled && needsStemGridOptIn(form.transitions.stemsStyle, hasWholeTrackGrids)) {
+      setGridOptIn('save');
+      return;
+    }
+    if (stemBudgetCut) setConfirmStemBudget(true);
+    else saveStems();
   };
 
   const activeSpec = sectionById(activeSection);
@@ -718,10 +443,13 @@ export default function SettingsPanel() {
     0,
   );
   // A section can be dirty in either currency: form paths the panel diffs, or a
-  // section-local edit it cannot see (Navidrome creds, in setup-config.json).
+  // section-local edit it cannot see (Navidrome creds, which live in
+  // setup-config.json rather than settings.json).
   const hasLocalDirty = Object.values(localDirty).some(Boolean);
   const sectionDirty = changedCount > 0 || hasLocalDirty;
-  // Warn BEFORE the save, from the mirrored path list.
+  // Warn BEFORE the save, from the mirrored path list. The controller stays the
+  // authority afterwards — its `requiresRestart` is what raises the persistent
+  // banner above.
   const restartWarn = RESTART_PATHS.some(path =>
     (activeSpec?.formKeys ?? []).some(key => path === key || path.startsWith(`${key}.`))
     && !samePath(form, baseline, path));
@@ -733,13 +461,9 @@ export default function SettingsPanel() {
   /** Roll this section's fields back to the last saved baseline, nothing else. */
   const discardSection = () => {
     if (!form || !baseline || !activeSpec) return;
-    const next = JSON.parse(JSON.stringify(form)) as Record<string, unknown>;
-    const from = baseline as unknown as Record<string, unknown>;
-    for (const key of activeSpec.formKeys) {
-      if (key in from) next[key] = JSON.parse(JSON.stringify(from[key] ?? null));
-    }
-    setForm(next as unknown as FormState);
-  // Same ownership rule as the save path.
+    setForm(restorePaths(form, baseline, activeSpec.formKeys));
+    // The errors belonged to values that no longer exist — same ownership rule
+    // the save path uses, so an unrelated section's message survives.
     setFieldErrors(prev => {
       const out: Record<string, string> = {};
       for (const [path, message] of Object.entries(prev)) {
@@ -751,9 +475,14 @@ export default function SettingsPanel() {
 
   /** Search result → switch section, open Advanced if needed, scroll and flash. */
   const jumpTo = useCallback(({ section, anchor, advanced }: SettingsJump) => {
+    if (!sections.some(s => s.id === section)) return;
     setActiveSection(section);
     if (advanced) setAdvOpen(prev => ({ ...prev, [section]: true }));
-    // The section swap and the disclosure both have to commit first.
+    // The section swap and the disclosure both have to commit before the target
+    // card exists to scroll to. A fixed delay is a bet against render time that
+    // a 1200-control section can lose, and a lost jump looks exactly like a
+    // broken search result — no scroll, no flash, no error. So watch for the
+    // card across frames instead, and give up only after JUMP_MAX_FRAMES.
     let frames = 0;
     const settle = () => {
       const el = document.querySelector(`[data-card="${anchor}"]`);
@@ -766,7 +495,23 @@ export default function SettingsPanel() {
       window.setTimeout(() => el.removeAttribute('data-flash'), 2600);
     };
     window.requestAnimationFrame(settle);
-  }, []);
+  }, [sections]);
+
+  // `?section=…&card=…` deep-links to one card (settings-link.ts), opening the
+  // section's Advanced disclosure when the card sits behind it: once the cards
+  // exist, then drops `card` from the address so the next click on the link is
+  // a new URL and nothing later can jump again (deepLinkJump has why).
+  // history.replaceState, not router.replace: Next syncs useSearchParams from
+  // it without a server round trip on this force-dynamic page.
+  const jumpedForRef = useRef<SettingsQuery | null>(null);
+  const cardsReady = !!data && !!form;
+  useEffect(() => {
+    const step = deepLinkJump(searchParams, cardsReady, id => sections.some(s => s.id === id), jumpedForRef.current);
+    if (!step) return;
+    jumpedForRef.current = searchParams;
+    jumpTo(step.jump);
+    window.history.replaceState(null, '', `${window.location.pathname}${step.search}${window.location.hash}`);
+  }, [searchParams, sections, jumpTo, cardsReady]);
 
   const chrome = useMemo(() => ({
     saveSlot,
@@ -777,15 +522,18 @@ export default function SettingsPanel() {
   }), [saveSlot, reportDirty, advOpen, activeSection]);
 
   return (
-    <div className="stack-mobile grid grid-cols-[240px_1fr] items-start gap-6">
-      <aside className="grid gap-3.5 sm:sticky sm:top-6">
+    <div className="grid min-w-0 grid-cols-1 items-start gap-6 lg:grid-cols-[240px_minmax(0,1fr)]">
+      <aside className="grid min-w-0 gap-3.5 lg:sticky lg:top-6">
         {SECTION_GROUPS.map(group => (
           <div key={group} className="grid gap-1">
             <span className="caption pb-1">{group}</span>
-            {SECTIONS.filter(s => s.group === group).map(s => {
+            {sections.filter(s => s.group === group).map(s => {
               const isActive = activeSection === s.id;
               const Icon = s.icon;
-              // A section not on screen can only be dirty in form paths.
+              // A section not on screen can only be dirty in form paths — its
+              // own component is unmounted, so a section-local edit (music)
+              // shows a dot on the active section alone. That is accurate
+              // rather than approximate: leaving those sections discards them.
               const dirty = dirtyPaths(form, baseline, s.formKeys).length > 0
                 || (isActive && hasLocalDirty);
               return (
@@ -820,8 +568,8 @@ export default function SettingsPanel() {
         ))}
       </aside>
 
-      <div className="grid gap-4">
-        <SettingsSearch onJump={jumpTo} />
+      <div className="grid min-w-0 grid-cols-1 gap-4">
+        <SettingsSearch onJump={jumpTo} sections={sections} />
         {err && <ErrorState error={err} onRetry={refresh} />}
         {pendingRestart && (
           <div
@@ -832,7 +580,7 @@ export default function SettingsPanel() {
             <span className="min-w-0 flex-1">
               <strong className="tracking-[0.08em] uppercase">Saved — not yet on air.</strong>{' '}
               The live stream is still running the previous mixer settings (bitrate, format,
-              crossfade, jingle frequency). Restart the mixer to apply what you saved.
+              crossfade, jingle frequency, live mic). Restart the mixer to apply what you saved.
             </span>
             <Btn
               sm
@@ -847,8 +595,6 @@ export default function SettingsPanel() {
         )}
         {!data && !err && <SkeletonForm fields={5} />}
 
-        {/* One save bar per section, sticky, and only while something is unsaved.
-            top-[3.25rem] clears AdminShell's own sticky header (top-0, ~49px). */}
         {sectionDirty && (
           <div className="sticky top-[3.25rem] z-30 grid gap-2.5 border border-vermilion bg-bg p-3 shadow-drawer">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -875,22 +621,30 @@ export default function SettingsPanel() {
             setForm(prev => (prev ? updater(prev) : prev));
           return (
           <>
+            {activeSection === 'selection' && (
+              <MusicSelectionSection
+                data={data} form={form} setForm={updateForm} busy={busy}
+                saveSettings={saveSettings} fieldErrors={fieldErrors}
+              />
+            )}
             {activeSection === 'tts' && data.tts && (
               <TtsSection
                 data={data} form={form} setForm={updateForm} busy={busy}
                 saveSettings={saveSettings} fieldErrors={fieldErrors} adminFetch={adminFetch} refresh={refresh}
+                hosted={hosted}
               />
             )}
-            {activeSection === 'brain' && (
-              <BrainSection
+            {activeSection === 'behaviour' && (
+              <DjBehaviourSection
                 data={data} form={form} setForm={updateForm} busy={busy}
-                saveSettings={saveSettings} fieldErrors={fieldErrors} adminFetch={adminFetch} refresh={refresh}
+                saveSettings={saveSettings} fieldErrors={fieldErrors}
               />
             )}
-            {activeSection === 'llm' && data.llm && (
+            {!hosted && activeSection === 'llm' && data.llm && (
               <LlmSection
                 data={data} form={form} setForm={updateForm} busy={busy}
                 saveSettings={saveSettings} fieldErrors={fieldErrors} adminFetch={adminFetch} refresh={refresh}
+                unsavedChanges={unsavedAnywhere(form, baseline, hasLocalDirty)} swapLegs={swapLlmLegs}
               />
             )}
             {activeSection === 'search' && (
@@ -912,7 +666,7 @@ export default function SettingsPanel() {
               />
             )}
             {activeSection === 'music' && (
-              <NavidromeSection data={data} adminFetch={adminFetch} refresh={refresh} />
+              <MusicSourceSection adminFetch={adminFetch} enabled={hydrated && !needsAuth} />
             )}
             {activeSection === 'theme' && (
               <ThemeSection
@@ -920,22 +674,15 @@ export default function SettingsPanel() {
                 adminFetch={adminFetch}
               />
             )}
-            {activeSection === 'scrobble' && (
-              <ScrobbleSection
+            {activeSection === 'listeners' && (
+              <ListenersSection
                 data={data} form={form} setForm={updateForm} busy={busy}
                 saveSettings={saveSettings} fieldErrors={fieldErrors} adminFetch={adminFetch} refresh={refresh}
-              />
-            )}
-            {activeSection === 'likes' && (
-              <LikesSection
-                data={data} form={form} setForm={updateForm} busy={busy}
-                saveSettings={saveSettings} fieldErrors={fieldErrors}
               />
             )}
           </>
           );
         })()}
-        {/* Self-contained panels — each re-calls useAdminAuth and owns its own fetch. */}
         {activeSection === 'archives' && (
           <>
             <ArchivesPanel />
@@ -963,9 +710,8 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="archive.enabled" errors={fieldErrors} />
                     <div className="field-hint">
-                      The archive runs a second MP3 encoder 24/7 and is the biggest constant
-                      CPU cost in the broadcast container. Turn it off if you don't replay
-                      the hourly tapes (issue #137).
+                      The archive runs a second MP3 encoder all day, the largest constant CPU cost in the
+                      broadcast container. Turn it off if you don&apos;t replay the hourly tapes.
                     </div>
                   </div>
 
@@ -1022,12 +768,8 @@ export default function SettingsPanel() {
                       <span className="text-[12px] text-muted">days</span>
                     </div>
                     <div className="field-hint">
-                      Defaults to 30 days; 0 = keep forever. With a window set, the hourly
-                      cleanup deletes whole days of recordings once they age past it. At
-                      128 kbps the archive grows ~1.4 GB per day, so an unbounded archive
-                      eventually fills the disk. Stations that were already archiving before
-                      the 30-day default keep their keep-forever setting. Applies live, no
-                      restart.
+                      Days of recordings to keep; 0 keeps them forever. The hourly cleanup deletes whole days
+                      past the window. At 128 kbps the archive grows about 1.4 GB a day. Applies live.
                     </div>
                   </div>
                 </div>
@@ -1043,13 +785,302 @@ export default function SettingsPanel() {
             />
           </>
         )}
-        {activeSection === 'backup' && <BackupPanel />}
-        {activeSection === 'danger' && (
+        {activeSection === 'backup' && (
+          <>
+            <BackupPanel />
+            <DbMaintenancePanel />
+          </>
+        )}
+        {activeSection === 'stems' && (
           <>
             <SectionHeader
-              eyebrow="danger zone"
-              title="Crossfade, stream control, and mixer restart."
-              sub="Crossfade is grouped here because it needs a mixer restart to apply. Stream stop and mixer restart both affect every current listener."
+              eyebrow="stems"
+              title="Choose how the station uses stems."
+              sub="New Style Stems processes the audio it needs when a track is picked. It works with the cache off, so there’s no need to store a large stem library."
+              metrics={[
+                { n: form?.transitions.stemsEnabled ? (form.transitions.stemsStyle === 'new-style' ? 'new style' : 'legacy') : 'off', l: 'stems', accent: form?.transitions.stemsEnabled === true },
+              ]}
+            />
+
+            {form && (
+              <Card title="Stems" sub="The first switch controls the feature; the second chooses its behavior.">
+                <div className="grid gap-3">
+                  <div className="field">
+                    <Label>Stems</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                        value={form.transitions.stemsEnabled ? 'on' : 'off'}
+                        onChange={id => {
+                          if (id === 'on' && needsStemGridOptIn(form.transitions.stemsStyle, hasWholeTrackGrids)) {
+                            setGridOptIn('enable');
+                            return;
+                          }
+                          setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, stemsEnabled: id === 'on' },
+                          } : f);
+                        }}
+                      />
+                    </div>
+                    <div className="field-hint">
+                      Off disables stem preparation and stem transitions while keeping your selected mode and settings.
+                      Applies live.
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <Label>Legacy / New Style</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[{ id: 'legacy', label: 'Legacy' }, { id: 'new-style', label: 'New Style' }]}
+                        value={form.transitions.stemsStyle}
+                        onChange={id => {
+                          if (id === 'new-style' && needsStemGridOptIn(id, hasWholeTrackGrids)) {
+                            setGridOptIn('style');
+                            return;
+                          }
+                          setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, stemsStyle: id as 'legacy' | 'new-style' },
+                          } : f);
+                        }}
+                      />
+                    </div>
+                    <div className="field-hint">Legacy keeps the upstream options below. New Style uses shared Beat This grids for Stem Blend and Stem Beats.</div>
+                  </div>
+
+                  <div className="field">
+                    <Label>Pair-aware transitions</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[
+                          { id: 'on', label: 'On' },
+                          { id: 'off', label: 'Off' },
+                        ]}
+                        value={form.transitions.pairDrain ? 'on' : 'off'}
+                        onChange={id =>
+                          setForm(f =>
+                            f ? { ...f, transitions: { ...f.transitions, pairDrain: id === 'on' } } : f,
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field-hint">
+                      Holds each pick until the next one is known, so a DJ-mode crossfade is sized for the real
+                      pair. Off hands each pick over at once. Every stem transition, Legacy or New Style, needs it:
+                      with it off they stand down to the normal transition. Applies live.
+                    </div>
+                  </div>
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Stem Blend</Label>
+                      <div className="flex items-center gap-2">
+                        <Seg
+                          options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                          value={form.transitions.newStyleStemBlends ? 'on' : 'off'}
+                          onChange={id => setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, newStyleStemBlends: id === 'on' },
+                          } : f)}
+                        />
+                      </div>
+                      <div className="field-hint">Blends instruments across compatible tracks using shared Beat This grids. When both options are on, Stem Beats gets the first attempt.</div>
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Stem Beats</Label>
+                      <div className="flex items-center gap-2">
+                        <Seg
+                          options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                          value={form.transitions.newStyleStemBeats ? 'on' : 'off'}
+                          onChange={id => setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, newStyleStemBeats: id === 'on' },
+                          } : f)}
+                        />
+                      </div>
+                      <div className="field-hint">Uses compatible prepared tracks for beat-matched transitions. Prepare or refresh transition data in Library → Stems.</div>
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && (
+                    <div className="field">
+                      <Label>Pick-time</Label>
+                      <Seg
+                        aria-label="Pick-time"
+                        options={[{ id: 'cpu', label: 'CPU' }, { id: 'gpu', label: 'GPU (CUDA)' }]}
+                        value={form.transitions.beatGridPickTimeDevice}
+                        onChange={id => setForm(f => f ? {
+                          ...f,
+                          transitions: { ...f.transitions, beatGridPickTimeDevice: id === 'gpu' ? 'gpu' : 'cpu' },
+                        } : f)}
+                      />
+                      <div className="field-hint">
+                        CPU keeps pick-time grid processing and stem extraction off CUDA, even with a GPU analyzer.
+                        GPU uses CUDA when available. Allow about 1.3 GiB of free GPU memory for extraction. Quiet-only analysis pauses automatic pick-time processing for either choice.
+                      </div>
+                      {data?.values?.audio?.analyzeQuietOnly === true && (
+                        <div className="field-hint text-destructive" role="status">
+                          Quiet-only analysis is on in Library settings. Pick-time processing is paused.
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <StemCacheField
+                    stemsEnabled={form.transitions.stemsEnabled}
+                    transitions={form.transitions}
+                    onChange={id => {
+                      if (id === 'on') setConfirmStemCache(true);
+                      else setForm(f => f ? { ...f, transitions: stemCacheWrite(f.transitions, false) } : f);
+                    }}
+                  />
+
+                  {form.transitions.stemsEnabled && (
+                    <div className="field">
+                      <Label>Stem cache budget</Label>
+                      <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                        <Input
+                          className="mono-num w-28"
+                          aria-label="Stem cache budget (GB)"
+                          type="number"
+                          step={1}
+                          min={1}
+                          max={1000}
+                          value={form.transitions.stemCacheGb}
+                          onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                            setForm(f =>
+                              f
+                                ? { ...f, transitions: { ...f.transitions, stemCacheGb: e.target.value } }
+                                : f,
+                            )
+                          }
+                        />
+                        <span className="text-sm opacity-70">
+                          GB &middot; holds ~
+                          {/* Track counts use the controller's 25 MB ceiling and the measured 13 MB average. */}
+                          {Math.floor(
+                            ((Number(form.transitions.stemCacheGb) || 15) * 1024) / 25,
+                          ).toLocaleString('en-GB')}
+                          &ndash;
+                          {Math.floor(
+                            ((Number(form.transitions.stemCacheGb) || 15) * 1024) / 13,
+                          ).toLocaleString('en-GB')}{' '}
+                          tracks
+                        </span>
+                      </div>
+                      {(() => {
+                        if (!stemUsage) return null;
+                        const impact = stemBudgetImpact(stemUsage, Number(form.transitions.stemCacheGb));
+                        const pickTimeOver = pickTimeOvershoot(stemUsageResponse, Number(form.transitions.stemCacheGb));
+                        return (
+                          <>
+                            {pickTimeOver !== null ? (
+                              <div className="field-hint" role="status">
+                                Pick-time stems has taken the cache{' '}
+                                <span className="mono-num">{fmtGb(pickTimeOver)}</span> over this budget,
+                                as it may; the next hourly sweep trims it back, lowest stem priority
+                                first.
+                              </div>
+                            ) : impact && (
+                              <div className="field-hint text-destructive" role="status">
+                                This budget is below what the cache holds: the next hourly sweep
+                                deletes about <strong>{fmtGb(impact.deleteBytes)}</strong>, the stems
+                                of ~{impact.deleteTracks.toLocaleString('en-GB')} tracks (lowest
+                                stem priority first), keeping ~{impact.keepTracks.toLocaleString('en-GB')}.
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
+                      <div className="field-hint">
+                        Shared disk budget for Legacy and New Style stems (1&ndash;1,000&nbsp;GB). Legacy entries
+                        may be removed by the hourly sweep. New Style skips retention when there is no room
+                        and continues using temporary windows.
+                      </div>
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'legacy' && <>
+                  <div className="field">
+                    <Label>Stem-blend seams</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[
+                          { id: 'on', label: 'On' },
+                          { id: 'off', label: 'Off' },
+                        ]}
+                        value={form.transitions.stemBlends ? 'on' : 'off'}
+                        onChange={id =>
+                          setForm(f =>
+                            f ? { ...f, transitions: { ...f.transitions, stemBlends: id === 'on' } } : f,
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field-hint">
+                      When two tempo-compatible tracks both have stems, the seam airs as a rendered blend: the
+                      outgoing drums carry under the incoming intro until its own beat drops. Any miss falls back
+                      to a plain crossfade. Needs pair-aware transitions and the stem cache.
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <Label>Separate stems when a track is picked</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[
+                          { id: 'on', label: 'On' },
+                          { id: 'off', label: 'Off' },
+                        ]}
+                        value={form.transitions.pickTimeStems ? 'on' : 'off'}
+                        onChange={id =>
+                          setForm(f =>
+                            f ? { ...f, transitions: { ...f.transitions, pickTimeStems: id === 'on' } } : f,
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field-hint">
+                      While a picked track waits to air, separates the stems it is missing, so the cache follows
+                      what the station plays. A full cache may run slightly over budget until the hourly cleanup.
+                      The tail is usually ready for the seam out of the track; the head pays off the next time it
+                      is picked. This runs Demucs on air, one track at a time, and keeps the model loaded, so a GPU
+                      keeps its memory in use. Not recommended below about 4 CPU cores: watch for dropouts. Needs
+                      stem-blend seams and the stem cache, and only works on tracks already analysed.
+                    </div>
+                  </div>
+                  </>}
+                </div>
+              </Card>
+            )}
+
+            <StemCacheUsageCard response={stemUsageResponse} loading={stemUsageQuery.isLoading} unavailable={stemUsageQuery.isError} />
+            {baseline && <StemCacheCleanupPanel
+              key={baseline.transitions.stemsStyle}
+              style={baseline.transitions.stemsStyle === 'legacy' ? 'new-style' : 'legacy'}
+            />}
+            {baseline?.transitions.stemsEnabled && baseline.transitions.stemsStyle === 'new-style' && <OrphanStemsPanel />}
+            <SaveBar
+              note="Mode and stem settings apply to future picks and preparation."
+              busy={busy}
+              onSave={saveStemsGuarded}
+              saveLabel="Save stems"
+              errors={fieldErrors}
+              ownedKeys={STEM_FORM_KEYS}
+            />
+          </>
+        )}
+        {activeSection === 'broadcast' && (
+          <>
+            <SectionHeader
+              eyebrow="broadcast & mixer"
+              title="How the station sounds on every stream."
+              sub="Crossfade, ducking, transitions, levelling and the stream mounts. The mixer reads most of these at startup, so the save bar warns when a change needs a restart."
               metrics={[
                 {
                   n: data?.streamOnAir == null ? '—' : data.streamOnAir ? 'on air' : 'off air',
@@ -1081,7 +1112,6 @@ export default function SettingsPanel() {
               <Card title="Idle pause" sub="silence the programme when nobody is listening">
                 <div className="field">
                   <Label>Pause when the room is empty</Label>
-                  {/* The row wraps below 640px. */}
                   <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                     <Seg
                       options={[
@@ -1115,11 +1145,9 @@ export default function SettingsPanel() {
                     <span className="text-[12px] text-muted">min</span>
                   </div>
                   <div className="field-hint">
-                    After this long with zero listeners the programme pauses mid-track and the DJ
-                    goes quiet: no track pulls from Navidrome, no LLM or TTS work. The stream
-                    mounts stay up, so any player (VLC, Sonos, the web player) connects normally;
-                    playback resumes where it left off within a few seconds of the first listener
-                    tuning in. Applies live, no mixer restart.
+                    After this long with nobody listening, the programme pauses mid-track and the DJ goes
+                    quiet: no Navidrome pulls, no LLM or TTS work. The mounts stay up, and playback resumes
+                    within a few seconds of the first listener. Applies live.
                   </div>
                 </div>
               </Card>
@@ -1128,6 +1156,7 @@ export default function SettingsPanel() {
             <Advanced note="crossfade, duck depth, transitions, loudness and the extra stream mounts">
             {form && (
               <Card title="Crossfade" sub="track transition overlap">
+                <div className="grid gap-3">
                 <div className="field">
                   <div className="flex items-center gap-2">
                     <Label>Crossfade duration</Label>
@@ -1152,6 +1181,104 @@ export default function SettingsPanel() {
                     Seconds of overlap between tracks (current: {data?.values?.crossfadeDuration}s).
                     Saving flags a pending restart. Apply it with the Mixer card below.
                   </div>
+                </div>
+                <div className="field">
+                  <div className="flex items-center gap-2">
+                    <Label>Crossfade curve</Label>
+                    <Pill tone="ink">restart required</Pill>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Seg
+                      options={[
+                        { id: 'linear', label: 'Linear' },
+                        { id: 'equal-power', label: 'Equal-power' },
+                      ]}
+                      value={form.transitions.equalPowerCrossfade ? 'equal-power' : 'linear'}
+                      onChange={id =>
+                        setForm(f =>
+                          f ? { ...f, transitions: { ...f.transitions, equalPowerCrossfade: id === 'equal-power' } } : f,
+                        )
+                      }
+                    />
+                  </div>
+                  <SettingsFieldError path="transitions.equalPowerCrossfade" errors={fieldErrors} />
+                  <div className="field-hint">
+                    A linear crossfade dips about 3&nbsp;dB in the middle. Equal-power keeps the level steady.
+                    Plain song-to-song crossfades only: effects, stem blends, jingles and beds keep their own
+                    curves.
+                  </div>
+                </div>
+                <div className="field">
+                  <Label>Cut fade endings at their audible end</Label>
+                  <div className="flex items-center gap-2">
+                    <Seg
+                      options={[
+                        { id: 'off', label: 'Off' },
+                        { id: 'on', label: 'On' },
+                      ]}
+                      value={form.transitions.fadeAudibleEnd ? 'on' : 'off'}
+                      onChange={id =>
+                        setForm(f =>
+                          f ? { ...f, transitions: { ...f.transitions, fadeAudibleEnd: id === 'on' } } : f,
+                        )
+                      }
+                    />
+                  </div>
+                  <SettingsFieldError path="transitions.fadeAudibleEnd" errors={fieldErrors} />
+                  <div className="field-hint">
+                    A fading song keeps playing after you can hear it, so the next track starts over a
+                    near-silent tail. On, the fade is cut where it stops being audible and the crossfade spans
+                    it up to there. From the next queued track; tracks not yet re-analysed keep today&apos;s cut.
+                  </div>
+                </div>
+                <div className="field">
+                  <Label>Audible end (dB under the track&apos;s loudness)</Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      className="mono-num w-28"
+                      aria-label="Audible end (dB under the track's loudness)"
+                      type="number"
+                      step={1}
+                      min={15}
+                      max={35}
+                      value={form.transitions.fadeAudibleEndDb}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                        const v = e.currentTarget.value;
+                        setForm(f => (f ? { ...f, transitions: { ...f.transitions, fadeAudibleEndDb: v } } : f));
+                      }}
+                    />
+                    <span className="text-[12px] text-muted">dB</span>
+                  </div>
+                  <SettingsFieldError path="transitions.fadeAudibleEndDb" errors={fieldErrors} />
+                  <div className="field-hint">
+                    How far below the song&apos;s own loudness its fade counts as gone, 15 to 35 (default 20).
+                    Smaller cuts earlier. From the next queued track.
+                  </div>
+                </div>
+                <div className="field">
+                  <Label>Read endings from the loudness curve</Label>
+                  <div className="flex items-center gap-2">
+                    <Seg
+                      options={[
+                        { id: 'off', label: 'Off' },
+                        { id: 'on', label: 'On' },
+                      ]}
+                      value={form.transitions.tailFromCurve ? 'on' : 'off'}
+                      onChange={id =>
+                        setForm(f =>
+                          f ? { ...f, transitions: { ...f.transitions, tailFromCurve: id === 'on' } } : f,
+                        )
+                      }
+                    />
+                  </div>
+                  <SettingsFieldError path="transitions.tailFromCurve" errors={fieldErrors} />
+                  <div className="field-hint">
+                    Reads how a song ends (fade or cold stop, where it winds down, how loud the last seconds
+                    are) from the whole-track loudness measurement. With the audible-end cut on, a fade followed
+                    by a drone or room noise is also cut where the music stops. From the next queued track;
+                    tracks without the measurement keep today&apos;s readings.
+                  </div>
+                </div>
                 </div>
               </Card>
             )}
@@ -1181,11 +1308,9 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="ducking.voice" errors={fieldErrors} />
                     <div className="field-hint">
-                      The heavy duck: station IDs, the hourly time, weather and request intros
-                      (current: {data?.values?.ducking?.voice}). It is the fraction of the music
-                      LEFT UP, so smaller is deeper — 0.22 is about −13 dB, 1 is no duck at all
-                      and 0 mutes the music while the DJ talks. Saving flags a pending restart;
-                      apply it with the Mixer card below.
+                      The heavy duck: station IDs, the hourly time, weather and request intros (now:
+                      {data?.values?.ducking?.voice}). It is the fraction of the music left up, so smaller is
+                      deeper: 0.22 is about −13 dB, 1 is no duck, 0 mutes the music. Needs a mixer restart.
                     </div>
                   </div>
 
@@ -1211,129 +1336,9 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="ducking.intro" errors={fieldErrors} />
                     <div className="field-hint">
-                      The light duck for between-track links, which talk over the song rather
-                      than replacing it (current: {data?.values?.ducking?.intro}). Keep it above
-                      the heavy duck — 0.30 is about −10 dB. Saving flags a pending restart.
-                    </div>
-                  </div>
-                </div>
-              </Card>
-            )}
-
-            {form && (
-              <Card title="Stem transitions" sub="pair-aware scheduling + rendered blends">
-                <div className="grid gap-3">
-                  <div className="field">
-                    <Label>Pair-aware transitions</Label>
-                    <div className="flex items-center gap-2">
-                      <Seg
-                        options={[
-                          { id: 'on', label: 'On' },
-                          { id: 'off', label: 'Off' },
-                        ]}
-                        value={form.transitions.pairDrain ? 'on' : 'off'}
-                        onChange={id =>
-                          setForm(f =>
-                            f ? { ...f, transitions: { ...f.transitions, pairDrain: id === 'on' } } : f,
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="field-hint">
-                      Holds each pick until its successor is known, so DJ-mode crossfades are
-                      sized for the actual pair instead of a blind default. Off reverts to the
-                      historical eager hand-off. Applies live; no restart.
-                    </div>
-                  </div>
-
-                  <div className="field">
-                    <Label>Stem cache</Label>
-                    <div className="flex items-center gap-2">
-                      <Seg
-                        options={[
-                          { id: 'on', label: 'On' },
-                          { id: 'off', label: 'Off' },
-                        ]}
-                        value={form.transitions.stemCache ? 'on' : 'off'}
-                        onChange={id =>
-                          setForm(f =>
-                            f ? { ...f, transitions: { ...f.transitions, stemCache: id === 'on' } } : f,
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="field-hint">
-                      Keeps the drum/bass/vocal/other stems the heavy analyzer already separates
-                      during analysis (typically 13&ndash;25&nbsp;MB per track, oldest evicted past
-                      the budget). Needs the heavy analyzer image (Demucs). Turning it on now also
-                      backfills: the analysis pass targets tracks with no cached stems, so an
-                      already-scanned library fills in over successive runs.
-                    </div>
-                  </div>
-
-                  <div className="field">
-                    <Label>Stem cache budget</Label>
-                    <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
-                      <Input
-                        className="mono-num w-28"
-                        aria-label="Stem cache budget (GB)"
-                        type="number"
-                        step={1}
-                        min={1}
-                        max={1000}
-                        value={form.transitions.stemCacheGb}
-                        onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                          setForm(f =>
-                            f
-                              ? { ...f, transitions: { ...f.transitions, stemCacheGb: e.target.value } }
-                              : f,
-                          )
-                        }
-                      />
-                      <span className="text-sm opacity-70">
-                        GB &middot; holds ~
-                        {/* /25 mirrors the controller's stem-cache APPROX_TRACK_BYTES ceiling (#1257). */}
-                        {Math.floor(
-                          ((Number(form.transitions.stemCacheGb) || 15) * 1024) / 25,
-                        ).toLocaleString('en-GB')}
-                        &ndash;
-                        {Math.floor(
-                          ((Number(form.transitions.stemCacheGb) || 15) * 1024) / 13,
-                        ).toLocaleString('en-GB')}{' '}
-                        tracks
-                      </span>
-                    </div>
-                    <div className="field-hint">
-                      How much disk the stem cache may use before the oldest entries are evicted
-                      (1&ndash;500&nbsp;GB). A blend only fires when BOTH tracks of a pair are
-                      cached, so a budget well under your library size means most seams stay
-                      plain crossfades. The backfill stops once the budget is full rather than
-                      separating tracks it would immediately evict.
-                    </div>
-                  </div>
-
-                  <div className="field">
-                    <Label>Stem-blend seams</Label>
-                    <div className="flex items-center gap-2">
-                      <Seg
-                        options={[
-                          { id: 'on', label: 'On' },
-                          { id: 'off', label: 'Off' },
-                        ]}
-                        value={form.transitions.stemBlends ? 'on' : 'off'}
-                        onChange={id =>
-                          setForm(f =>
-                            f ? { ...f, transitions: { ...f.transitions, stemBlends: id === 'on' } } : f,
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="field-hint">
-                      When two tempo-compatible tracks meet and both have cached stems, the seam
-                      airs as a rendered blend — the outgoing track&rsquo;s drums carry under the
-                      incoming intro until its own beat drops. Falls back to a plain crossfade on
-                      any miss. Needs pair-aware transitions + the stem cache; the Doctor flags a
-                      config that can&rsquo;t deliver.
+                      The light duck for between-track links, which talk over the song (now:
+                      {data?.values?.ducking?.intro}). Keep it above the heavy duck; 0.30 is about −10 dB.
+                      Needs a mixer restart.
                     </div>
                   </div>
                 </div>
@@ -1343,10 +1348,9 @@ export default function SettingsPanel() {
             {form && (
               <Card title="DJ transition effects" sub="which gestures the DJ may reach for">
                 <div className="field-hint">
-                  Only ever heard when the on-air persona is in DJ mode — this switches off
-                  individual gestures without giving up the rest of the kit. The station still
-                  validates every choice against the audio analysis, so switching one on is
-                  permission, not a guarantee. Applies live; no restart.
+                  Heard only when the on-air persona is in DJ mode. Switch off the gestures you don&apos;t
+                  want. The station still checks every choice against the audio analysis, so on means
+                  allowed, not guaranteed. Applies live.
                 </div>
                 <div className="grid gap-3">
                   {TRANSITION_EFFECT_FIELDS.map(({ id, label, hint }) => {
@@ -1386,7 +1390,18 @@ export default function SettingsPanel() {
             )}
 
             {form && (
-              <Card title="Max track length" sub="cut over-length tracks on air">
+              <Card title="Max track length" sub={form.maxTrackLengthMode === 'exclude' ? 'exclude known over-length automatic tracks' : 'cut over-length tracks on air'}>
+                <div className="field">
+                  <Label {...lengthModeAria.labelProps}>Maximum length behavior</Label>
+                  <Select value={form.maxTrackLengthMode} onValueChange={v => setForm(f => f ? { ...f, maxTrackLengthMode: v as 'cut' | 'exclude' } : f)}>
+                    <SelectTrigger {...lengthModeAria.controlProps}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="cut">Cut on air (legacy)</SelectItem>
+                      <SelectItem value="exclude">Exclude longer automatic tracks</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <SettingsFieldError path="maxTrackLengthMode" errors={fieldErrors} id={lengthModeAria.errorProps.id} />
+                </div>
                 <div className="field">
                   <Label>Maximum track length</Label>
                   <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
@@ -1408,10 +1423,13 @@ export default function SettingsPanel() {
                   </div>
                   <SettingsFieldError path="maxTrackSeconds" errors={fieldErrors} />
                   <div className="field-hint">
-                    The DJ won&rsquo;t auto-pick tracks longer than this, handy for hour-long
-                    album mixes or DJ sets that keep landing in rotation. Listener requests still
-                    play any length, and a show can override this with its own limit (0 there means
-                    unlimited). Applies on the next pick; no restart needed.
+                    {form.maxTrackLengthMode === 'exclude'
+                      ? 'Automatic picks and fallback playlists exclude tracks with known duration above the limit. Tracks exactly at the limit are allowed. Tracks with unknown durations remain eligible and play without this cutoff. A library of only longer tracks can leave no eligible music.'
+                      : 'Long tracks remain eligible for automatic picks and fade out at this limit on air.'}
+                    {' '}Listener requests and explicit studio choices are exempt. Shows inherit this
+                    station behavior and can override the limit (0 means unlimited). Changes apply to
+                    future automatic tracks without a restart. Already handed-off playback keeps its
+                    previous policy. Silence trimming and show-boundary fades still apply.
                   </div>
                 </div>
               </Card>
@@ -1433,19 +1451,17 @@ export default function SettingsPanel() {
                   </div>
                   <SettingsFieldError path="fadeAtShowEnd" errors={fieldErrors} />
                   <div className="field-hint">
-                    On a schedule built from long records — ambient, classical, prog — the last
-                    track of a show can still be playing well into the next one, so the incoming
-                    host talks over the outgoing show&rsquo;s music. With this on, a track that
-                    would run past the boundary is faded out there instead. A short overrun is
-                    left alone, a track is never cut down to a stub, and listener requests always
-                    play in full. Each show can override this. Applies on the next pick; no
-                    restart needed.
+                    With long records (ambient, classical, prog) a show&rsquo;s last track can run into the
+                    next show, and the incoming host talks over it. On, a track that would run past the boundary
+                    fades out there. A short overrun is left alone, a track is never cut to a stub, and listener
+                    requests play in full. Each show can override this. Applies on the next pick.
                   </div>
                   {(() => {
-                    // Minimum play time plus overrun tolerance. Shows can override the station cap.
+                    // The minimum play time plus overrun tolerance prevents boundary
+                    // cuts at this cap. Shows can override the station cap.
                     const floor = data?.values?.boundaryFadeMinTrackSeconds ?? 150;
                     const cap = Number(form.maxTrackSeconds);
-                    if (!form.fadeAtShowEnd || !Number.isFinite(cap) || cap <= 0 || cap > floor) return null;
+                    if (form.maxTrackLengthMode !== 'cut' || !form.fadeAtShowEnd || !Number.isFinite(cap) || cap <= 0 || cap > floor) return null;
                     return (
                       <div className="field-hint italic">
                         With <b>Maximum track length</b> at {cap}s, boundary fading cannot apply
@@ -1481,10 +1497,8 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="silenceTrim.enabled" errors={fieldErrors} />
                     <div className="field-hint">
-                      Some rips carry a chunk of silence before the music starts, or a long blank
-                      after it ends — on air that plays as dead air. With this on, the station
-                      skips past the silence and cuts away at the end instead of waiting it out.
-                      Needs the track analysed; unanalysed tracks play whole as before.
+                      Skips silence before the music starts and cuts away at the end instead of waiting it out.
+                      Needs the track analysed; unanalysed tracks play whole.
                     </div>
                   </div>
 
@@ -1509,10 +1523,8 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="silenceTrim.minGapMs" errors={fieldErrors} />
                     <div className="field-hint">
-                      Anything shorter than this is left alone. Tracks often open a beat after
-                      zero, and albums that segue leave space between songs on purpose — raise
-                      this if your library is full of them, lower it to catch smaller gaps.
-                      Applies on the next pick; no restart needed.
+                      Shorter gaps are left alone. Raise it if your library is full of albums that segue on
+                      purpose; lower it to catch smaller gaps. Applies on the next pick.
                     </div>
                   </div>
                 </div>
@@ -1549,11 +1561,10 @@ export default function SettingsPanel() {
                       </SelectContent>
                     </Select>
                     <div className="field-hint">
-                      Where each track&rsquo;s loudness figure comes from. ReplayGain tags (read
-                      via Navidrome) are a whole-file stereo measurement, the most accurate when
-                      your library carries them. Measured values come from this station&rsquo;s
-                      acoustic analysis, which scans only the opening of each track. The default
-                      prefers the tag and falls back to the measurement for untagged files.
+                      Where each track&rsquo;s loudness figure comes from. ReplayGain tags (via Navidrome) are a
+                      whole-file measurement, the most accurate when your library has them. Measured values come
+                      from this station&rsquo;s analysis of the track&rsquo;s opening. The default prefers the tag and falls
+                      back to the measurement.
                     </div>
                   </div>
                   <div className="field">
@@ -1576,10 +1587,9 @@ export default function SettingsPanel() {
                       <span className="text-[12px] text-muted">LUFS · −23 to −9</span>
                     </div>
                     <div className="field-hint">
-                      Every analysed track is pulled toward this level. −14 is the streaming
-                      standard (Spotify, YouTube). A quieter target like −16 narrows the gap in
-                      mixed libraries: loud modern masters come down more, and quiet dynamic ones
-                      (classical, jazz) need less lift to catch up.
+                      Every analysed track is pulled toward this level. −14 is the streaming standard. A quieter
+                      target such as −16 narrows the gap in a mixed library: loud masters come down more, and quiet
+                      dynamic ones need less lift.
                     </div>
                   </div>
                   <div className="field">
@@ -1602,12 +1612,10 @@ export default function SettingsPanel() {
                       <span className="text-[12px] text-muted">dB · 0 to 12</span>
                     </div>
                     <div className="field-hint">
-                      Cap on how far a quiet track is turned up (0 = level down only). Boost is
-                      also limited by each track&rsquo;s own measured peak headroom, so raising
-                      this won&rsquo;t distort dynamic material; very quiet, dynamic masters
-                      simply can&rsquo;t reach the target cleanly. Loud tracks are turned down as
-                      far as needed. Applies from the next queued track; no restart, tracks need
-                      acoustic analysis (Library → Analyze).
+                      The most a quiet track is turned up (0 = level down only). Each track&rsquo;s measured peak
+                      headroom also limits the boost, and a track with no known peak is not turned up. Loud tracks
+                      are turned down as far as needed. From the next queued track; needs acoustic analysis
+                      (Library → Analyze).
                     </div>
                   </div>
                 </div>
@@ -1638,12 +1646,10 @@ export default function SettingsPanel() {
                     </div>
                     <SettingsFieldError path="stream.opusEnabled" errors={fieldErrors} />
                     <div className="field-hint">
-                      Off by default. Only Chrome/Edge listeners ever pick Opus (Safari, iOS and
-                      Firefox stay on the universal MP3 mount); for them it&apos;s equal-or-better
-                      quality at ~half the bandwidth, but it adds a continuous second encoder + a
-                      44.1→48 kHz resample. Turn it on if you have Chrome/Edge listeners and want
-                      the bandwidth saving. The mandatory <code>/stream.mp3</code> mount serves
-                      everyone either way.
+                      Off by default. Only Chrome and Edge listeners use Opus (Safari, iOS and Firefox stay on
+                      MP3): equal or better quality at about half the bandwidth, for a second encoder and a
+                      44.1→48 kHz resample. Track metadata travels as chained Ogg tags.{' '}
+                      <code>/stream.mp3</code> serves everyone either way.
                     </div>
                   </div>
                   <div className="field">
@@ -1662,7 +1668,7 @@ export default function SettingsPanel() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {OPUS_BITRATES.map(br => (
+                          {underCeiling(OPUS_BITRATES).map(br => (
                             <SelectItem key={br} value={String(br)}>
                               {br} kbps
                             </SelectItem>
@@ -1671,18 +1677,27 @@ export default function SettingsPanel() {
                       </Select>
                     </div>
                     <SettingsFieldError path="stream.opusBitrate" errors={fieldErrors} />
+                    {ceilingHint && <div className="field-hint">{ceilingHint}</div>}
                     <div className="field-hint">
-                      96 kbps is transparent for most music; 256/320 suits hifi listeners
-                      (current: {data?.values?.stream?.opusBitrate ?? '—'} kbps). Raising it
-                      increases bandwidth for <em>every</em> Chrome/Edge listener, since the web
-                      player auto-selects this mount.
+                      96 kbps is transparent for most music; 256/320 suits hi-fi listeners (now:
+                      {data?.values?.stream?.opusBitrate ?? '—'} kbps). Raising it costs bandwidth for every
+                      Chrome and Edge listener, since the web player picks this mount.
                     </div>
                   </div>
                 </div>
               </Card>
             )}
 
-            {form && (
+            {form && maxBitrate && (
+              <Card title="FLAC stream" sub="/stream.flac (Ogg FLAC, lossless)">
+                <NowBanner label={<>FLAC stream · Managed by SUB/WAVE Cloud</>}>
+                  The lossless mount runs near 1 Mbps a listener, so it isn&apos;t available on
+                  this station (streams go up to {maxBitrate} kbps). MP3, Opus and AAC serve
+                  everyone.
+                </NowBanner>
+              </Card>
+            )}
+            {form && !maxBitrate && (
               <Card title="FLAC stream" sub="/stream.flac (Ogg FLAC, lossless)">
                 <div className="field">
                   <div className="flex items-center gap-2">
@@ -1714,49 +1729,10 @@ export default function SettingsPanel() {
                     </div>
                   )}
                   <div className="field-hint">
-                    Off by default. A continuous third encoder that losslessly captures the
-                    broadcast bus at ~800–900 kbps (≈4× the MP3 mount). It&apos;s a true lossless
-                    tier <strong>only when your source files are themselves lossless</strong>{' '}
-                    (FLAC/ALAC/WAV); for a lossy-source library (e.g. AAC/MP3) it faithfully
-                    carries lossy audio and adds no fidelity over MP3/Opus. Meant for external
-                    players (VLC, foobar2000, a network streamer); the web and mobile players
-                    stay on MP3/Opus and won&apos;t auto-select it. The mandatory{' '}
-                    <code>/stream.mp3</code> mount always serves everyone.
-                  </div>
-                </div>
-              </Card>
-            )}
-
-            {form && (
-              <Card title="Ogg metadata" sub="ICY titles on /stream.opus + /stream.flac">
-                <div className="field">
-                  <div className="flex items-center gap-2">
-                    <Label>Push ICY track titles on the Ogg mounts</Label>
-                    <Pill tone="ink">restart required</Pill>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Seg
-                      options={[
-                        { id: 'on', label: 'On' },
-                        { id: 'off', label: 'Off' },
-                      ]}
-                      value={form.stream.oggIcyMetadata ? 'on' : 'off'}
-                      onChange={id =>
-                        setForm(f =>
-                          f ? { ...f, stream: { ...f.stream, oggIcyMetadata: id === 'on' } } : f,
-                        )
-                      }
-                    />
-                  </div>
-                  <SettingsFieldError path="stream.oggIcyMetadata" errors={fieldErrors} />
-                  <div className="field-hint">
-                    On by default. Sends each track&apos;s title out-of-band (ICY) on the Opus and
-                    FLAC mounts, which most internet-radio players and Cast receivers need: they
-                    read the in-band Ogg tags only once, at connect, and otherwise stay stuck on
-                    the first title. Turn it <strong>off</strong> if your listeners use
-                    foobar2000: it reads the in-band tags correctly, and the extra ICY channel
-                    breaks its FLAC metadata display. The MP3 and AAC mounts always use ICY and
-                    are unaffected either way.
+                    Off by default. A third encoder that carries the broadcast losslessly at about 800–900
+                    kbps, roughly 4× the MP3 mount. It is lossless <strong>only if your source files are</strong>{' '}
+                    (FLAC, ALAC, WAV). For external players (VLC, foobar2000, a network streamer); the web and
+                    mobile players never pick it. Track metadata travels as chained Ogg tags.
                   </div>
                 </div>
               </Card>
@@ -1795,10 +1771,8 @@ export default function SettingsPanel() {
                       </div>
                     )}
                     <div className="field-hint">
-                      Off by default. A continuous AAC-LC encoder for reach: players and
-                      hardware that decode AAC but not Opus. Aimed at external players; the
-                      web and mobile players stay on MP3/Opus and won&apos;t auto-select it.
-                      The mandatory <code>/stream.mp3</code> mount serves everyone either way.
+                      Off by default. An AAC-LC encoder for players and hardware that decode AAC but not Opus.
+                      For external players; the web and mobile players never pick it.
                     </div>
                   </div>
                   <div className="field">
@@ -1817,7 +1791,7 @@ export default function SettingsPanel() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {AAC_BITRATES.map(br => (
+                          {underCeiling(AAC_BITRATES).map(br => (
                             <SelectItem key={br} value={String(br)}>
                               {br} kbps
                             </SelectItem>
@@ -1826,6 +1800,7 @@ export default function SettingsPanel() {
                       </Select>
                     </div>
                     <SettingsFieldError path="stream.aacBitrate" errors={fieldErrors} />
+                    {ceilingHint && <div className="field-hint">{ceilingHint}</div>}
                     <div className="field-hint">
                       AAC-LC is transparent around 256 kbps (current:{' '}
                       {data?.values?.stream?.aacBitrate ?? '—'} kbps).
@@ -1853,7 +1828,7 @@ export default function SettingsPanel() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {MP3_BITRATES.map(br => (
+                        {underCeiling(MP3_BITRATES).map(br => (
                           <SelectItem key={br} value={String(br)}>
                             {br} kbps
                           </SelectItem>
@@ -1862,6 +1837,7 @@ export default function SettingsPanel() {
                     </Select>
                   </div>
                   <SettingsFieldError path="stream.bitrate" errors={fieldErrors} />
+                  {ceilingHint && <div className="field-hint">{ceilingHint}</div>}
                   <div className="field-hint">
                     Higher bitrate = better quality, more listener bandwidth
                     (current: {data?.values?.stream?.bitrate ?? '—'} kbps). 192 kbps is the
@@ -1899,17 +1875,23 @@ export default function SettingsPanel() {
                   </div>
                   <SettingsFieldError path="stream.bufferSeconds" errors={fieldErrors} />
                   <div className="field-hint">
-                    Icecast primes this much audio when a listener connects. Lower values start
-                    closer to live and shorten idle wake-up, but leave less immediate cushion
-                    for network stalls; 0 disables the connect burst. Applies on the next
-                    broadcast restart. Current: {data?.values?.stream?.bufferSeconds ?? '—'}
+                    Audio Icecast sends at once when a listener connects. Lower starts closer to live and
+                    shortens idle wake-up, with less cushion for network stalls; 0 turns the burst off. Applies
+                    on the next broadcast restart. Saved: {data?.values?.stream?.bufferSeconds ?? '—'}
                     {' '}seconds.
                   </div>
                 </div>
               </Card>
             )}
 
-            {form && (
+            {form && hosted && (
+              <Card title="Max listeners" sub="Icecast concurrent-connection ceiling">
+                <NowBanner label={<>Max listeners · Managed by SUB/WAVE Cloud</>}>
+                  SUB/WAVE Cloud manages this station&apos;s listener connections.
+                </NowBanner>
+              </Card>
+            )}
+            {form && !hosted && (
               <Card title="Max listeners" sub="Icecast concurrent-connection ceiling">
                 <div className="field">
                   <div className="flex items-center gap-2">
@@ -1937,20 +1919,15 @@ export default function SettingsPanel() {
                   </div>
                   <SettingsFieldError path="stream.maxListeners" errors={fieldErrors} />
                   <div className="field-hint">
-                    How many people can be tuned in at once, across all mounts. Icecast
-                    refuses connections past this; each one costs bandwidth at the mount&apos;s
-                    bitrate, so size it against your upstream. Some countries calculate
-                    licensing fees on simultaneous listener capacity, which is the usual
-                    reason to set it deliberately rather than leave it at 100. Applies on the
-                    next broadcast restart. Current:{' '}
+                    How many can listen at once, across all mounts; Icecast refuses connections past it. Each
+                    listener costs bandwidth at the mount&apos;s bitrate, and some countries base licence fees on
+                    this capacity. Applies on the next broadcast restart. Now:{' '}
                     {data?.values?.stream?.maxListeners ?? '—'}.
                   </div>
                   <div className="field-hint">
-                    <strong>ICECAST_MAX_CLIENTS</strong>{' '}in the environment overrides this —
-                    it predates the setting and stays authoritative where it&apos;s set. The
-                    broadcast log names the source it used on every boot
-                    (<code>max listeners N (from …)</code>), so check there if this field
-                    saves but nothing changes.
+                    <strong>ICECAST_MAX_CLIENTS</strong>{' '}in the environment overrides this. The broadcast
+                    log names the source it used on every boot (<code>max listeners N (from …)</code>), so
+                    check there if a save changes nothing.
                   </div>
                 </div>
               </Card>
@@ -1975,10 +1952,9 @@ export default function SettingsPanel() {
                   />
                   <SettingsFieldError path="stream.countryHeader" errors={fieldErrors} />
                   <div className="field-hint">
-                    Stats reads <code>CF-IPCountry</code> first, which only Cloudflare sets.
-                    If your own proxy adds a country header, name it here and it is read
-                    when Cloudflare&apos;s is absent. Leave blank if you have neither —
-                    an unknown country is simply left out of the rollup.
+                    Stats reads <code>CF-IPCountry</code> first, which only Cloudflare sets. If your own proxy
+                    adds a country header, name it here. Blank is fine: an unknown country is left out of the
+                    rollup.
                   </div>
                 </div>
                 <div className="field">
@@ -1998,12 +1974,10 @@ export default function SettingsPanel() {
                   />
                   <SettingsFieldError path="stream.geoipDbPath" errors={fieldErrors} />
                   <div className="field-hint">
-                    Last resort when no header carries the answer: the path, inside the
-                    controller container, of a MaxMind-format <code>.mmdb</code> country
-                    database you supply — GeoLite2, DB-IP Lite and IP2Location LITE all
-                    work. Nothing is bundled; each has its own licence and attribution
-                    terms. An unreadable file is logged once and then ignored, so a wrong
-                    path costs the lookup, never a listener.{' '}
+                    Used when no header names the country: the path, inside the controller container, of a
+                    MaxMind-format <code>.mmdb</code> country database you supply (GeoLite2, DB-IP Lite and
+                    IP2Location LITE all work; each has its own licence). An unreadable file is logged once and
+                    ignored.{' '}
                     <strong>GEOIP_DB_PATH</strong>{' '}in the environment overrides this.
                   </div>
                 </div>
@@ -2032,10 +2006,10 @@ export default function SettingsPanel() {
             <SaveBar
               note="Crossfade, the encoder settings and the listener buffer only reach the stream after a mixer restart. Idle pause, loudness, dead-air trim and the track-length cap apply live."
               busy={busy}
-              onSave={saveDanger}
-              saveLabel="Save danger zone"
+              onSave={saveBroadcast}
+              saveLabel="Save broadcast & mixer"
               errors={fieldErrors}
-              ownedKeys={['crossfadeDuration', 'ducking', 'maxTrackSeconds', 'fadeAtShowEnd', 'silenceTrim', 'transitions', 'audio', 'loudness', 'stream']}
+              ownedKeys={['crossfadeDuration', 'ducking', 'maxTrackSeconds', 'maxTrackLengthMode', 'fadeAtShowEnd', 'silenceTrim', 'loudness', 'stream', 'transitions.equalPowerCrossfade', 'transitions.fadeAudibleEnd', 'transitions.fadeAudibleEndDb', 'transitions.effects']}
             />
           </>
         )}
@@ -2043,12 +2017,42 @@ export default function SettingsPanel() {
       </div>
 
       <V3AlertDialog
+        open={gridOptIn !== null}
+        onOpenChange={open => { if (!open) setGridOptIn(null); }}
+        title="Enable whole-track Beat This grids?"
+        description="New Style Stems needs whole-track beat grids to match transitions. The analyzer can prepare grids in the background, using CPU or GPU resources. You can pause background preparation or turn grids off again in Library settings, and manage transition preparation in Library → Stems. While grids are off, New Style Stems stand down to the normal transition."
+        confirmLabel="Enable grids"
+        cancelLabel="Cancel"
+        onConfirm={() => { void confirmStemGridOptIn(); }}
+      />
+      <V3AlertDialog
+        open={confirmStemCache}
+        onOpenChange={setConfirmStemCache}
+        title={STEM_CACHE_CONFIRM[form?.transitions.stemsStyle ?? 'legacy'].title}
+        description={STEM_CACHE_CONFIRM[form?.transitions.stemsStyle ?? 'legacy'].description}
+        confirmLabel="Enable cache"
+        cancelLabel="Cancel"
+        onConfirm={() => setForm(f => f ? { ...f, transitions: stemCacheWrite(f.transitions, true) } : f)}
+      />
+      <V3AlertDialog
+        open={confirmStemBudget}
+        onOpenChange={setConfirmStemBudget}
+        title="Lower the stem cache budget"
+        description={stemBudgetCut
+          ? `The cache holds ${fmtGb(stemUsage?.bytes ?? 0)}. At ${form?.transitions.stemCacheGb} GB, the next hourly sweep deletes about ${fmtGb(stemBudgetCut.deleteBytes)} of Legacy stems: the stems of ~${stemBudgetCut.deleteTracks.toLocaleString('en-GB')} tracks, lowest stem priority first. Re-separating them later takes hours of analysis.`
+          : ''}
+        confirmLabel="save and delete"
+        danger
+        onConfirm={saveStems}
+      />
+      <V3AlertDialog
         open={confirmRestart}
         onOpenChange={setConfirmRestart}
         title="Restart mixer"
         description="Restart the mixer to apply pending settings? The broadcast will drop for roughly 3–5 seconds."
         confirmLabel="restart mixer"
         danger
+        slideToConfirm
         onConfirm={restartMixer}
       />
       <V3AlertDialog
@@ -2058,6 +2062,7 @@ export default function SettingsPanel() {
         description="Take the station off air? The Icecast mount disconnects. Every current listener is dropped and new listeners get nothing until you start the stream again."
         confirmLabel="stop stream"
         danger
+        slideToConfirm
         onConfirm={stopStream}
       />
     </div>

@@ -5,55 +5,45 @@ import { isIOSDevice } from '@/lib/platform';
 import { useStationOrigin } from '@/lib/stationOrigin';
 import { withStreamAuth } from '@/lib/stationAuth';
 import { loadVolumePref, saveVolumePref } from '@/lib/volume';
-import { playErrorClass, radioDiagnostic } from '@/lib/radioDiagnostics';
-import { isCurrentPlayGeneration, mediaClockAdvancedForAttempt, mediaEventBelongsToAttempt } from '@/lib/mediaAttemptEvidence';
-
-// Reconnect backoff for the watchdog's error path: quick first retry, doubling to a minute.
-const RECONNECT_BASE_MS = 500;
-const RECONNECT_MAX_MS = 60_000;
+import { createPausedMediaUrl } from '@/lib/pausedMedia';
+import { useStationClient } from '@/lib/stationClient';
+import { SKIP_CUSHION_SECONDS } from '@/lib/idleSkip';
+import { skipIdleSilence } from '@/lib/idleSkipPlayback';
+import { HAVE_FUTURE_DATA, WATCHDOG_MS, watchdogCall } from '@/lib/streamWatchdog';
+import { NO_BACKOFF, connectionClosed, connectionStarted, reachedPlaying } from '@/lib/reconnectBackoff';
 
 // Idle cutoff (#343). A forgotten tab counts as a listener and holds the DJ's
 // pause-when-empty gate open, so tune out after this long with no pointer/key/focus activity.
 const IDLE_TUNE_OUT_MS = 8 * 60 * 60 * 1000;
 const IDLE_CHECK_INTERVAL_MS = 60_000;
 
-// HTMLMediaElement.HAVE_FUTURE_DATA, read as a constant so the checks below work on a detached element.
-const HAVE_FUTURE_DATA = 3;
-
-// Ground truth for "the listener is hearing sound": `stalled` says nothing about
-// it, and a wedged element fails this check even though `paused` is false.
-function advancingSince(el: HTMLAudioElement, since: number): boolean {
-  return !el.paused && el.readyState >= HAVE_FUTURE_DATA && el.currentTime > since;
+function freshStreamUrl(streamUrl: string, generation: number): string {
+  const url = new URL(streamUrl, document.baseURI);
+  url.searchParams.set('t', `${Date.now()}-${generation}`);
+  return withStreamAuth(url.href);
 }
 
 export type PlayerStatus = 'idle' | 'connecting' | 'playing';
 
 export interface Player {
   audioRef: RefObject<HTMLAudioElement | null>;
-  audioElement: HTMLAudioElement | null;
-  mediaSourceRevision: number;
   /** Ref callback the consumer MUST put on its <audio> element instead of audioRef:
    *  it keeps audioRef on the live node AND tells the hook when that node is replaced
    *  so the media listeners re-attach (#1232). Stable identity. */
   attachAudio: (el: HTMLAudioElement | null) => void;
   tunedIn: boolean;
+  playbackState: MediaSessionPlaybackState;
   status: PlayerStatus;
-  /** Source-correlated status for the startup console; does not drive playback. */
-  attemptMediaStatus: PlayerStatus | 'error';
   volume: number;
   setVolume: Dispatch<SetStateAction<number>>;
   tune: () => void;
+  play: () => void;
+  pause: () => void;
   stop: () => void;
   toggleMute: () => void;
   muted: boolean;
   // True when the idle cutoff, not the listener, tore playback down. Cleared on the next tune().
   idleStopped: boolean;
-  attemptId: number;
-  attemptStartedAt: number | null;
-  attemptStartedIdle: boolean;
-  clockAdvanced: boolean;
-  mediaWaiting: boolean;
-  playFailure: string | null;
 }
 
 export interface UsePlayerOptions {
@@ -61,55 +51,92 @@ export interface UsePlayerOptions {
   /** Whether the station is configured to serve `/stream.opus` (the setting, not a
    *  live mount probe). null/undefined = not known yet; the upgrade waits. */
   opusEnabled?: boolean | null;
-  /** Last reported station idle-gate state, captured only at intentional Tune In. */
-  streamIdle?: boolean;
+  /** The station's advertised stream.bufferSeconds (useStationFeed.bufferMs).
+   *  0/undefined = not known yet, and nothing is skipped. */
+  bufferSeconds?: number;
+  /** Told how many ms of that buffer the current connection skipped (#2072),
+   *  and 0 whenever a connection starts or ends. useStationFeed takes it as
+   *  `leadTrimMs`, so listener surfaces track this listener's real offset. */
+  onLeadTrim?: (ms: number) => void;
 }
 
 // Owns the <audio> element + tune-in state. The consumer renders the <audio> tag, so skins can tap it.
-export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = false }: UsePlayerOptions = {}): Player {
+export function usePlayer({ initialVolume = 1, opusEnabled = null, bufferSeconds = 0, onLeadTrim }: UsePlayerOptions = {}): Player {
   const { streams } = useStationOrigin();
+  const client = useStationClient();
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const gen = useRef(0);
+  const tunedInRef = useRef(false);
+  const pausedMediaUrl = useRef<string | null>(null);
+  const watchdogTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [playbackState, setPlaybackState] = useState<MediaSessionPlaybackState>('none');
+  const [status, setStatus] = useState<PlayerStatus>('idle');
+  const tunedIn = playbackState === 'playing';
+
+  const clearWatchdog = useCallback(() => {
+    if (watchdogTimer.current !== null) clearTimeout(watchdogTimer.current);
+    watchdogTimer.current = null;
+  }, []);
+  const releasePausedMedia = useCallback(() => {
+    if (pausedMediaUrl.current) URL.revokeObjectURL(pausedMediaUrl.current);
+    pausedMediaUrl.current = null;
+  }, []);
+  const unloadAudio = useCallback((el: HTMLAudioElement) => {
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+    releasePausedMedia();
+  }, [releasePausedMedia]);
+  // The skip over a woken station's stale idle silence (#2072): one run per
+  // connection, cancelled when the connection ends. The latest buffer, client
+  // and trim callback are read through refs, so play() and the watchdog's
+  // reconnect always see them.
+  const idleSkipCancel = useRef<(() => void) | null>(null);
+  const bufferSecondsRef = useRef(bufferSeconds);
+  const clientRef = useRef(client);
+  const onLeadTrimRef = useRef(onLeadTrim);
+  useEffect(() => { bufferSecondsRef.current = bufferSeconds; }, [bufferSeconds]);
+  useEffect(() => { clientRef.current = client; }, [client]);
+  useEffect(() => { onLeadTrimRef.current = onLeadTrim; }, [onLeadTrim]);
+  // Back to 1x and to the advertised offset.
+  const endIdleSkip = useCallback(() => {
+    idleSkipCancel.current?.();
+    idleSkipCancel.current = null;
+    onLeadTrimRef.current?.(0);
+  }, []);
   // audioRef.current mirrored into state so the listener effect can depend on it:
   // refs don't notify on attach, so a swapped element has to announce itself.
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
-  const [mediaSourceRevision, setMediaSourceRevision] = useState(0);
   const attachAudio = useCallback((el: HTMLAudioElement | null) => {
+    if (audioRef.current === el) return;
+    // Ref detachment covers unmount and the private-player gate. Disconnect the
+    // old node immediately; no pending play promise may keep it on the mount.
+    if (audioRef.current) {
+      ++gen.current;
+      tunedInRef.current = false;
+      clearWatchdog();
+      endIdleSkip();
+      unloadAudio(audioRef.current);
+      setPlaybackState('none');
+      setStatus('idle');
+    }
     audioRef.current = el;
     setAudioEl(el);
-  }, []);
+  }, [clearWatchdog, endIdleSkip, unloadAudio]);
   // SSR + first render use the MP3 URL so markup agrees; the effect below upgrades to Opus.
   const [streamUrl, setStreamUrl] = useState<string>(streams.mp3);
-  const [tunedIn, setTunedIn] = useState(false);
-  // 'connecting' covers the gap between the tune-in gesture and the first audible frames.
-  const [status, setStatus] = useState<PlayerStatus>('idle');
-  const [attemptMediaStatus, setAttemptMediaStatus] = useState<PlayerStatus | 'error'>('idle');
   const [volume, setVolume] = useState(initialVolume);
   const [idleStopped, setIdleStopped] = useState(false);
-  const [attemptId, setAttemptId] = useState(0);
-  const [attemptStartedAt, setAttemptStartedAt] = useState<number | null>(null);
-  const [attemptStartedIdle, setAttemptStartedIdle] = useState(false);
-  const [clockAdvanced, setClockAdvanced] = useState(false);
-  const [mediaWaiting, setMediaWaiting] = useState(false);
-  const [playFailure, setPlayFailure] = useState<string | null>(null);
   const preMuteVolume = useRef(initialVolume || 1);
 
-  // play() resolves async and pausing before it settles rejects with AbortError. The latest
-  // promise plus a generation counter let rapid tune/stop toggles settle on the last action.
-  const playPromise = useRef<Promise<void> | null>(null);
-  const gen = useRef(0);
-
   // Refs mirror the latest state the stall watchdog reads, so its listeners register once.
-  const tunedInRef = useRef(tunedIn);
   const streamUrlRef = useRef(streamUrl);
   const streamsRef = useRef(streams);
   const volumeRef = useRef(volume);
-  const streamIdleRef = useRef(streamIdle);
-  streamIdleRef.current = streamIdle;
-  const watchdogTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Media clock at arm time — the baseline the fire compares against.
   const watchdogArmedAt = useRef(0);
-  // Consecutive failed reconnects since the last 'playing'; drives the backoff.
-  const retryCount = useRef(0);
+  // The reconnect delay for a stream that closed or errored (lib/reconnectBackoff.ts).
+  const backoff = useRef(NO_BACKOFF);
   // Last listener activity, read by the idle sweep. Seeded by the sweep effect at mount
   // (render must stay pure) so a fresh tab gets the full idle window.
   const lastActivityAt = useRef(0);
@@ -117,15 +144,26 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
   const stopRef = useRef<() => void>(() => {});
   // Set if the optional Opus mount fails to load; pins to MP3 so the watchdog stops retrying.
   const opusFailedRef = useRef(false);
-  const attemptRef = useRef(0);
-  const clockStartRef = useRef(0);
-  const clockReportedRef = useRef(false);
-  const expectedMediaSourceRef = useRef<string | null>(null);
-  const previousMediaElementRef = useRef<HTMLAudioElement | null>(null);
-  useEffect(() => { tunedInRef.current = tunedIn; }, [tunedIn]);
   useEffect(() => { streamUrlRef.current = streamUrl; }, [streamUrl]);
   useEffect(() => { streamsRef.current = streams; }, [streams]);
   useEffect(() => { volumeRef.current = volume; }, [volume]);
+
+  // Call right after setting a fresh src. Only the MP3 mount is sized: it is
+  // CBR, so its burst is bufferSeconds long. Opus is CBR too since #2138, but on
+  // an older broadcast image it is VBR, and idle silence costs it so few bytes
+  // that its burst reaches back past the pause into the music before it
+  // (measured). The player can't tell which it is tuned to, so an Opus listener
+  // plays it out as before.
+  const startIdleSkip = useCallback((el: HTMLAudioElement) => {
+    endIdleSkip();
+    const buffer = bufferSecondsRef.current;
+    if (streamUrlRef.current !== streamsRef.current.mp3 || !(buffer > SKIP_CUSHION_SECONDS)) return;
+    idleSkipCancel.current = skipIdleSilence(el, {
+      bufferSeconds: buffer,
+      readState: signal => clientRef.current.state({ signal }),
+      onTrim: ms => onLeadTrimRef.current?.(ms),
+    });
+  }, [endIdleSkip]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = volume;
@@ -151,14 +189,10 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
     return () => clearTimeout(id);
   }, [volume]);
 
-  // Four gates guard the Opus upgrade; MP3 is the universal floor. Require
-  // canPlayType 'probably', skip the iOS family and skip Firefox by UA (both
-  // choke on Icecast's chained Ogg at a crossfade, #212), and require the
-  // station's own `opusEnabled` to be explicitly true (null = not polled yet).
-  // That is the SETTING and the mixer reads it at startup, so a saved-but-not-
-  // restarted station can still 404 -- hence the onError self-heal below. No
-  // live retarget: setStreamUrl reaches the element only on the next
-  // tune()/reconnect() (#1232, #1234).
+  // Upgrade only when Opus is enabled and canPlayType returns probably. Exclude iOS and Firefox
+  // because chained Ogg fails at crossfades (#212). The setting needs a mixer restart, so errors
+  // fall back to MP3. Apply upgrades on the next tune/reconnect, never to playing audio (#1232,
+  // #1234).
   useEffect(() => {
     if (opusEnabled !== true) return;
     if (!streams.opus || opusFailedRef.current) return;
@@ -176,137 +210,91 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
 
   // Drive `status` from the <audio> element's own events and reconnect when it
   // wedges. 'playing' clears the watchdog; 'waiting'/'stalled' arm a 5s timer
-  // that re-sets src if the media clock hasn't moved; 'error' and 'ended'
-  // reconnect with backoff. A live Icecast mount can report a network reset as
-  // 'ended' without an 'error', so that event is part of the recovery path too.
+  // that re-sets src once the media clock stops moving (lib/streamWatchdog.ts);
+  // 'error' and 'ended' reconnect with backoff. Re-runs when the element is
+  // replaced (attachAudio).
   useEffect(() => {
     const el = audioEl;
     if (!el) return;
-    const previousElement = previousMediaElementRef.current;
-    previousMediaElementRef.current = el;
-    if (previousElement && previousElement !== el && tunedInRef.current) {
-      // A remounted audio node has not proven progress for the current source.
-      // Clear only the UI evidence; the playback/reconnect owner is unchanged.
-      setClockAdvanced(false);
-      setMediaWaiting(false);
-      setAttemptMediaStatus('connecting');
-    }
 
-    const clearWatchdog = () => {
-      if (watchdogTimer.current !== null) {
-        clearTimeout(watchdogTimer.current);
-        watchdogTimer.current = null;
-      }
-    };
+    const isLive = () => tunedInRef.current && audioRef.current === el;
 
-    const reconnect = () => {
+    const reconnect = (rewatch: boolean) => {
       clearWatchdog();
-      if (!tunedInRef.current || !audioRef.current) return;
-      const audio = audioRef.current;
+      if (!isLive()) return;
+      const audio = el;
+      const call = watchdogCall(audio, watchdogArmedAt.current, rewatch);
+      if (call === 'stand-down') return;
       // The media clock moved while the watchdog was pending, so the listener is hearing
-      // audio. Re-setting src would cut sound for nothing; reconcile the UI instead (#1232).
-      if (advancingSince(audio, watchdogArmedAt.current)) {
-        retryCount.current = 0;
+      // audio. Re-setting src would cut sound for nothing; reconcile the UI instead (#1232),
+      // and look again, since the bytes behind that clock may already be gone. The backoff
+      // needs no word here: a later close judges this connection by its time since `playing`.
+      if (call === 'keep-watching') {
         setStatus('playing');
+        armWatchdog(WATCHDOG_MS, true);
         return;
       }
       const myGen = ++gen.current;
-      audio.src = withStreamAuth(`${streamUrlRef.current}?t=${Date.now()}`);
-      setMediaSourceRevision(revision => revision + 1);
-      expectedMediaSourceRef.current = audio.src;
-      clockStartRef.current = 0;
-      clockReportedRef.current = false;
-      setClockAdvanced(false);
-      setMediaWaiting(false);
-      setAttemptMediaStatus('connecting');
+      backoff.current = connectionStarted(backoff.current);
+      audio.src = freshStreamUrl(streamUrlRef.current, myGen);
+      startIdleSkip(audio);
       audio.volume = volumeRef.current;
       setStatus('connecting');
       const p = audio.play();
-      playPromise.current = p;
       Promise.resolve(p).catch((err: unknown) => {
         const name = err && typeof err === 'object' && 'name' in err ? (err as { name?: string }).name : undefined;
-        if (isCurrentPlayGeneration(myGen, gen.current) && name !== 'AbortError') {
+        if (gen.current === myGen && name !== 'AbortError') {
+          if (name === 'NotAllowedError') stopRef.current();
           console.error('Reconnect failed:', err);
         }
       });
     };
 
-    const armWatchdog = (delay: number) => {
-      if (!tunedInRef.current) return;
+    const armWatchdog = (delay: number, rewatch = false) => {
+      if (!isLive()) return;
       clearWatchdog();
       // Sample the media clock so the fire can tell a dead stream from late bytes.
       watchdogArmedAt.current = audioRef.current?.currentTime ?? 0;
-      watchdogTimer.current = setTimeout(reconnect, delay);
+      watchdogTimer.current = setTimeout(() => reconnect(rewatch), delay);
+    };
+    const reconnectWithBackoff = () => {
+      const { delayMs, next } = connectionClosed(backoff.current, Date.now());
+      backoff.current = next;
+      armWatchdog(delayMs);
     };
 
     const onPlaying = () => {
-      const belongs = mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc);
-      if (belongs) radioDiagnostic(attemptRef.current, 'playing-event');
+      if (!isLive() || el.paused) return;
       clearWatchdog();
-      retryCount.current = 0;
-      if (belongs) {
-        setMediaWaiting(false);
-        setAttemptMediaStatus('playing');
-      }
+      backoff.current = reachedPlaying(backoff.current, Date.now());
       setStatus('playing');
     };
     // 'waiting' is a PLAYBACK event: the element ran out of decoded audio and has gone silent.
     const onWaiting = () => {
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-        radioDiagnostic(attemptRef.current, 'waiting');
-        setMediaWaiting(true);
-        setAttemptMediaStatus('connecting');
-      }
+      if (!isLive()) return;
       setStatus(s => (s === 'playing' ? 'connecting' : s));
-      armWatchdog(5000);
+      armWatchdog(WATCHDOG_MS);
     };
     // 'stalled' is a NETWORK event (no bytes for ~3s) and fires routinely on a
     // live mount while playback continues from buffer, so no second 'playing' is
     // coming. Arm the watchdog only (#1232).
     const onStalled = () => {
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-      radioDiagnostic(attemptRef.current, 'stalled');
-      setMediaWaiting(true);
-      }
-      armWatchdog(5000);
-    };
-    const onLoadStart = () => {
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-        radioDiagnostic(attemptRef.current, 'loadstart');
-      }
-    };
-    const onCanPlay = () => {
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-        radioDiagnostic(attemptRef.current, 'canplay');
-        setMediaWaiting(false);
-      }
+      armWatchdog(WATCHDOG_MS);
     };
     // timeupdate fires only while the clock actually moves, so it reconciles a status left
     // on 'connecting' by event sequences the handlers above don't model.
     const onTimeUpdate = () => {
-      if (el.paused || el.readyState < HAVE_FUTURE_DATA) return;
-      const advanced = mediaClockAdvancedForAttempt({
-        expectedSource: expectedMediaSourceRef.current,
-        eventSource: el.currentSrc,
-        currentTime: el.currentTime,
-        baseline: clockStartRef.current,
-      });
-      if (advanced) setMediaWaiting(false);
-      if (!clockReportedRef.current && advanced) {
-        clockReportedRef.current = true;
-        setClockAdvanced(true);
-        setAttemptMediaStatus('playing');
-        radioDiagnostic(attemptRef.current, 'clock-advanced', { mediaTime: Number(el.currentTime.toFixed(3)) });
-      }
+      if (!isLive() || el.paused || el.readyState < HAVE_FUTURE_DATA) return;
       setStatus(s => (s === 'connecting' ? 'playing' : s));
     };
     const onError = () => {
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-        radioDiagnostic(attemptRef.current, 'media-error', { mediaErrorCode: el.error?.code ?? null });
-        setMediaWaiting(false);
-        setAttemptMediaStatus('error');
+      if (!el.error || audioRef.current !== el) return;
+      if (!isLive()) {
+        // If local decoding fails, release the workaround and stay disconnected.
+        if (pausedMediaUrl.current) unloadAudio(el);
+        return;
       }
-      setStatus('idle');
+      setStatus('connecting');
       // A failing Opus mount (commonly a 404 when Opus is off server-side) falls back
       // permanently to MP3 rather than reconnecting to the dead URL on every retry.
       const { mp3, opus } = streamsRef.current;
@@ -315,47 +303,32 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
         streamUrlRef.current = mp3;
         setStreamUrl(mp3);
       }
-      const delay = Math.min(RECONNECT_BASE_MS * 2 ** retryCount.current, RECONNECT_MAX_MS);
-      retryCount.current += 1;
-      armWatchdog(delay);
+      reconnectWithBackoff();
     };
+    // A live mount has no end, so 'ended' means the server closed the connection and the
+    // buffer has played out: Icecast's killclient, a source restart, or on Firefox an RST
+    // whose 'error' came while the buffer was still audible. Nothing fires after it.
     const onEnded = () => {
-      if (!tunedInRef.current) return;
-      if (mediaEventBelongsToAttempt(expectedMediaSourceRef.current, el.currentSrc)) {
-        setAttemptMediaStatus('connecting');
-        setMediaWaiting(false);
-      }
+      if (!isLive()) return;
       setStatus('connecting');
-      const delay = Math.min(RECONNECT_BASE_MS * 2 ** retryCount.current, RECONNECT_MAX_MS);
-      retryCount.current += 1;
-      armWatchdog(delay);
+      reconnectWithBackoff();
     };
     el.addEventListener('playing', onPlaying);
-    el.addEventListener('loadstart', onLoadStart);
     el.addEventListener('waiting', onWaiting);
     el.addEventListener('stalled', onStalled);
-    el.addEventListener('canplay', onCanPlay);
     el.addEventListener('timeupdate', onTimeUpdate);
     el.addEventListener('error', onError);
     el.addEventListener('ended', onEnded);
     return () => {
       clearWatchdog();
       el.removeEventListener('playing', onPlaying);
-      el.removeEventListener('loadstart', onLoadStart);
       el.removeEventListener('waiting', onWaiting);
       el.removeEventListener('stalled', onStalled);
-      el.removeEventListener('canplay', onCanPlay);
       el.removeEventListener('timeupdate', onTimeUpdate);
       el.removeEventListener('error', onError);
       el.removeEventListener('ended', onEnded);
     };
-  }, [audioEl]);
-
-  useEffect(() => {
-    if (tunedIn && attemptRef.current > 0) {
-      radioDiagnostic(attemptRef.current, 'ui-feedback', { tunedIn, status });
-    }
-  }, [tunedIn, status]);
+  }, [audioEl, clearWatchdog, startIdleSkip, unloadAudio]);
 
   // Idle cutoff (#343): a tab with no activity for IDLE_TUNE_OUT_MS is tuned out
   // so it doesn't sit on the mount as a phantom listener. Sweeps once a minute.
@@ -382,79 +355,82 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
     };
   }, []);
 
-  // Tear down playback. Also called by PlayerApp when the station goes off air.
+  // Full teardown for OS Stop, the idle cutoff and element removal.
   const stop = () => {
-    if (!audioRef.current) return;
-    const el = audioRef.current;
-    const myGen = ++gen.current;
-    if (watchdogTimer.current !== null) {
-      clearTimeout(watchdogTimer.current);
-      watchdogTimer.current = null;
-    }
-    setTunedIn(false);
+    ++gen.current;
+    tunedInRef.current = false;
+    clearWatchdog();
+    endIdleSkip();
+    setPlaybackState('none');
     setStatus('idle');
-    setAttemptMediaStatus('idle');
-    setMediaWaiting(false);
-    setPlayFailure(null);
-    expectedMediaSourceRef.current = null;
-    setAttemptStartedIdle(false);
-    // Let any in-flight play() settle before pausing, then bail if a later tune() superseded this.
-    Promise.resolve(playPromise.current)
-      .catch(() => {})
-      .then(() => {
-        if (gen.current !== myGen) return;
-        el.pause();
-        el.src = '';
-      });
+    if (audioRef.current) unloadAudio(audioRef.current);
+    else releasePausedMedia();
   };
   stopRef.current = stop;
 
-  const tune = () => {
-    if (!audioRef.current) return;
-    if (tunedIn) {
-      stop();
-      return;
-    }
+  const pause = () => {
+    if (!tunedInRef.current) return;
+    ++gen.current;
+    tunedInRef.current = false;
+    clearWatchdog();
+    endIdleSkip();
+    setPlaybackState('paused');
+    setStatus('idle');
     const el = audioRef.current;
+    if (!el) return;
+    // Never wait for play(): a connecting stream may leave that promise pending.
+    // Swapping source cancels it and closes the live connection, even mid-tune.
+    el.pause();
+    const localUrl = createPausedMediaUrl(el);
+    if (localUrl) {
+      pausedMediaUrl.current = localUrl;
+      el.src = localUrl;
+      el.load();
+      // Deliberately no play(), autoplay or loop on the silent clip.
+    } else {
+      unloadAudio(el);
+    }
+  };
+
+  const play = () => {
+    if (!audioRef.current) return;
+    const el = audioRef.current;
+    // A system interruption can pause the native element without delivering our
+    // OS pause command. Play must rejoin live in that case too.
+    if (tunedInRef.current && !el.paused) return;
     const myGen = ++gen.current;
-    const attempt = ++attemptRef.current;
-    const startedAt = performance.now();
-    setAttemptId(attempt);
-    setAttemptStartedAt(startedAt);
-    setAttemptStartedIdle(streamIdleRef.current);
-    setClockAdvanced(false);
-    setMediaWaiting(false);
-    setAttemptMediaStatus('connecting');
-    setPlayFailure(null);
-    clockReportedRef.current = false;
-    radioDiagnostic(attempt, 'tune-gesture');
     // A fresh tune-in is listener activity: restart the idle window, clear the idle prompt, reset backoff.
     lastActivityAt.current = Date.now();
     setIdleStopped(false);
-    retryCount.current = 0;
-    el.src = withStreamAuth(`${streamUrl}?t=${Date.now()}`);
-    setMediaSourceRevision(revision => revision + 1);
-    expectedMediaSourceRef.current = el.src;
-    // A newly assigned live stream has a new media timeline beginning at zero.
-    clockStartRef.current = 0;
+    backoff.current = NO_BACKOFF;
+    clearWatchdog();
+    el.src = freshStreamUrl(streamUrlRef.current, myGen);
+    el.load();
+    startIdleSkip(el);
+    releasePausedMedia();
     el.volume = volume;
-    setTunedIn(true);
+    // Commands and event handlers read this synchronously, including repeated
+    // media-session presses before React has committed the next render.
+    tunedInRef.current = true;
+    setPlaybackState('playing');
     setStatus('connecting');
-    radioDiagnostic(attempt, 'media-play-called');
     const p = el.play();
-    playPromise.current = p;
-    Promise.resolve(p).then(() => {
-      if (isCurrentPlayGeneration(myGen, gen.current)) radioDiagnostic(attempt, 'play-resolved');
-    }).catch((err: unknown) => {
+    Promise.resolve(p).catch((err: unknown) => {
       // AbortError just means a later stop() interrupted this play — benign.
       const name = err && typeof err === 'object' && 'name' in err ? (err as { name?: string }).name : undefined;
-      if (isCurrentPlayGeneration(myGen, gen.current) && name !== 'AbortError') {
-        const errorClass = playErrorClass(err);
-        setPlayFailure(errorClass);
-        radioDiagnostic(attempt, 'play-rejected', { errorClass });
+      if (gen.current === myGen && name !== 'AbortError') {
+        // Decoder/network errors belong to onError's retry/Opus fallback path.
+        // A gesture refusal cannot recover unattended, so release the stream.
+        if (name === 'NotAllowedError') stop();
         console.error('Play failed:', err);
       }
     });
+  };
+
+  // Skin buttons and keyboard shortcuts toggle; OS commands never toggle.
+  const tune = () => {
+    if (tunedInRef.current) pause();
+    else play();
   };
 
   // Mute is volume 0; toggling restores the last non-zero level.
@@ -467,5 +443,5 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, streamIdle = 
     }
   };
 
-  return { audioRef, audioElement: audioEl, mediaSourceRevision, attachAudio, tunedIn, status, attemptMediaStatus, volume, setVolume, tune, stop, toggleMute, muted: volume === 0, idleStopped, attemptId, attemptStartedAt, attemptStartedIdle, clockAdvanced, mediaWaiting, playFailure };
+  return { audioRef, attachAudio, tunedIn, playbackState, status, volume, setVolume, tune, play, pause, stop, toggleMute, muted: volume === 0, idleStopped };
 }

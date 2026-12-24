@@ -1,16 +1,28 @@
 'use client';
 
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { Sparkles, Activity, Play, Square, Terminal, Loader2, Moon, RefreshCw } from 'lucide-react';
+import { Activity, AudioWaveform, Play, Square, Terminal, Moon, RefreshCw, Maximize2, Minimize2, Download } from 'lucide-react';
 import { useDynamicStyle } from '../../hooks/useDynamicStyle';
 import { relTime } from '../../lib/format';
 import { Btn, Eyebrow } from './ui';
 import { Input } from '../ui/input';
 import { cn } from '../../lib/cn';
 import LibraryTaggingModal from './LibraryTaggingModal';
-import SceneVocabSection from './library/SceneVocabSection';
+import RunHoldsBanner from './library/RunHoldsBanner';
+import { useTaggerRunLog } from './library/useTaggerRunLog';
+import { BeatGridLibraryJob, BeatGridRow } from './library/BeatGridControls';
+import { LibraryCounts, type LibraryOverview } from './library/LibraryCounts';
+import { StatusLink, StatusRow } from './library/StatusRow';
+import { JobBoard } from './library/JobBoard';
+
+type ModalIntent = 'reembed' | 'redo' | 'beat-grids' | 'maintenance' | 'reset' | null;
+import type { Tab } from './library/types';
+import { notify } from '../../lib/notify';
 
 export interface Coverage {
+  // The counts line (controller music/library-overview.ts); null until the first
+  // background count lands, absent on an older controller.
+  overview?: LibraryOverview | null;
   tagged: number;
   semanticProcessed?: number;
   semanticLabels?: number;
@@ -52,6 +64,13 @@ export interface Coverage {
   currentTextFormat?: number | null;
   embeddedVectors?: number | null;
   labelOnlyVectors?: number | null;
+  // Vectors whose Sound: line still carries mood words a vocabulary or calibration
+  // change moved, how many of those are already queued, and every queued vector
+  // (#2313). Counted at the last library count or mark; null/absent until then.
+  forgottenSoundVectors?: number | null;
+  forgottenSoundQueued?: number | null;
+  dirtyVectors?: number | null;
+  vectorsCountedAt?: string | null;
   // Why a capability is false when the model is INSTALLED and its load failed.
   // null/absent otherwise, including a lean image. Paired with the 'load-failed' status.
   audioAnalysisError?: string | null;
@@ -117,7 +136,7 @@ export interface TaggerEvent {
 
 // Outcome of the last finished run. 'stopped' (Stop button / restart kill) shows nothing.
 export interface TaggerLastRun {
-  mode: 'tag' | 'analyze' | 'reconcile';
+  mode: 'tag' | 'analyze' | 'reconcile' | 'years';
   outcome: 'ok' | 'failed' | 'stopped';
   exitCode: number | null;
   signal: string | null;
@@ -133,9 +152,19 @@ export interface TaggerState {
 // Raw console lines interleaved with structured events, chronological. Capped at 100 server-side.
   lastLog?: (string | TaggerEvent)[];
   // All three run through the same single-flight child slot.
-  mode?: 'tag' | 'analyze' | 'reconcile' | null;
+  mode?: 'tag' | 'analyze' | 'reconcile' | 'years' | null;
   progress?: TaggerProgress | null;
   lastRun?: TaggerLastRun | null;
+  // The current (or last) run's full log id; null before this controller's first run.
+  runLogId?: string | null;
+  // What the current (or last) run held back for the operator.
+  holds?: string[];
+  // Library rows the last walk kept but did not see, out of picks (controller music/held-rows.ts).
+  heldRows?: number;
+  /** A music-source switch whose carry-across walk has not finished. */
+  switchPending?: boolean;
+  /** The re-link waits for the new source to finish scanning, then runs again. */
+  switchAwaitingScan?: boolean;
 }
 
 // Rides along on /settings, so it needs no extra request on any tab.
@@ -158,6 +187,8 @@ export type RescanOpts = {
   reEnrich?: boolean;
   reAnalyze?: boolean;
   upgrade?: boolean;
+  // With upgrade: re-decide only rows tagged before they were measured (--upgrade-blind).
+  upgradeBlind?: boolean;
   // false → --no-vocal (redo bpm/key + sounds-like, keep existing vocal ranges).
   vocal?: boolean;
   // After rebuilding vectors, forward-tag the untagged remainder in the same run. Only honoured when reseed is the sole pass.
@@ -172,6 +203,9 @@ export type TagSteps = {
   analyze: boolean;
   // Only honoured when analyze is on and vocal is enabled in settings.
   vocal: boolean;
+  // Only honoured when enrich is on and Tags from Discogs is on in settings:
+  // look up every track still without a Discogs answer (--discogs-backfill).
+  discogsBackfill?: boolean;
 };
 
 export function num(n: number | null | undefined): string {
@@ -192,9 +226,19 @@ interface TaggingPanelProps {
   onRescan: (opts: RescanOpts) => void;
   // Walk Navidrome and prune library entries for tracks that no longer exist.
   onReconcile: () => void;
+  // Remove the rows a walk held back (RunHoldsBanner confirms first).
+  onConfirmPrune?: () => void;
+  pruning?: boolean;
   // Count the library — the only expensive read on this page, and the operator asks for it (#1570).
   onCountLibrary: () => void;
+  // Opens a Library tab from a counts tile (Browse, Blocked, History, Era).
+  onOpenTab?: (tab: Tab) => void;
+  // The music server's own web UI (Settings → Navidrome), for the Music server figure.
+  musicServerUrl?: string | null;
   countingLibrary: boolean;
+  // Queue the vectors built from moods a relabel-all moved for the next run (#2313).
+  onMarkStaleSound: () => void;
+  markingStaleSound: boolean;
   // Wipes ALL tagging data and starts fresh, behind a typed confirmation.
   onReset: () => void;
   // sounds-like (CLAP) controls — null until the first settings poll lands.
@@ -206,6 +250,13 @@ interface TaggingPanelProps {
   onVocalBackfill: () => void;
   // null until the first settings poll lands.
   vocalEnabled: boolean | null;
+  // Settings → Library → Enrichment → Tags from Discogs.
+  discogsTagsOn?: boolean;
+  // The whole-file lane (#2585): null hides the row (an older controller, or
+  // before the first settings poll); locked means ANALYZE_WHOLE_FILE decides.
+  wholeFileEnabled: boolean | null;
+  wholeFileLocked: boolean;
+  onToggleWholeFile: () => void;
   // Quiet-times gate (#1099): analysis pauses while listeners are tuned in.
   quietEnabled: boolean | null;
   quietMinutes: number | null;
@@ -257,6 +308,7 @@ const PIPELINE: TaggerProgress['phase'][] = [
 function stepsForMode(mode: TaggerState['mode']): TaggerProgress['phase'][] {
   if (mode === 'analyze') return ['analyze'];
   if (mode === 'reconcile') return ['walk'];
+  if (mode === 'years') return ['enrich'];
   return PIPELINE;
 }
 
@@ -310,11 +362,28 @@ function beautifyLog(raw: string): { text: string; cls: string } {
 
 export default function TaggingPanel(p: TaggingPanelProps) {
   const [modalOpen, setModalOpen] = useState(false);
-  const [modalIntent, setModalIntent] = useState<'reembed' | null>(null);
+  const [modalIntent, setModalIntent] = useState<ModalIntent>(null);
   // Keyed on the run's finishedAt so a NEW failure re-shows the banner.
   const [dismissedFailAt, setDismissedFailAt] = useState<string | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
-  const moodFillRef = useRef<HTMLSpanElement>(null);
+  // Follow the newest line only while the operator is at the bottom: scrolling
+  // up to read something must not be yanked away by the next poll.
+  const logStick = useRef(true);
+  const [logTall, setLogTall] = useState(false);
+  const [pickedLog, setPickedLog] = useState('');
+  const runLog = useTaggerRunLog(p.logOpen, p.tagger);
+  // Every line fetched for this run, keyed by its seq; before the first read
+  // (or with no run since the controller started) the snapshot's short tail
+  // stands in, keyed by position.
+  const ownLog = runLog.log && runLog.log.runId === p.tagger?.runLogId ? runLog.log : null;
+  const logRows: { key: number | string; line: string | TaggerEvent }[] = ownLog
+    ? ownLog.entries.map(e => ({ key: e.seq, line: e.line }))
+    : (p.tagger?.lastLog ?? []).map((line, i) => ({ key: `tail-${i}`, line }));
+  // Moves with every new line, including once the page holds its 5000 and
+  // the count has stopped growing.
+  const logEnd = logRows.length ? logRows[logRows.length - 1]!.key : null;
+  // A picked run that retention has since removed falls back to the newest.
+  const pickedLogId = runLog.files.some(f => f.id === pickedLog) ? pickedLog : runLog.files[0]?.id;
   const acousticFillRef = useRef<HTMLSpanElement>(null);
   const audioFillRef = useRef<HTMLSpanElement>(null);
   const vocalFillRef = useRef<HTMLSpanElement>(null);
@@ -323,15 +392,21 @@ export default function TaggingPanel(p: TaggingPanelProps) {
   const etaRef = useRef<{ phase: string; round: number | null; done: number; at: number } | null>(null);
 
   const tagged = p.coverage?.tagged ?? p.libStats?.total ?? null;
-  const semanticProcessed = p.coverage?.semanticProcessed ?? 0;
-  const semanticLabels = p.coverage?.semanticLabels ?? tagged ?? 0;
+  const semanticLabels = p.coverage?.semanticLabels ?? null;
   const total = p.coverage?.total ?? null;
   const analysed = p.coverage?.analysed ?? null;
   const audioEmbedded = p.coverage?.audioEmbedded ?? null;
   const vocalAnalyzed = p.coverage?.vocalAnalyzed ?? null;
-  const pct = total != null
-    ? Math.min(100, Math.floor((semanticLabels / total) * 100))
-    : null;
+  // Over what can air when the counts line has landed: the old ratio set a
+  // live tagged count, blocked rows included, against the server's count,
+  // which leaves them out, and had to cap at 100. Coyote's semantic labels are
+  // the station's mood coverage, so they lead when the controller reports them.
+  const overview = p.coverage?.overview ?? null;
+  const pct = semanticLabels != null
+    ? (total ? Math.min(100, Math.floor((semanticLabels / total) * 100)) : null)
+    : overview && overview.canAir > 0
+      ? Math.floor((overview.taggedCanAir / overview.canAir) * 100)
+      : (p.coverage?.percent ?? null);
   const apct = p.coverage?.analysedPercent ?? null;
   const audpct = p.coverage?.audioEmbeddedPercent ?? null;
   const vpct = p.coverage?.vocalAnalyzedPercent ?? null;
@@ -354,7 +429,11 @@ export default function TaggingPanel(p: TaggingPanelProps) {
   const vocalOn = (vocalAnalyzed ?? 0) > 0;
   // On a virgin library the per-dimension Backfill buttons stay hidden.
   const anyWorkDone = (tagged ?? 0) > 0 || (analysed ?? 0) > 0 || audioOn || vocalOn;
-  const remaining = total != null ? Math.max(0, total - semanticLabels) : null;
+  const remaining = semanticLabels != null
+    ? (total != null ? Math.max(0, total - semanticLabels) : null)
+    : overview
+      ? Math.max(0, overview.canAir - overview.taggedCanAir)
+      : total != null && tagged != null ? Math.max(0, total - tagged) : null;
   const running = !!p.tagger?.running;
   const scanning = !!p.coverage?.scanning;
   // A first count still in flight: `total` is null but a number is coming.
@@ -458,6 +537,10 @@ export default function TaggingPanel(p: TaggingPanelProps) {
     labelOnlyShare != null &&
     labelOnlyShare < 1;
 
+  // Stale mood words (#2313): a soft advisory beside the format one, never a block.
+  const staleSound = p.coverage?.forgottenSoundVectors ?? 0;
+  const staleSoundUnqueued = Math.max(0, staleSound - (p.coverage?.forgottenSoundQueued ?? 0));
+
   // Comes from the tagger child, so it survives page reloads and runs started elsewhere.
   const progress = running ? (p.tagger?.progress ?? null) : null;
   const runPct = progress?.total
@@ -528,9 +611,10 @@ export default function TaggingPanel(p: TaggingPanelProps) {
   const showFailBanner =
     !running && lastRun?.outcome === 'failed' && lastRun.finishedAt !== dismissedFailAt;
   const failModeLabel =
-    lastRun?.mode === 'analyze' ? 'analysis' : lastRun?.mode === 'reconcile' ? 'reconcile' : 'tagging';
+    lastRun?.mode === 'analyze' ? 'analysis'
+      : lastRun?.mode === 'reconcile' ? 'reconcile'
+        : lastRun?.mode === 'years' ? 'original-year lookup' : 'tagging';
 
-  useDynamicStyle(moodFillRef, { width: pct != null ? `${Math.min(100, pct)}%` : '0%' });
   useDynamicStyle(acousticFillRef, {
     width: !analysisOff && apct != null ? `${Math.min(100, apct)}%` : '0%',
   });
@@ -543,18 +627,41 @@ export default function TaggingPanel(p: TaggingPanelProps) {
   useDynamicStyle(runFillRef, { width: runPct != null ? `${runPct}%` : null });
 
   useEffect(() => {
-    if (p.logOpen && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [p.logOpen, p.tagger?.lastLog?.length]);
+    if (p.logOpen && logRef.current && logStick.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [p.logOpen, logRows.length, logEnd, logTall]);
+  const downloadLog = (id: string) => {
+    runLog.download(id).catch((e: unknown) => notify.err(e instanceof Error ? e.message : String(e)));
+  };
 
-  const openModal = (intent: 'reembed' | null = null) => {
+  const openModal = (intent: ModalIntent = null) => {
     setModalIntent(intent);
     setModalOpen(true);
   };
 
+  const tagMeta = <>
+    {semanticLabels != null && <><span className="mono-num">{num(semanticLabels)}</span> tracks with semantic moods · </>}
+    <span className="mono-num">{moodCount}</span> moods in use · last tag {lastTag}
+    {countedAt && ` · counted ${relTime(countedAt)} ago`}
+  </>;
+
   return (
     <section className="card">
       <div className="border-b border-ink p-4 sm:p-6">
-        <Eyebrow className="text-vermilion">library · tagging</Eyebrow>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Eyebrow className="text-vermilion">library · tagging</Eyebrow>
+          <Btn
+            sm
+            onClick={p.onCountLibrary}
+            // Also gated on `running`: a tag run already walks the music server.
+            disabled={scanning || p.countingLibrary || running}
+            title={running
+              ? 'A tagging run is already walking the music server — it refreshes the count when it finishes.'
+              : 'Counts every track on your music server — one request per album, so it takes a while on a big library. Refreshes the Music server figure and the status list below.'}
+          >
+            <RefreshCw size={11} className={scanning ? 'animate-spin' : undefined} />{' '}
+            {countLabel}
+          </Btn>
+        </div>
         <h1 className="lib-hero-title">
           {pct != null ? (
             <>
@@ -566,94 +673,54 @@ export default function TaggingPanel(p: TaggingPanelProps) {
         </h1>
         <p className="lib-hero-sub">
           The DJ reads each track&rsquo;s <b>mood</b> and <b>energy</b> to pick the right song for
-          the moment. New tracks need tagging before they go on air.
+          the moment. An untagged track can still air, but the DJ picks it without knowing either.
         </p>
       </div>
 
       <div className="border-b border-ink">
         <div className="p-4 sm:p-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <span className="flex items-center gap-2 text-[11px] font-bold tracking-[0.16em] text-ink uppercase">
-              <Sparkles size={14} /> Semantic moods
-            </span>
-            <span className="mono-num text-[13px] font-bold">{pct != null ? `${pct}%` : '—'}</span>
-          </div>
-          <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
-                <span className="lib-cov-big mono-num">{num(semanticLabels)}</span>
-            <span className="text-[13px] text-muted">
-              / {total != null ? num(total) : scanning ? 'counting…' : '—'} tracks
-            </span>
-            <Btn
-              sm
-              onClick={p.onCountLibrary}
-              // Also gated on `running`: a tag run already walks Navidrome.
-              disabled={scanning || p.countingLibrary || running}
-              title={running
-                ? 'A tagging run is already walking Navidrome — it refreshes the total when it finishes.'
-                : 'Counts every track in Navidrome — one request per album, so it takes a while on a big library. Nothing else on this page needs it.'}
-            >
-              <RefreshCw size={11} className={scanning ? 'animate-spin' : undefined} />{' '}
-              {countLabel}
-            </Btn>
-          </div>
-          <div
-            className="lib-bar mt-3"
-            role="progressbar"
-              aria-label="Semantic mood tagging coverage"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            {...(pct != null ? { 'aria-valuenow': Math.min(100, pct) } : {})}
+          <LibraryCounts
+            overview={overview}
+            serverTotal={total}
+            countedAt={countedAt}
+            scanning={scanning}
+            onOpenTab={p.onOpenTab}
+            musicServerUrl={p.musicServerUrl}
           >
-            <span ref={moodFillRef} />
-          </div>
-          <div className="mt-2.5 text-[11px] text-muted">
             {remaining != null && remaining > 0 ? (
-              <>
-                <b className="mono-num text-ink">{num(remaining)}</b> tracks still need tags
-              </>
+              <StatusRow tone="todo"
+                title={<><span className="mono-num">{num(remaining)}</span> {remaining === 1 ? 'track still needs' : 'tracks still need'} tags</>}
+                action={!running && !embeddingStale
+                  ? <StatusLink onClick={() => openModal()} disabled={p.busy}>Start tagging →</StatusLink>
+                  : undefined}>
+                {tagMeta}
+              </StatusRow>
+            ) : remaining === 0 ? (
+              <StatusRow tone="ok" title="Every track is tagged">{tagMeta}</StatusRow>
             ) : (
-              remaining === 0
-                ? 'Every track is tagged'
-                : scanning
-                  ? 'Counting your library…'
-                  : 'Library not counted yet'
-            )}{' '}
-            · <span className="mono-num">{moodCount}</span> moods in use · last tag {lastTag}
-            {countedAt && ` · counted ${relTime(countedAt)} ago`}
-          </div>
-          {countError && (
-            <div className="mt-2 text-[11px] text-[var(--danger)]">
-              Couldn&rsquo;t count the library: {countError}
-              {countedAt ? ' — showing the previous count.' : ''}
-            </div>
-          )}
-          {embeddingStale && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-l-[3px] border-[var(--danger)] bg-[color-mix(in_oklab,var(--danger)_8%,transparent)] px-3 py-2 text-[11px] text-ink">
-              <span>
-                <b>Embedding model changed — tagging is blocked.</b> Your library is embedded with{' '}
-                <code>{p.coverage?.embeddedModel}</code>
+              <StatusRow tone="auto" title={scanning ? 'Counting your library…' : 'Library not counted yet'}>{tagMeta}</StatusRow>
+            )}
+            {countError && (
+              <StatusRow tone="blocked" title="Couldn’t count the library">
+                {countError}{countedAt ? ' — showing the previous count.' : ''}
+              </StatusRow>
+            )}
+            {embeddingStale && (
+              <StatusRow tone="blocked" title="Embedding model changed: tagging is blocked"
+                action={<StatusLink onClick={() => openModal('reembed')}>Rebuild similarity →</StatusLink>}>
+                Your library is embedded with <code>{p.coverage?.embeddedModel}</code>
                 {p.coverage?.embeddedDim ? ` (${p.coverage.embeddedDim}-d)` : ''}, but you&rsquo;ve
-                selected <code>{p.coverage?.currentEmbeddingModel}</code>. Re-embedding rebuilds{' '}
+                selected <code>{p.coverage?.currentEmbeddingModel}</code>. A rebuild re-embeds{' '}
                 {total != null ? (
                   <>all <b className="mono-num">{num(total)}</b> vectors</>
                 ) : (
                   'every vector'
                 )}{' '}
-                at the new model (not just tagged tracks) — your mood tags are kept.
-              </span>
-              <button
-                type="button"
-                className="font-bold text-vermilion underline-offset-2 hover:underline"
-                onClick={() => openModal('reembed')}
-              >
-                Re-embed now →
-              </button>
-            </div>
-          )}
-          {similarityThin && !embeddingStale && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-[color-mix(in_oklab,var(--accent)_30%,transparent)] bg-[var(--accent-soft)] px-3 py-2 text-[11px] text-ink">
-              <span>
-                <b>Similarity is running on labels, not music.</b>{' '}
+                at the new model (not just tagged tracks). Your mood tags are kept.
+              </StatusRow>
+            )}
+            {similarityThin && !embeddingStale && (
+              <StatusRow tone="todo" title="Similarity is running on labels, not music">
                 <b className="mono-num">{num(labelOnly ?? 0)}</b> of{' '}
                 <b className="mono-num">{num(embeddedVectors ?? 0)}</b> embedded tracks carry no
                 Last.fm tags, lyrics or measured sound, so all the index has to compare them on is
@@ -663,49 +730,45 @@ export default function TaggingPanel(p: TaggingPanelProps) {
                 {embeddingFormatStale && (
                   <>
                     {' '}
-                    Your vectors also predate the sound descriptors, so re-embed once the analysis
-                    has run to fold them in.
+                    Your vectors also predate the sound descriptors, so rebuild similarity once the
+                    analysis has run to fold them in.
                   </>
                 )}
-              </span>
-            </div>
-          )}
-          {embeddingFormatStale && !similarityThin && !embeddingStale && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-[color-mix(in_oklab,var(--accent)_30%,transparent)] bg-[var(--accent-soft)] px-3 py-2 text-[11px] text-ink">
-              <span>
-                <b>Your similarity vectors predate the sound descriptors.</b> Tracks now carry
-                measured sound (tempo, key, audio moods) that wasn&rsquo;t part of the text when
-                they were embedded, so similarity is still comparing the old label-heavy text.
-                Re-embed to fold the measured sound in.
-              </span>
-              <button
-                type="button"
-                className="font-bold text-vermilion underline-offset-2 hover:underline"
-                onClick={() => openModal('reembed')}
-              >
-                Re-embed now →
-              </button>
-            </div>
-          )}
-          {embeddingMissing && !embeddingStale && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-[color-mix(in_oklab,var(--accent)_30%,transparent)] bg-[var(--accent-soft)] px-3 py-2 text-[11px] text-ink">
-              <span>
-                <b>Embeddings missing.</b> Your embedding model may have changed. Re-embed to
-                restore similarity-based picks.
-              </span>
-              <button
-                type="button"
-                className="font-bold text-vermilion underline-offset-2 hover:underline"
-                onClick={() => openModal('reembed')}
-              >
-                Set up a re-embed →
-              </button>
-            </div>
-          )}
+              </StatusRow>
+            )}
+            {embeddingFormatStale && !similarityThin && !embeddingStale && (
+              <StatusRow tone="todo" title="Similarity doesn’t use the measured sound yet"
+                action={<StatusLink onClick={() => openModal('reembed')}>Rebuild similarity →</StatusLink>}>
+                Tempo, key and audio moods were measured after your tracks were embedded, so
+                similar-track picks still compare the old label-heavy text. One rebuild folds the
+                measured sound in.
+              </StatusRow>
+            )}
+            {staleSound > 0 && !embeddingStale && (
+              <StatusRow tone={staleSoundUnqueued > 0 ? 'todo' : 'auto'}
+                title={<><span className="mono-num">{num(staleSound)}</span> {staleSound === 1 ? 'track compares' : 'tracks compare'} on old audio moods</>}
+                action={staleSoundUnqueued > 0
+                  ? <StatusLink onClick={p.onMarkStaleSound} disabled={p.busy || p.markingStaleSound}>
+                      Queue {num(staleSoundUnqueued)} for re-embed →
+                    </StatusLink>
+                  : undefined}>
+                They were embedded before their audio moods last changed (an edit to the mood
+                vocabulary or calibration, or a library still under 200 tracks).{' '}
+                {staleSoundUnqueued > 0
+                  ? 'Queue them and the next tagging run, or an Analyse run that measures new tracks, re-embeds just those.'
+                  : 'They are queued for the next tagging run, or an Analyse run that measures new tracks.'}
+              </StatusRow>
+            )}
+            {embeddingMissing && !embeddingStale && (
+              <StatusRow tone="todo" title="Embeddings missing"
+                action={<StatusLink onClick={() => openModal('reembed')}>Rebuild similarity →</StatusLink>}>
+                Your embedding model may have changed. Rebuild to restore similarity-based picks.
+              </StatusRow>
+            )}
+          </LibraryCounts>
         </div>
       </div>
 
-      {/* Disclosure state is not persisted — a fresh load starts collapsed. */}
       <div className="border-b border-ink px-4 py-3.5 sm:px-6">
         <button
           type="button"
@@ -752,6 +815,8 @@ export default function TaggingPanel(p: TaggingPanelProps) {
             )}
           </span>
         </div>
+        <BeatGridRow openAdvanced={() => openModal('beat-grids')}
+          busy={p.busy || running} analysisOff={analysisOff} />
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t border-dashed border-separator-strong pt-3">
           <span className="caption flex items-center gap-2">
             <Activity size={13} /> Audio fingerprint · sounds-like
@@ -823,7 +888,6 @@ export default function TaggingPanel(p: TaggingPanelProps) {
             </span>
           )}
         </div>
-        {/* Collapsed to a single "off · Enable" line until opted in (#646). */}
         {(vocalOptedIn || !analysisOff) && (
           <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t border-dashed border-separator-strong pt-3">
             <span className="caption flex items-center gap-2">
@@ -917,7 +981,40 @@ export default function TaggingPanel(p: TaggingPanelProps) {
             )}
           </div>
         )}
-        {/* Quiet-times gate (#1099) — a pass-level control, engine-independent. */}
+        {p.wholeFileEnabled != null && (
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t border-dashed border-separator-strong pt-3">
+            <span className="caption flex items-center gap-2">
+              <AudioWaveform size={13} /> Whole-file analysis · waveforms &amp; exact edges
+            </span>
+            <span className="caption mono-num !tracking-[0.04em]">
+              {p.wholeFileEnabled ? 'on' : 'off'}
+              {p.wholeFileLocked ? ' · set by ANALYZE_WHOLE_FILE' : ''}
+            </span>
+            <span className="ml-auto">
+              <Btn
+                sm
+                onClick={p.onToggleWholeFile}
+                disabled={p.busy || p.wholeFileLocked}
+                title={
+                  p.wholeFileLocked
+                    ? 'ANALYZE_WHOLE_FILE in .env decides this. Remove it from .env and recreate the controller to use this switch.'
+                    : p.wholeFileEnabled
+                      ? 'Stop reading whole files on new analysis runs. Tracks already measured keep their figures.'
+                      : 'Read each track’s whole file on the next analysis run, for waveforms and exact edges.'
+                }
+              >
+                {p.wholeFileEnabled ? 'Disable' : 'Enable'}
+              </Btn>
+            </span>
+            <span className="caption basis-full !tracking-[0.04em] !normal-case">
+              {p.wholeFileLocked
+                ? <>Set in <code>.env</code> (<code>ANALYZE_WHOLE_FILE</code>), which overrules this switch. Remove it there to choose here.</>
+                : p.wholeFileEnabled
+                  ? 'Each analysis run reads every track it has not measured yet in full, from the music server: the waveform bars, whole-file loudness and exact silence at both ends. The first run on a big library takes hours. On by default.'
+                  : 'Off: no waveform bars for tracks not yet measured, and trims and levels come from short windows. Tracks already measured keep their figures.'}
+            </span>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t border-dashed border-separator-strong pt-3">
           <span className="caption flex items-center gap-2">
             <Moon size={13} /> Quiet times · analyse only while idle
@@ -993,8 +1090,13 @@ export default function TaggingPanel(p: TaggingPanelProps) {
       </div>
       )}
 
-      {/* Scene vocabulary (#1577) — self-contained. */}
-      <SceneVocabSection />
+      <RunHoldsBanner
+        holds={p.tagger?.holds}
+        heldRows={p.tagger?.heldRows}
+        onViewLog={() => p.setLogOpen(() => true)}
+        onConfirmPrune={p.tagger?.running ? undefined : p.onConfirmPrune}
+        pruning={p.pruning}
+      />
 
       {showFailBanner && (
         <div className="mx-4 mt-6 flex flex-wrap items-center gap-x-3 gap-y-1 border border-l-[3px] border-[var(--danger)] bg-[color-mix(in_oklab,var(--danger)_8%,transparent)] px-3 py-2 text-[11px] text-ink sm:mx-6">
@@ -1094,35 +1196,34 @@ export default function TaggingPanel(p: TaggingPanelProps) {
         </div>
       )}
 
-      {!running ? (
-        <div className="flex flex-wrap items-center gap-4 p-4 sm:p-6">
-          <div className="min-w-0 flex-1 text-[13px] sm:min-w-[220px]">
-            {awaitingFirstCount ? (
-              <>Counting your library&hellip; a big one takes a few minutes.</>
-            ) : remaining != null && remaining > 0 ? (
-              <>
-                <b>{num(remaining)}</b> tracks are waiting. Tag them and they become DJ-ready.
-              </>
-            ) : remaining === 0 ? (
-              <>Library fully tagged. Run a re-scan below if you&rsquo;ve changed the model.</>
-            ) : (
-              <>Start tagging new tracks so the DJ can play them.</>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Btn lg tone="accent" onClick={() => openModal()} disabled={p.busy || awaitingFirstCount}>
-              {awaitingFirstCount ? (
-                <>
-                  <Loader2 size={13} className="animate-spin" /> Checking library…
-                </>
-              ) : (
-                <>
-                  <Play size={13} /> Start tagging
-                </>
-              )}
-            </Btn>
-          </div>
+      <div id="library-jobs" className="grid gap-2 border-t border-ink px-4 pt-4 sm:px-6">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <h2 className="text-[13px] font-bold text-ink">Library jobs</h2>
+          {!running && lastRun && (
+            <p role="status" className="text-[11px] text-muted">
+              Last {failModeLabel} job{' '}
+              <b className={lastRun.outcome === 'failed' ? 'text-[var(--danger)]' : 'text-ink'}>
+                {lastRun.outcome === 'ok' ? 'finished' : lastRun.outcome === 'stopped' ? 'was cancelled' : 'failed'}
+              </b>
+              {lastTimingEntries.length > 0 && <> · {lastTimingEntries.map(([ph, ms]) => `${PHASE_LABEL[ph] ?? ph} ${fmtDur(ms)}`).join(' · ')}</>}
+              {' · '}
+              <button type="button" className="font-bold underline-offset-2 hover:text-ink hover:underline"
+                onClick={() => p.setLogOpen(() => true)}>
+                view log
+              </button>
+            </p>
+          )}
         </div>
+        <BeatGridLibraryJob />
+      </div>
+      {!running ? (
+        <JobBoard
+          remaining={remaining}
+          counting={awaitingFirstCount}
+          busy={p.busy}
+          analysisOff={analysisOff}
+          onOpen={door => openModal(door === 'run' ? null : door === 'schedule' ? 'maintenance' : door)}
+        />
       ) : (
         <div className="flex flex-col gap-3 p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3.5">
@@ -1143,6 +1244,8 @@ export default function TaggingPanel(p: TaggingPanelProps) {
                 'Audio analysis in progress…'
               ) : p.tagger?.mode === 'reconcile' ? (
                 'Reconciling with Navidrome…'
+              ) : p.tagger?.mode === 'years' ? (
+                'Looking up original years…'
               ) : (
                 'Tagging in progress…'
               )}
@@ -1156,10 +1259,9 @@ export default function TaggingPanel(p: TaggingPanelProps) {
                 : ''}
             </span>
             <Btn sm tone="danger" onClick={p.onStop} disabled={p.busy}>
-              <Square size={11} /> Stop
+              <Square size={11} /> Cancel job
             </Btn>
           </div>
-          {/* Without this, a bar that resets to 0% each phase reads as "starting over". */}
           {stepList.length > 0 && (
             <div className="lib-steps">
               {stepList.map((s, i) => (
@@ -1197,7 +1299,8 @@ export default function TaggingPanel(p: TaggingPanelProps) {
             </div>
           )}
           <div className="caption !tracking-[0.04em] !normal-case">
-            {(progress && PHASE_HINT[progress.phase]) ||
+            {(p.tagger?.mode === 'years' && 'Asking MusicBrainz, then Discogs if you added a token, when songs on reissues first came out. A few minutes a day at most.') ||
+              (progress && PHASE_HINT[progress.phase]) ||
               (p.tagger?.mode === 'analyze'
                 ? 'The analysis engine is listening to each track: measuring tempo and key, and fingerprinting how it sounds.'
                 : p.tagger?.mode === 'reconcile'
@@ -1208,7 +1311,7 @@ export default function TaggingPanel(p: TaggingPanelProps) {
         </div>
       )}
 
-      {lastTimingEntries.length > 0 && (
+      {running && lastTimingEntries.length > 0 && (
         <div className="border-t border-dashed border-separator-strong px-4 py-3 text-[11px] text-muted sm:px-6">
           <span className="font-bold text-ink">Last run</span>
           <span className="!normal-case">
@@ -1231,21 +1334,73 @@ export default function TaggingPanel(p: TaggingPanelProps) {
         >
           <Terminal size={13} /> {p.logOpen ? 'Hide log' : 'View log'}
         </button>
+        {p.logOpen && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 text-[11px] font-bold text-muted hover:text-ink"
+            onClick={() => setLogTall(t => !t)}
+          >
+            {logTall ? <Minimize2 size={13} /> : <Maximize2 size={13} />} {logTall ? 'Shrink log' : 'Expand log'}
+          </button>
+        )}
+        {p.logOpen && runLog.files.length > 0 && (
+          <span className="inline-flex items-center gap-2 text-[11px] text-muted">
+            <select
+              aria-label="Run log to download"
+              className="rounded border border-separator-strong bg-transparent px-1 py-0.5 text-[11px]"
+              value={pickedLogId}
+              onChange={e => setPickedLog(e.target.value)}
+            >
+              {runLog.files.map(f => (
+                <option key={f.id} value={f.id}>
+                  {new Date(f.startedAt).toLocaleString()} · {f.mode} · {Math.max(1, Math.round(f.bytes / 1024))} KB
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 font-bold text-muted hover:text-ink"
+              onClick={() => downloadLog(pickedLogId!)}
+            >
+              <Download size={13} /> Download log
+            </button>
+          </span>
+        )}
+        {!running && (
+          <button
+            type="button"
+            className="ml-auto text-[11px] font-bold text-muted underline-offset-2 hover:text-[var(--danger)] hover:underline disabled:opacity-50"
+            disabled={p.busy}
+            onClick={() => openModal('reset')}
+          >
+            Reset the library…
+          </button>
+        )}
       </div>
 
       {p.logOpen && (
         <pre
           ref={logRef}
           aria-live="polite"
-          className="term term-crt m-0 max-h-56 overflow-y-auto !border-t !border-l-0 border-separator-strong"
+          className={cn(
+            'term term-crt m-0 overflow-y-auto !border-t !border-l-0 border-separator-strong',
+            logTall ? 'max-h-[80vh]' : 'max-h-96',
+          )}
+          onScroll={e => {
+            const el = e.currentTarget;
+            logStick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          }}
         >
-          {(p.tagger?.lastLog ?? []).length
-            ? (p.tagger?.lastLog ?? []).map((line, i) => {
+          {ownLog?.gap && (
+            <div className="text-muted">… earlier lines are no longer held here; download the log for the whole run.</div>
+          )}
+          {logRows.length
+            ? logRows.map(({ key, line }) => {
                 // Structured events render by kind; raw strings fall back.
                 if (typeof line === 'object' && line !== null) {
                   const st = EVENT_STYLE[line.kind] ?? EVENT_STYLE.info;
                   return (
-                    <div key={i} className={cn('whitespace-pre-wrap', st.cls)}>
+                    <div key={key} className={cn('whitespace-pre-wrap', st.cls)}>
                       {st.emoji ? `${st.emoji}  ` : ''}
                       {line.text}
                     </div>
@@ -1253,7 +1408,7 @@ export default function TaggingPanel(p: TaggingPanelProps) {
                 }
                 const f = beautifyLog(String(line));
                 return (
-                  <div key={i} className={cn('whitespace-pre-wrap', f.cls)}>
+                  <div key={key} className={cn('whitespace-pre-wrap', f.cls)}>
                     {f.text}
                   </div>
                 );
@@ -1273,6 +1428,7 @@ export default function TaggingPanel(p: TaggingPanelProps) {
         libraryTotal={total}
         analysisOff={analysisOff}
         vocalWanted={vocalOptedIn}
+        discogsOn={!!p.discogsTagsOn}
         // Only true when the dimension is on AND the engine can do it.
         soundsLikeActive={!analysisOff && audioStatus !== 'pending-heavy' && !!p.audioEnabled}
         budgetMode={p.budgetMode}

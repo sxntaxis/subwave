@@ -53,9 +53,8 @@ python3 scripts/analyze_events.py [--state-dir DIR] [--since 24h] [--day YYYY-MM
 The script prints a sectioned digest. Read all of it before writing anything.
 
 **If the script reports no events files:** the unified log is written by the
-controller, and it is a recent addition — it only exists once the controller
-has been rebuilt with `observability/events.js` and has run. A controller
-*restart* is not enough; its source is baked in at build time. Tell the
+controller, so either it has not run against this `state/` or the path is wrong
+(a multi-station install keeps its logs under `state/stations/<id>/`). Tell the
 operator this rather than guessing. If the file exists but is nearly empty, the
 station simply hasn't been on air long — say so and analyse what little there is.
 
@@ -105,8 +104,10 @@ naturally bursty around decisions and quiet between them.
   `agent → fallback` rate means the conversational picker keeps erroring or
   returning invalid track ids — cross-reference the failed-LLM errors in the
   health section. Frequent fallback means the agent is paying its cost without
-  delivering; the model or provider may be too weak, or `settings.llm.pickerAgent`
-  could be turned off to just use the reliable pool picker.
+  delivering; the model or provider may be too weak, or switch
+  `settings.llm.trackSelection` to `shortlist` (Admin → Settings → Music
+  selection → Track Shortlist), which needs only one bounded call per pick.
+  On a Shortlist station the report shows `shortlist ok/failed` instead.
 - **Tool mix.** A wildly skewed mix (one tool doing everything) hints the agent
   has a blind spot — e.g. never using `tracksByMood` may mean mood tags are
   sparse, so that tool returns nothing and the agent learned to avoid it.
@@ -116,12 +117,24 @@ naturally bursty around decisions and quiet between them.
   back-to-back, so persistent repetition is rarely the agent ignoring
   instructions — it is the *candidate pool being too narrow* to obey them.
   Trace it back to pool breadth in the Navidrome section.
+- **Transitions.** Printed only when the controller keeps the seam record.
+  "Seams armed" is how each track came in, as the controller armed it.
+  "After jingle/bed/break" means something played between the two songs and
+  owned that seam. "DJ asked for" is the model's choice before any strip.
+  "Dropped" pairs each lost effect with a reason code.
+  - **`pair-fit` dominating:** the model is choosing effects the measured pair
+    does not support. The coaching and the data disagree.
+  - **`variety` dominating:** the model is stuck on one favourite effect.
+  - **`switched-off`:** the operator turned an effect off that the model still
+    asks for.
+  - **`jingle-seam`:** chosen effects lost to a jingle placed between the songs.
+  - **Asks almost all `normal`:** effects are offered but not used.
 
 ### Health & anomalies
 
 - **Failed traces / LLM calls.** Read the error text. `ECONNREFUSED` on the
   Ollama host means the LLM box is down or unreachable. Auth/4xx errors point
-  at provider keys in `controller/.env`.
+  at provider keys: `state/secrets.env`, or the root `.env`, which wins.
 - **Structured-output recoveries.** A few are harmless — the recovery path
   salvaged malformed JSON. Many means the model is weak at structured output;
   a more capable model would cut them.
@@ -168,15 +181,15 @@ points — reason from the specific data, do not paste them verbatim.
 
 | Finding | Likely cause | Recommendation |
 |---|---|---|
-| Errors clustered on a Navidrome endpoint (esp. `522`) | Controller's `NAVIDROME_URL` is the Cloudflare origin | Point `NAVIDROME_URL` in `controller/.env` at the internal/Tailscale Navidrome address |
-| Narrow pool: short head of most-returned songs, few distinct artists | Library small, or mood tags sparse, or pool sources thin | Check library size; run the library tagger (`npm run tag`) so `tracksByMood` has data; review the 7 picker pool sources in `music/picker.js` |
+| Errors clustered on a Navidrome endpoint (esp. `522`) | Controller's `NAVIDROME_URL` is the Cloudflare origin | Point the Navidrome URL (Admin → Music source, or `NAVIDROME_URL` in the root `.env`, which wins) at the internal/Tailscale address |
+| Narrow pool: short head of most-returned songs, few distinct artists | Library small, or mood tags sparse, or pool sources thin | Check library size; run the library tagger (`npm run tag`) so `tracksByMood` has data; review the pool sources in `music/picker.ts` (`buildCandidates`) |
 | High artist repetition despite a wide library | Candidate pool narrow at decision time | Same as above — broaden the pool; verify the recently-played exclusion window isn't starving choices |
-| High `agent → fallback` rate | Agent erroring or returning invalid ids | Read the failed-LLM errors; consider a stronger model/provider in `settings.llm`, or disable `settings.llm.pickerAgent` to rely on the pool picker |
+| High `agent → fallback` rate | Agent erroring or returning invalid ids | Read the failed-LLM errors; consider a stronger model/provider in `settings.llm`, or set `settings.llm.trackSelection` to `shortlist` |
 | Decision latency p95 approaching track length | Slow LLM provider or slow Navidrome | Faster provider/model; or reduce tool calls per decision |
 | Many `ai-sdk:recovery` events | Model weak at structured JSON output | Switch to a more capable model in `settings.llm` |
 | `ECONNREFUSED` / connection errors to the LLM host | Ollama box down or wrong URL | Check the LLM host is up and `settings.llm` (provider/model/URL) is correct |
-| Same `search3` params repeated within one decision | Agent re-searching the same terms — confused tool loop | Note it; if persistent, the picker prompt/tools in `llm/tools.js` may need tightening |
-| Auto-playlist refresh dominating Navidrome volume | Refresh interval too aggressive | Raise `AUTO_QUEUE_REFRESH_MINUTES` in `controller/.env` (default 60) |
+| Same `search3` params repeated within one decision | Agent re-searching the same terms — confused tool loop | Note it; if persistent, the picker tools in `llm/internal/tools/picker/` may need tightening |
+| Auto-playlist refresh dominating Navidrome volume | Refresh interval too aggressive | Raise `AUTO_QUEUE_REFRESH_MINUTES` in the root `.env` (default 60) |
 
 ## Notes
 

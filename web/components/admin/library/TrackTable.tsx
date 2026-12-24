@@ -1,22 +1,20 @@
 'use client';
 
-// One table serves every listing variant (recent, browse, search, untagged, liked);
-// `variant` decides which columns and actions are offered.
 
 import { Fragment, useRef, useState } from 'react';
 import { RotateCcw, Sparkles, ListPlus, X, Pencil, Ban, Tags, MoreVertical, Undo2, Heart, HeartOff } from 'lucide-react';
 import { Btn } from '../ui';
 import { cn } from '../../../lib/cn';
+import { vocalBadge } from '../../../lib/vocalBadge';
  
 import { SkeletonRows } from '@/components/ui/skeleton';
 import { EmptyState } from '@/components/ui/empty-state';
-import type { BlockRef, BlockType, LikeIndex, QueueBlockKind, TableVariant, Track } from './types';
+import type { BlockRef, BlockType, LikeIndex, QueueBlockKind, RecentAlbumHead, TableVariant, Track } from './types';
 import {
   CHECK_HIT,
   EnergyMeter,
   MENU_ITEM,
   MENU_PANEL,
-  Thumb,
   blockedByLabel,
   fmtDuration,
   unblockLabel,
@@ -24,6 +22,8 @@ import {
 } from './bits';
 import { BlockMenu, HeartButton, QueueMenu, likeStateFor } from './row-actions';
 import { ManualTagEditor } from './ManualTagEditor';
+import { PreviewBar, PreviewButton, usePreviewControls } from './PreviewControls';
+import { addedLabel } from './recent-pages';
 
 interface TrackTableProps {
   tab: TableVariant;
@@ -53,8 +53,14 @@ interface TrackTableProps {
   // which the heart never does.
   likeIndex: LikeIndex;
   liking: string | null;
+  // Set only by Clear all likes, so the editor's button reads "Clearing…" for
+  // a clear and never for a heart toggle (which still disables it, via liking).
+  clearingLikes: string | null;
   onToggleLike: (t: Track, liked: boolean) => void;
   onClearLikes: (t: Track) => void;
+  // Recently added: one header line above each album's rows (its checkbox
+  // ticks the whole album). Absent everywhere else.
+  albumHeads?: RecentAlbumHead[];
 }
 
 export function TrackTable(p: TrackTableProps) {
@@ -85,13 +91,19 @@ export function TrackTable(p: TrackTableProps) {
     );
   }
 
+  return <TrackRows {...p} />;
+}
+
+// Split from TrackTable so the preview hooks run only once rows exist (the
+// early returns above render no player).
+function TrackRows(p: TrackTableProps) {
+  const { snap, player, linkFor } = usePreviewControls();
   const allSelected = p.rows.length > 0 && p.rows.every(t => p.selected.has(t.id));
+  const heads = albumHeadsByFirstRow(p.rows, p.albumHeads);
 
   return (
     // Dim, don't blank, stale rows during a refetch so filter changes read as updating.
     <div className={cn(p.loading && 'opacity-60 transition-opacity')}>
-      {/* Below sm: the 5-column grid leaves the title ~60px, so rows lay out as
-          a plain flex line. `!` beats `.admin-root .lib-colhead/.lib-row`. */}
       <div className="lib-colhead !flex sm:!grid">
         <span>
           <label className={CHECK_HIT}>
@@ -110,11 +122,20 @@ export function TrackTable(p: TrackTableProps) {
       </div>
       {p.rows.map(t => {
         const tagged = !!(t.moods && t.moods.length > 0);
+        const vocal = vocalBadge(t.instrumental, { unknown: 'badge' });
         const editing = p.editingId === t.id;
         const dur = fmtDuration(t.duration);
         const like = likeStateFor(t, p.likeIndex);
         return (
           <Fragment key={t.id}>
+          {heads.has(t.id) && (
+            <AlbumHeadRow
+              head={heads.get(t.id)!.head}
+              rows={heads.get(t.id)!.rows}
+              selected={p.selected}
+              onToggleAll={p.onToggleAll}
+            />
+          )}
           <div className={cn('lib-row !flex sm:!grid', p.flashId === t.id && 'flash')}>
             <label className={CHECK_HIT}>
               <input
@@ -124,18 +145,17 @@ export function TrackTable(p: TrackTableProps) {
                 aria-label={`select ${t.title || 'track'}`}
               />
             </label>
-            <Thumb track={t} />
-            {/* flex-1 drives the phone layout; grid items ignore flex-*. */}
+            <PreviewButton
+              track={t}
+              snap={snap}
+              onPress={() => player?.toggle(t.id, linkFor(t.id))}
+            />
             <div className="min-w-0 flex-1">
-              {/* Badge sits with the TITLE: .lib-tags is display:none below
-                  860px and this marker must survive a phone. */}
               <div className="flex min-w-0 items-center gap-2">
                 <div className="lib-title">{t.title || '—'}</div>
                 {t.blockedBy && (
                   <span className="lib-btag shrink-0" title={`blocked via ${blockedByLabel(t.blockedBy)}`}>
                     <Ban size={10} aria-hidden />
-                    {/* Scope word drops below sm:. The full scope stays in the
-                        row menu. */}
                     <span aria-hidden>
                       never play
                       {t.blockedBy.kind === 'rule' ? (
@@ -166,11 +186,9 @@ export function TrackTable(p: TrackTableProps) {
               {t.bpm != null && <span className="lib-mtag lib-atag" title="tempo">{Math.round(t.bpm)} BPM</span>}
               {t.musicalKey && <span className="lib-mtag lib-atag" title="musical key">{t.musicalKey}</span>}
               {t.loudnessLufs != null && <span className="lib-mtag lib-atag" title="integrated loudness (LUFS)">{t.loudnessLufs.toFixed(1)} LUFS</span>}
-              {t.instrumental === true && <span className="lib-mtag lib-atag" title="no vocals detected">instrumental</span>}
+              {vocal && <span className="lib-mtag lib-atag" title={vocal.title}>{vocal.label}</span>}
               {t.similarity != null && <span className="lib-mtag lib-atag" title="sound match vs your description">≈ {Math.round(t.similarity * 100)}%</span>}
             </div>
-            {/* Four 36px buttons cost more than the title is worth on a phone,
-                so below sm: they collapse into the overflow menu. */}
             <div className="flex items-center justify-end gap-1.5">
               <RowActionsMenu
                 track={t}
@@ -212,11 +230,10 @@ export function TrackTable(p: TrackTableProps) {
                 tone={editing ? 'accent' : undefined}
                 onClick={() => p.onEdit(t)}
                 disabled={!!p.manualBusy}
-                title="Edit moods manually"
+                title="Edit infos manually"
               >
                 {editing ? <X size={12} /> : <Pencil size={12} />}
               </Btn>
-              {/* Offered on every tab: an untagged row can be tagged on the spot. */}
               <Btn
                 sm
                 className="hidden sm:inline-flex"
@@ -229,9 +246,6 @@ export function TrackTable(p: TrackTableProps) {
                   ? <RotateCcw size={11} />
                   : <Sparkles size={11} />}
               </Btn>
-              {/* An entry-blocked row offers the reverse, not another scope: one
-                  click lifts the entry that matched. A RULE-blocked row keeps the
-                  block menu, since lifting a rule lives on the Blocked tab. */}
               {t.blockedBy && t.blockedBy.kind !== 'rule' ? (
                 <Btn
                   sm
@@ -254,6 +268,7 @@ export function TrackTable(p: TrackTableProps) {
               )}
             </div>
           </div>
+          {snap.id === t.id && player && <PreviewBar track={t} snap={snap} player={player} />}
           {editing && (
             <ManualTagEditor
               track={t}
@@ -263,6 +278,10 @@ export function TrackTable(p: TrackTableProps) {
               onSave={(moods, energy, applyToAlbum) => p.onSaveManual(t, moods, energy, applyToAlbum)}
               onSaveEraYear={(originalYear, applyToAlbum) => p.onSaveEraYear(t, originalYear, applyToAlbum)}
               onCancel={p.onCancelEdit}
+              likeCount={like.count}
+              likesBusy={p.liking === t.id}
+              clearingLikes={p.clearingLikes === t.id}
+              onClearLikes={() => p.onClearLikes(t)}
             />
           )}
           </Fragment>
@@ -272,7 +291,7 @@ export function TrackTable(p: TrackTableProps) {
   );
 }
 
-export function RowActionsMenu({
+function RowActionsMenu({
   track, tagged, editing, queuing, retagging, blocking, disabled, onQueue, onQueueBlock, onEdit, onRetag, onBlock, onUnblock,
   like, liking, onToggleLike, onClearLikes,
 }: {
@@ -331,7 +350,7 @@ export function RowActionsMenu({
             </button>
           )}
           <button type="button" className={MENU_ITEM} disabled={disabled} onClick={() => run(() => onEdit(track))}>
-            {editing ? <X size={13} /> : <Pencil size={13} />} {editing ? 'Close mood editor' : 'Edit moods'}
+            {editing ? <X size={13} /> : <Pencil size={13} />} {editing ? 'Close editor' : 'Edit infos'}
           </button>
           <button type="button" className={MENU_ITEM} disabled={disabled} onClick={() => run(() => onRetag(track))}>
             {tagged ? <RotateCcw size={13} /> : <Sparkles size={13} />} {tagged ? 'Retag with AI' : 'Tag with AI'}
@@ -395,3 +414,48 @@ export function RowActionsMenu({
 // The blocklist governs AIRING only — blocked tracks still list here in browse/search,
 // they just never make it to the queue.
 
+// The rows each header owns, keyed by its first row's id.
+function albumHeadsByFirstRow(rows: Track[], heads: RecentAlbumHead[] | undefined) {
+  const out = new Map<string, { head: RecentAlbumHead; rows: Track[] }>();
+  if (!heads?.length) return out;
+  const at = new Map(rows.map((t, i) => [t.id, i]));
+  for (const h of heads) {
+    const start = at.get(h.firstTrackId);
+    if (start == null) continue;
+    out.set(h.firstTrackId, { head: h, rows: rows.slice(start, start + h.trackCount) });
+  }
+  return out;
+}
+
+function AlbumHeadRow({ head, rows, selected, onToggleAll }: {
+  head: RecentAlbumHead;
+  rows: Track[];
+  selected: Set<string>;
+  onToggleAll: (rows: Track[]) => void;
+}) {
+  const all = rows.length > 0 && rows.every(t => selected.has(t.id));
+  const added = addedLabel(head.addedAt);
+  const name = head.name || 'Unknown album';
+  return (
+    <div className="flex items-center gap-3 border-b border-[var(--ink)] bg-[var(--ink-soft)] px-4 pt-4 pb-2">
+      <label className={CHECK_HIT}>
+        <input
+          type="checkbox"
+          checked={all}
+          onChange={() => onToggleAll(rows)}
+          aria-label={all ? `deselect the album ${name}` : `select the album ${name}`}
+        />
+      </label>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[12px] font-bold text-ink">{name}</div>
+        <div className="truncate text-[11px] text-muted">
+          {head.artist || '—'}{head.year ? ` · ${head.year}` : ''}
+        </div>
+      </div>
+      <div className="shrink-0 text-right font-mono text-[10px] text-muted tabular-nums">
+        {added && <div>{added}</div>}
+        <div>{head.trackCount} track{head.trackCount === 1 ? '' : 's'}</div>
+      </div>
+    </div>
+  );
+}

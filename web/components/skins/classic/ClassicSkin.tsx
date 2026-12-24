@@ -11,9 +11,14 @@ import { CalendarClock, History, Mic } from 'lucide-react';
 import TopBar from './TopBar';
 import CenterStage from './CenterStage';
 import Waveform from './Waveform';
+import { useVolumeNudge } from '../sharedHooks';
 import TransportBar from './TransportBar';
 import TuneInOverlay from './TuneInOverlay';
 import DotRail from './DotRail';
+import CoverAmbient from './CoverAmbient';
+import CoverZoom from './CoverZoom';
+import { coverZoomDismissed, skinShortcutsDisabled } from './coverZoomPolicy';
+import AmbientLyrics from './AmbientLyrics';
 import CommandPalette, { type PlayerDrawer } from './CommandPalette';
 import ShortcutsDialog from './ShortcutsDialog';
 import TimelineDrawer from './drawers/TimelineDrawer';
@@ -28,12 +33,11 @@ import {
 } from '@/components/player/PlayerCore';
 import { useTuneInGate } from '@/components/player/useTuneInGate';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
-import { useCoverColors } from '@/hooks/useCoverColors';
-import { useDynamicStyle } from '@/hooks/useDynamicStyle';
-import { cn } from '@/lib/cn';
-import { useStationClient } from '@/lib/stationClient';
+import { useLyricsPreference, useTrackLyrics } from '@/components/skins/lyrics';
+import { requestsClosedMessage } from '@/lib/requestsOpen';
 import type { SkinProps } from '@/components/skins/types';
 import type { QueueEntry, RequestResult } from '@/lib/types';
+import { useCoverSrc } from '@/hooks/useCoverSrc';
 
 const DRAWER_TITLES: Record<PlayerDrawer, string> = {
   timeline: 'Timeline',
@@ -42,6 +46,7 @@ const DRAWER_TITLES: Record<PlayerDrawer, string> = {
   schedule: 'Schedule',
 };
 
+
 // Hoisted so the DotRail counts memo below keeps stable element references —
 // recreating these per render would defeat DotRail's React.memo.
 const TIMELINE_ICON = <History size={18} strokeWidth={1.5} />;
@@ -49,10 +54,9 @@ const BOOTH_ICON = <Mic size={18} strokeWidth={1.5} />;
 const SCHEDULE_ICON = <CalendarClock size={18} strokeWidth={1.5} />;
 
 export default function ClassicSkin({ portalNode }: SkinProps) {
-  const client = useStationClient();
   const {
     nowPlaying, context, dj, activeShow, listeners, llmTokens,
-    state, session, trackStartedAt, trackPausedAt, timezone, locale,
+    state, session, trackStartedAt, timezone, locale,
   } = usePlayerFeed();
   const boothFeed = session.messages;
   const { audioRef, tunedIn, status, volume, muted, offline, signal } = usePlayerAudio();
@@ -67,18 +71,16 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
   // Same coverSrc shape as CenterStage so the extraction hits the controller's
   // cached proxy.
   const coverSubsonicId = nowPlaying?.subsonic_id ?? null;
-  const coverSrc = coverSubsonicId ? client.coverUrl(coverSubsonicId) : null;
-  const coverColors = useCoverColors(coverSrc);
-  const ambientRef = useRef<HTMLDivElement | null>(null);
-  useDynamicStyle(ambientRef, {
-    '--cover-tint': coverColors.vibrant,
-    '--cover-tint-2': coverColors.average ?? coverColors.vibrant,
-  });
+  const coverSrc = useCoverSrc(coverSubsonicId);
 
   const [requestText, setRequestText] = useState('');
   const [requesterName, setRequesterName] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [drawer, setDrawer] = useState<PlayerDrawer | null>(null);
+  // The enlarged cover (CoverZoom): the thumbnail it grows out of while open.
+  const [zoomFrom, setZoomFrom] = useState<HTMLElement | null>(null);
+  const openCover = useCallback((thumbnail: HTMLElement) => setZoomFrom(thumbnail), []);
+  const closeCover = useCallback(() => setZoomFrom(null), []);
 
   // Stable handlers + counts for the memoized layout components, so a feed
   // update that doesn't touch them costs no re-render.
@@ -105,6 +107,32 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
   const [tickerOn, setTickerOn] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  // Nothing left to show (off air, no art), or a drawer or the palette opening
+  // over it: the enlarged cover simply goes (coverZoomDismissed).
+  useEffect(() => {
+    if (coverZoomDismissed({ hasCover: !!coverSrc, offline, drawerOpen: drawer != null, paletteOpen })) setZoomFrom(null);
+  }, [coverSrc, offline, drawer, paletteOpen]);
+
+  // Lyrics show on the stage itself (AmbientLyrics), never in a drawer. The
+  // operator's switch rides GET /state; within it, L toggles this listener's
+  // own choice, and the stage makes room only while lines are showing.
+  // One answer per track feeds both the stage and the lyrics settings that
+  // the button beside the heart opens.
+  const lyricsOn = state.lyrics?.enabled === true;
+  const lyricsPref = useLyricsPreference();
+  const [lyricsPresent, setLyricsPresent] = useState(false);
+  const showLyrics = lyricsOn && lyricsPref.shown && !offline;
+  const lyricsTrack = useTrackLyrics(showLyrics ? nowPlaying?.subsonic_id : null);
+  const { toggle: flipLyrics } = lyricsPref;
+  const toggleLyrics = useCallback(() => {
+    toast(flipLyrics() ? 'Lyrics on' : 'Lyrics hidden', { duration: 1600 });
+  }, [flipLyrics]);
+  // Stable while nothing changes, for the memoized stage. The settings' own
+  // switch shows what it did, so it needs no toast.
+  const stageLyrics = useMemo(
+    () => (lyricsOn ? { shown: lyricsPref.shown, onToggle: flipLyrics, track: lyricsTrack } : null),
+    [lyricsOn, lyricsPref.shown, flipLyrics, lyricsTrack],
+  );
 
   // Haptics live here rather than at each call site so every entry point
   // (DotRail, shortcut, palette, swipe-dismiss) feels the same.
@@ -127,11 +155,15 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
     } catch {}
   }, []);
 
+  // One set of bars, two canvases: the band, and the glow inside the deck.
+  const underglowRef = useRef<HTMLCanvasElement | null>(null);
+
   // Increments only on keyboard-driven adjusts (TransportBar pulses off it).
   // Knob drags must NOT tick it: the cells track the finger during a drag.
   const [volumePulse, setVolumePulse] = useState(0);
+  const nudgeVolume = useVolumeNudge();
   const adjustVolume = (delta: number) => {
-    setVolume(v => Math.min(1, Math.max(0, Math.round((v + delta) * 100) / 100)));
+    nudgeVolume(delta);
     setVolumePulse(n => n + 1);
   };
 
@@ -148,11 +180,12 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
       '2': () => setDrawer('booth'),
       '3': () => setDrawer('request'),
       '4': () => setDrawer('schedule'),
+      ...(lyricsOn ? { l: toggleLyrics } : {}),
       r: () => setDrawer('request'),
       '?': () => setShortcutsOpen(true),
       'mod+k': () => setPaletteOpen(o => !o),
     },
-    { disabled: paletteOpen || shortcutsOpen },
+    { disabled: skinShortcutsDisabled({ paletteOpen, shortcutsOpen, coverOpen: zoomFrom != null }) },
   );
 
   // The controller returns a request id immediately; matching runs in the booth
@@ -174,11 +207,7 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
 
   return (
     <>
-      <div
-        ref={ambientRef}
-        aria-hidden="true"
-        className={cn('v3-cover-ambient', coverColors.vibrant && 'v3-cover-ambient-on')}
-      />
+      <CoverAmbient coverSrc={coverSrc} />
 
       <TopBar
         tunedIn={tunedIn}
@@ -187,28 +216,39 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
         djName={typeof dj?.name === 'string' ? dj.name : undefined}
         activeShow={activeShow}
         onOpenSchedule={openSchedule}
+        lyricsLive={showLyrics && lyricsPresent}
       />
 
       <CenterStage
         nowPlaying={nowPlaying}
         trackStartedAt={trackStartedAt}
-        trackPausedAt={trackPausedAt}
         llmTokens={llmTokens}
         feed={boothFeed}
         djLineOn={tickerOn}
         boothBuddyOn={state.ui?.boothBuddy === true}
         offline={offline}
         upNext={upNext}
+        lyricsShown={showLyrics && lyricsPresent}
+        lyrics={stageLyrics}
         onOpenBooth={openBooth}
         onOpenTimeline={openTimeline}
+        onOpenCover={openCover}
       />
+
+      {showLyrics && (
+        <AmbientLyrics
+          track={lyricsTrack}
+          trackStartedAt={trackStartedAt}
+          onPresenceChange={setLyricsPresent}
+        />
+      )}
 
       <Waveform
         audioRef={audioRef}
         tunedIn={tunedIn}
         trackStartedAt={trackStartedAt}
-        trackPausedAt={trackPausedAt}
         duration={nowPlaying?.duration ?? 0}
+        underglowRef={underglowRef}
       />
 
       <DotRail counts={dotRailCounts} active={drawer} onSelect={setDrawer} />
@@ -226,6 +266,7 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
         latencyMs={signal.latencyMs}
         signalQuality={signal.quality}
         listeners={listenerCount}
+        underglowRef={underglowRef}
       />
 
       <Sheet
@@ -248,10 +289,22 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
             onClose={() => setDrawer(null)}
             nowPlaying={nowPlaying}
             context={context}
+            closedMessage={requestsClosedMessage(state)}
           />
         )}
         {drawer === 'schedule' && <ScheduleDrawer activeShow={activeShow} context={context} />}
       </Sheet>
+
+      {zoomFrom && coverSrc && !offline && (
+        <CoverZoom
+          src={coverSrc}
+          title={nowPlaying?.title}
+          artist={nowPlaying?.artist}
+          album={nowPlaying?.album}
+          origin={zoomFrom}
+          onClosed={closeCover}
+        />
+      )}
 
       <AnimatePresence>
         {showOverlay && !offline && (
@@ -269,12 +322,16 @@ export default function ClassicSkin({ portalNode }: SkinProps) {
         onOpenDrawer={setDrawer}
         onToggleMute={toggleMute}
         onShowShortcuts={() => setShortcutsOpen(true)}
+        lyrics={lyricsOn}
+        lyricsShown={lyricsPref.shown}
+        onToggleLyrics={toggleLyrics}
       />
 
       <ShortcutsDialog
         open={shortcutsOpen}
         onOpenChange={setShortcutsOpen}
         container={portalNode}
+        lyrics={lyricsOn}
       />
     </>
   );

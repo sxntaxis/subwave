@@ -1,14 +1,7 @@
-// Outbound signalling for one spoken segment (#1382). The one place deciding
-// what the world is told, shared by the four call sites that air speech.
-//
-// Two timebases: `airedAt` is the LIVE EDGE from radio.liq's own clock (what
-// operator surfaces want), and a listener sits `streamBufferSeconds` behind it
-// (#1114), which rides the payload so a consumer need not fetch /now-playing.
-//
-// When air time can't be known, `estimated: true` says so and the timestamps
-// are OMITTED, never guessed.
+// Publish actual mixer air time at the live edge with the listener buffer offset. Unknown air
+// time sets estimated: true and omits timestamps. #1382, #1114.
 
-import * as settings from '../settings.js';
+import { advertisedBufferSeconds } from './stream-mounts.js';
 import * as webhooks from './webhooks.js';
 
 export interface SpokenSegment {
@@ -52,15 +45,8 @@ export interface QueuedSegment {
 // Bounds the voice.end timer so a mangled WAV header can't park one hours out.
 const MAX_SEGMENT_MS = 90_000;
 
-function bufferSeconds(): number {
-  try {
-    const s = settings.get() as { stream?: { bufferSeconds?: number } } | null;
-    const n = Number(s?.stream?.bufferSeconds);
-    return Number.isFinite(n) ? n : 22;
-  } catch {
-    return 22;
-  }
-}
+// The voice.end still owed for each clip on air, so a stopped one can end early.
+const pendingEnds = new Map<string, { timer: ReturnType<typeof setTimeout>; end: (cutAtMs?: number) => void }>();
 
 // voice.queued → voice.start → voice.end, all three paired by `voiceId`.
 //
@@ -86,8 +72,9 @@ export function notifyQueued(seg: QueuedSegment): void {
     expectedAirAt: new Date(Date.now() + estimatedAirInMs).toISOString(),
     estimated: true,
     // The listener's offset from the live edge, so a consumer syncing to what
-    // people HEAR doesn't have to look it up (#1114).
-    streamBufferSeconds: bufferSeconds(),
+    // people HEAR doesn't have to look it up (#1114): the same figure
+    // /now-playing advertises, the burst the running mounts hold (#2142).
+    streamBufferSeconds: advertisedBufferSeconds(),
     ...(seg.personaId ? { personaId: seg.personaId } : {}),
     ...(seg.personaName ? { personaName: seg.personaName } : {}),
   });
@@ -95,8 +82,7 @@ export function notifyQueued(seg: QueuedSegment): void {
 
 // Fire everything one segment owes the outside world:
 //   voice.start        — now, stamped with the real air time when known
-//   dj.say / dj.link   — the pre-existing events, unchanged in shape but now
-//                        carrying duration + air time, and fired at AIR rather
+//   dj.say / dj.link   — carrying duration + air time, and fired at AIR rather
 //                        than at handoff
 //   voice.end          — scheduled for the end of the speech
 //
@@ -122,8 +108,8 @@ export function notifySpoken(seg: SpokenSegment): void {
     ...identity,
     text: seg.text,
     ...(endsAtMs != null ? { endsAt: new Date(endsAtMs).toISOString() } : {}),
-    // The listener's offset from the live edge (#1114).
-    streamBufferSeconds: bufferSeconds(),
+    // The listener's offset from the live edge (#1114, #2142).
+    streamBufferSeconds: advertisedBufferSeconds(),
     ...(seg.personaId ? { personaId: seg.personaId } : {}),
     ...(seg.personaName ? { personaName: seg.personaName } : {}),
   });
@@ -135,12 +121,27 @@ export function notifySpoken(seg: SpokenSegment): void {
   }
 
   const delay = endsAtMs != null ? Math.max(0, endsAtMs - Date.now()) : durationMs;
-  const timer = setTimeout(() => {
+  const end = (cutAtMs?: number) => {
+    pendingEnds.delete(seg.voiceId);
+    const endedAtMs = cutAtMs ?? endsAtMs;
     webhooks.notify('voice.end', {
       ...identity,
-      ...(endsAtMs != null ? { endedAt: new Date(endsAtMs).toISOString() } : {}),
+      ...(cutAtMs != null && seg.airedAt != null ? { durationMs: Math.max(0, Math.min(durationMs, cutAtMs - seg.airedAt)) } : {}),
+      ...(endedAtMs != null ? { endedAt: new Date(endedAtMs).toISOString() } : {}),
+      ...(cutAtMs != null ? { cut: true } : {}),
     });
-  }, Math.min(MAX_SEGMENT_MS, delay));
+  };
+  const timer = setTimeout(end, Math.min(MAX_SEGMENT_MS, delay));
   // A pending end-of-speech ping must never hold the process open.
   timer.unref?.();
+  pendingEnds.set(seg.voiceId, { timer, end });
+}
+
+// The operator stopped this clip (#2759): its voice.end goes out now, with the
+// length that aired and `cut: true`.
+export function notifyCut(voiceId: string, atMs: number): void {
+  const pending = pendingEnds.get(voiceId);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending.end(atMs);
 }

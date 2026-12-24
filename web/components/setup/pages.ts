@@ -1,10 +1,3 @@
-// The setup-guide doc pages — order drives both the sidebar contents and
-// the prev/next links. Kept in a plain module (no 'use client') so it can be
-// imported by both the client nav and the server page components.
-//
-// The wizard lives at /onboarding; these are the deep documentation pages an
-// operator reads through /setup (or from the wizard's "I'd rather read the
-// docs" escape hatch).
 export interface SetupPageEntry {
   href: string;
   label: string;
@@ -14,6 +7,8 @@ export const SETUP_PAGES: SetupPageEntry[] = [
   { href: '/setup', label: 'Overview' },
   { href: '/setup/prerequisites', label: 'Prerequisites' },
   { href: '/setup/quick-start', label: 'Quick Start' },
+  // No terminal: the desktop app installs the station (macOS and Linux).
+  { href: '/setup/desktop', label: 'Desktop App' },
   // Per-platform pages: the same install, with the host-shaped details that
   // differ (runtime, memory, arch, firewall, filesystem) spelled out.
   { href: '/setup/macos', label: 'macOS' },

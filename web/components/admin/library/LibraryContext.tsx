@@ -9,23 +9,23 @@ import { notify, errorMessage } from '../../../lib/notify';
 import type { PlaylistSummary } from './types';
 import type { Coverage, TaggerState } from '../LibraryTaggingPanel';
 import {
-  applyBlockMarks, applyEraYearEvent, applyLikeChange, applyTagEvent, libraryKeys, rowsOf,
+  applyEraYearEvent, applyLikeChange, applyTagEvent, libraryKeys,
 } from './queries';
 import {
-  AdminResponseError,
   adminJson,
-  adminResponse,
   useQueryErrorToast,
   type AdminFetch,
 } from '../../../lib/admin-query';
 import type {
-  BlockEntry, BlockRef, BlockType, BrowseResponse, LikeIndex, QueueBlockKind, QueueBlockResult, Track,
+  BlockRef, BlockType, BrowseResponse, LikeIndex, QueueBlockKind, QueueBlockResult, Track,
 } from './types';
 import { refreshPlaylistCatalogues } from '../playlist-cache';
-
-// Per-call cap on POST /library/blocklist/check, matching the controller's.
-// A Search tab paged deep with Load more can hold more rows than that.
-const CHECK_CHUNK = 500;
+import { landedCount, leftOut, type PlaylistReceipt } from '../playlist-receipt';
+import { blockSettle, coveragePollMs } from './coverage-poll';
+import {
+  deleteBlockEntry, liftedText, notifyBlockedWithUndo, postBlock, reconcileBlockCaches,
+  restampCachedBlockMarks,
+} from './block-actions';
 
 // Stable fallbacks for the two queries whose absent data has a meaning. A fresh
 // literal per render would change the context value's identity every time.
@@ -50,6 +50,9 @@ export interface LibraryShared {
 
   likeIndex: LikeIndex;
   liking: string | null;
+  // The track whose likes Clear all likes is dropping: its own state, so a heart
+  // toggle (which sets `liking`) never reads as a clear.
+  clearingLikes: string | null;
   toggleLike: (track: Track, isLiked: boolean) => Promise<void>;
   clearLikes: (track: Track) => Promise<void>;
 
@@ -125,9 +128,10 @@ export function LibraryProvider({
   const tagger = taggerQuery.data ?? null;
 
   // GET /library/coverage is a cheap read (DB counts plus the last-known
-  // Navidrome total), so it runs on mount. It must NOT run on a timer: the total
-  // behind it is a full album-by-album walk of Navidrome (#1570). The count is
-  // now the operator's own press (useTaggerControls' countLibrary).
+  // Navidrome total), so it runs on mount. It must NOT run on an idle timer:
+  // the total behind it is a full album-by-album walk of Navidrome (#1570). The
+  // count is now the operator's own press (useTaggerControls' countLibrary).
+  // When it does poll is coverage-poll.ts (a run, a count, a cold controller).
   // No `staleTime` key on purpose: an explicit `staleTime: 0` made this refetch
   // on every remount, so the client's 30s default is left alone.
   const coverageQuery = useQuery({
@@ -136,11 +140,12 @@ export function LibraryProvider({
       adminFetch, '/library/coverage', undefined, signal,
     ),
     enabled: ready,
-    // The two live states only: a tagging run whose % must climb, and a count
-    // the operator just asked for. Idle, nothing polls.
-    refetchInterval: q => (
-      tagger?.running || q.state.data?.scanning ? 3_000 : false
-    ),
+    refetchInterval: q => coveragePollMs({
+      taggerRunning: !!tagger?.running,
+      data: q.state.data,
+      reads: q.state.dataUpdateCount,
+      settle: blockSettle(q.state.dataUpdateCount),
+    }),
   });
   const coverage = coverageQuery.data ?? null;
   const reloadCoverage = useCallback(
@@ -158,40 +163,16 @@ export function LibraryProvider({
     wasRunning.current = now;
   }, [tagger?.running, reloadCoverage]);
 
-  // Re-marks the rows already loaded: refetching every tab would lose pagination
-  // and re-hit Navidrome, and matching client-side would duplicate the
-  // normalised-name rules in music/blocklist.ts. Rows come from the query cache,
-  // so this reaches lists a tab switch unmounted but hasn't evicted.
-  const restampBlockMarks = useCallback(async () => {
-    const byId = new Map<string, Track>();
-    for (const [, data] of qc.getQueriesData({ queryKey: libraryKeys.rows })) {
-      for (const t of rowsOf(data)) if (t?.id && !byId.has(t.id)) byId.set(t.id, t);
-    }
-    if (byId.size === 0) return;
-    const rows = [...byId.values()].map(t => ({ id: t.id, artist: t.artist, album: t.album }));
-    try {
-      const marks: Record<string, BlockRef | null> = {};
-      // Chunked to stay under the endpoint's per-call cap.
-      for (let i = 0; i < rows.length; i += CHECK_CHUNK) {
-        const j = await adminJson<{ blocked?: Record<string, BlockRef | null> }>(
-          adminFetch,
-          '/library/blocklist/check',
-          {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tracks: rows.slice(i, i + CHECK_CHUNK) }),
-          },
-        );
-        Object.assign(marks, j.blocked || {});
-      }
-      applyBlockMarks(qc, marks);
-    } catch {
-      // Enrichment, not the operation: the block itself succeeded, so leave the
-      // last-known marks rather than toasting.
-    }
-  }, [adminFetch, qc]);
+  // Re-marks the loaded rows after a block write; block-actions has why.
+  const restampBlockMarks = useCallback(
+    () => restampCachedBlockMarks(qc, adminFetch),
+    [adminFetch, qc],
+  );
 
   const [liking, setLiking] = useState<string | null>(null);
+  const [clearingLikes, setClearingLikes] = useState<string | null>(null);
+  // Declared here, ahead of clearLikes, which closes a cleared track's editor.
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   const likeIndexQuery = useQuery({
     queryKey: libraryKeys.likeIndex(),
@@ -263,16 +244,22 @@ export function LibraryProvider({
   // deliberately never does.
   const clearLikes = useCallback(async (track: Track) => {
     setLiking(track.id);
+    setClearingLikes(track.id);
     try {
       const j = await adminJson<{ removed?: number }>(
         adminFetch, `/likes/song/${encodeURIComponent(track.id)}`, { method: 'DELETE' },
       );
       patchLike(track.id, null);
+      // The button lives in the track's editor, and on the Liked list the row
+      // leaves with the clear: close the editor so it does not reopen, stale, on
+      // the same track in another tab (editingId outlives the tab switch).
+      setEditingId(curr => (curr === track.id ? null : curr));
       notify.ok(`Cleared ${j.removed ?? 0} like${j.removed === 1 ? '' : 's'} on “${track.title || track.id}”`);
     } catch (err) {
       notify.err(errorMessage(err));
     } finally {
       setLiking(null);
+      setClearingLikes(null);
     }
   }, [adminFetch, patchLike]);
 
@@ -327,26 +314,32 @@ export function LibraryProvider({
     setPlBusy(true);
     try {
       let detailId: string | undefined;
+      let receipt: PlaylistReceipt;
       if (target.playlistId) {
-        await adminJson(adminFetch, `/playlists/${encodeURIComponent(target.playlistId)}/tracks`, {
+        receipt = await adminJson<PlaylistReceipt>(adminFetch, `/playlists/${encodeURIComponent(target.playlistId)}/tracks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ songIds }),
         });
         detailId = target.playlistId;
       } else {
-        const result = await adminJson<{ playlist?: { id?: string } }>(adminFetch, '/playlists', {
+        const result = await adminJson<PlaylistReceipt & { playlist?: { id?: string } }>(adminFetch, '/playlists', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: target.name, songIds }),
         });
         detailId = result.playlist?.id;
+        receipt = result;
       }
       await refreshPlaylistCatalogues(qc, detailId ? [detailId] : []);
       const plName = target.name
         || playlists?.find(p => p.id === target.playlistId)?.name
         || 'playlist';
-      notify.ok(`added ${songIds.length} track${songIds.length === 1 ? '' : 's'} to “${plName}”`);
+      const added = landedCount(receipt, songIds.length);
+      const missed = leftOut(receipt);
+      const text = `added ${added} track${added === 1 ? '' : 's'} to “${plName}”`;
+      if (missed) notify.info(`${text}. ${missed}`);
+      else notify.ok(text);
       setSelected(new Set());
     } catch (err) {
       notify.err(errorMessage(err));
@@ -380,7 +373,6 @@ export function LibraryProvider({
   const [queuing, setQueuing] = useState<string | null>(null);
   const [retagging, setRetagging] = useState<string | null>(null);
   const [flashId, setFlashId] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [manualBusy, setManualBusy] = useState<string | null>(null);
   // Separate from manualBusy: one spinner covering both would grey out the tag
   // chips while a year is saving.
@@ -448,19 +440,30 @@ export function LibraryProvider({
   const retagTrack = useCallback(async (track: Track) => {
     setRetagging(track.id);
     try {
-      const j = await adminJson<{ moods?: string[]; energy?: string | null }>(adminFetch, '/library/retag', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(track),
-      });
-      const tagStr = j.moods?.length ? j.moods.join(', ') : '—';
-      notify.ok(`retagged · ${tagStr} [${j.energy || '?'}]`);
+      const j = await adminJson<{ moods?: string[]; energy?: string | null; untaggable?: boolean }>(
+        adminFetch, '/library/retag', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(track),
+        },
+      );
       flash(track.id);
-      // The server stamps retagged rows source='llm'.
-      applyTagEvent(qc, {
-        track, moods: j.moods || [], energy: j.energy ?? null,
-        cleared: false, applyToAlbum: false, source: 'llm',
-      });
+      if (j.untaggable) {
+        // No usable mood (#2283): the server left the track untagged, so it stays
+        // in Needs tags.
+        notify.info(`the model couldn't tag “${track.title}” · left untagged`);
+        applyTagEvent(qc, {
+          track, moods: [], energy: null, cleared: true, applyToAlbum: false, source: 'llm',
+        });
+      } else {
+        const tagStr = j.moods?.length ? j.moods.join(', ') : '—';
+        notify.ok(`retagged · ${tagStr} [${j.energy || '?'}]`);
+        // The server stamps retagged rows source='llm'.
+        applyTagEvent(qc, {
+          track, moods: j.moods || [], energy: j.energy ?? null,
+          cleared: false, applyToAlbum: false, source: 'llm',
+        });
+      }
       reloadCoverage();
     } catch (err) {
       notify.err(errorMessage(err));
@@ -550,52 +553,32 @@ export function LibraryProvider({
     e: { type: BlockType; id: string; name?: string | null },
     { quiet = false }: { quiet?: boolean } = {},
   ) => {
-    try {
-      await adminResponse(
-        adminFetch,
-        `/library/blocklist/${e.type}/${encodeURIComponent(e.id)}`,
-        { method: 'DELETE' },
-      );
-    } catch (error) {
-      if (!(error instanceof AdminResponseError) || error.status !== 404) throw error;
-    }
-    // The Blocked tab's list is a query like any other, so invalidating reaches
-    // it whether or not that tab is mounted.
-    void qc.invalidateQueries({ queryKey: libraryKeys.blocked() });
-    if (!quiet) notify.ok(`“${e.name || e.id}” can play again`);
-    await restampBlockMarks();
-  }, [adminFetch, qc, restampBlockMarks]);
+    await deleteBlockEntry(adminFetch, e);
+    if (!quiet) notify.ok(liftedText(e));
+    await reconcileBlockCaches(qc, adminFetch);
+  }, [adminFetch, qc]);
 
   const blockTrack = useCallback(async (track: Track, type: BlockType) => {
     setBlocking(track.id);
     try {
-      const j = await adminJson<{ entry?: BlockEntry; purged?: number }>(adminFetch, '/library/blocklist', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type, trackId: track.id }),
-      });
+      const j = await postBlock(adminFetch, type, track.id);
       const what = type === 'track' ? `“${track.title}”` : type === 'album' ? `album “${track.album}”` : track.artist;
       const entry = j.entry;
       // Undo rather than a confirm dialog: the row badge keeps a wrong scope
       // visible even after the toast goes.
       const msg = `${what} will never air${j.purged ? ` · ${j.purged} dropped from queue` : ''}`;
       if (entry) {
-        notify.undo(msg, () => {
-          removeBlockEntry(entry, { quiet: true })
-            .then(() => notify.ok(`“${entry.name || entry.id}” can play again`))
-            .catch(err => notify.err(errorMessage(err)));
-        });
+        notifyBlockedWithUndo(msg, entry, e => removeBlockEntry(e, { quiet: true }));
       } else {
         notify.ok(`${msg} — manage in the Blocked tab`);
       }
-      void qc.invalidateQueries({ queryKey: libraryKeys.blocked() });
-      await restampBlockMarks();
+      await reconcileBlockCaches(qc, adminFetch);
     } catch (err) {
       notify.err(errorMessage(err));
     } finally {
       setBlocking(null);
     }
-  }, [adminFetch, qc, removeBlockEntry, restampBlockMarks]);
+  }, [adminFetch, qc, removeBlockEntry]);
 
   // Lifts whichever entry matched this row, possibly an album or artist block
   // made from a different row. Rule refs never reach here, so the guard is a
@@ -614,7 +597,7 @@ export function LibraryProvider({
 
   const value = useMemo<LibraryShared>(() => ({
     adminFetch, ready, coverage, reloadCoverage, tagger, restampBlockMarks,
-    likeIndex, liking, toggleLike, clearLikes,
+    likeIndex, liking, clearingLikes, toggleLike, clearLikes,
     selected, toggleSelect, toggleAllRows, clearSelection,
     playlists, plBusy, addSelectedToPlaylist,
     vocab, seedVocab, ensureVocab,
@@ -623,7 +606,7 @@ export function LibraryProvider({
     blockTrack, unblockRow, removeBlockEntry,
   }), [
     adminFetch, ready, coverage, reloadCoverage, tagger, restampBlockMarks,
-    likeIndex, liking, toggleLike, clearLikes,
+    likeIndex, liking, clearingLikes, toggleLike, clearLikes,
     selected, toggleSelect, toggleAllRows, clearSelection,
     playlists, plBusy, addSelectedToPlaylist,
     vocab, seedVocab, ensureVocab,

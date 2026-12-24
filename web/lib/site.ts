@@ -1,9 +1,5 @@
-// Public site origin: the source of truth for absolute URLs in metadata,
-// OG/Twitter cards, robots and the sitemap. Resolved at RUNTIME (every route
-// emitting an absolute URL is force-dynamic) because one generic GHCR image is
-// shared by every operator and a baked domain gives localhost URLs.
-// NEXT_PUBLIC_SITE_URL is a fallback for older configs; the dev default keeps
-// `metadataBase` valid locally.
+// Resolve SITE_URL at runtime so the shared Docker image uses each install's domain.
+// NEXT_PUBLIC_SITE_URL supports older configs.
 export const SITE_URL = (
   process.env.SITE_URL ||
   process.env.NEXT_PUBLIC_SITE_URL ||
@@ -23,6 +19,11 @@ function isOfficialHost(url: string): boolean {
     return false;
   }
 }
+
+// True only on the project's own hostname. SUBWAVE_INDEX_ALL does not count: an
+// operator who opts their install into indexing has not opted into the
+// project's own advertising (the landing footer, components/landing/Sections.tsx).
+export const IS_OFFICIAL_HOST = isOfficialHost(SITE_URL);
 
 // True when this install IS the official site, or SUBWAVE_INDEX_ALL=1.
 // Every install serves the same marketing/docs/news pages, so non-official ones

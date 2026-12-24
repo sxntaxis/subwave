@@ -18,9 +18,15 @@ export const SHOW_ID_RE = /^[a-z0-9_]{3,32}$/;
 export const SHOWS_LIMIT = 64;
 export const SHOW_NAME_MAX = 60;
 export const SHOW_TOPIC_MAX = 2000;
+// Listener-facing blurb (#2358): plain text, the show's twin of a persona's
+// tagline. `topic` stays the DJ's brief; this one never reaches a prompt.
+export const SHOW_DESCRIPTION_MAX = 300;
 export const GUESTS_PER_SHOW = 3;
 export const PLAYLISTS_PER_SHOW = 10;
 export const EXCLUDED_PLAYLISTS_PER_SHOW = 10;
+// Per-show jingle filenames / bed names the automatic draws may use (#1875, #1188).
+export const SHOW_IMAGING_ALLOWLIST_MAX = 64;
+const SHOW_IMAGING_ITEM_MAX = 128;
 // Per-attribute ceiling on the multi-value music filters (#929).
 export const SHOW_FILTER_VALUES_MAX = 15;
 export const SHOW_GENRE_MAX = 64;
@@ -47,10 +53,35 @@ export const SHOW_MIN_TRACK_LENGTH_MAX = 3600;
 export const SHOW_ENERGY = ['low', 'medium', 'high'] as const;
 export const SHOW_VOCALS = ['instrumental', 'vocal'] as const;
 
+// What an era-suspect album IS, set (or confirmed) by the operator in Library →
+// Era and pre-filled from the title (music/album-kind.ts). Declared here, not
+// there, because a show can leave out whole kinds (`excludedAlbumKinds`) and
+// schema modules import only zod. Order is the admin dropdown's.
+export const ALBUM_KINDS = [
+  'best-of', 'themed', 'label', 'dj-mix', 'dj-choice', 'original-album', 'reissue',
+  'soundtrack', 'tribute', 'chart', 'live', 'box-set', 'sampler',
+] as const;
+export type AlbumKind = (typeof ALBUM_KINDS)[number];
+export const ALBUM_KIND_LABELS: Record<AlbumKind, string> = {
+  'best-of': 'Best Of',
+  themed: 'Themed Compilation',
+  label: 'Label Compilation',
+  'dj-mix': 'DJ Mix',
+  'dj-choice': 'DJ Choice',
+  'original-album': 'Original Album',
+  reissue: 'Reissue or Remaster',
+  soundtrack: 'Soundtrack',
+  tribute: 'Tribute or Covers',
+  chart: 'Chart or Dated Hits',
+  live: 'Live or Festival',
+  'box-set': 'Box Set',
+  sampler: 'Sampler or Promo',
+};
+
 export type EraWindow = { fromYear: number | null; toYear: number | null };
 
 /**
- * Everything a show can only be judged against from outside itself. Three fields
+ * Everything a show can only be judged against from outside itself. Four fields
  * are NULLABLE and null always means "this caller cannot check that rule", which
  * is how the lenient load path and the strict save path share one schema:
  *
@@ -58,12 +89,12 @@ export type EraWindow = { fromYear: number | null; toYear: number | null };
  *   - `themeIds: null` — load has no theme registry; a stale id is harmless.
  *   - `minTrackSeconds: null` — the crossfade-derived floor under BOTH
  *     maxTrackSeconds and minTrackLengthSeconds; load clamps to hard bounds.
- *
- * `personaIds` is NOT nullable: a show whose host does not exist has no owner on
- * either path (strict throws, lenient drops the row).
+ *   - `personaIds: null` — a shape-only caller cannot know the effective roster
+ *     when the same patch may replace it. The strict save path supplies the
+ *     resolved roster and remains the membership chokepoint.
  */
 export interface ShowSchemaContext {
-  personaIds: string[];
+  personaIds: string[] | null;
   moodNames: string[] | null;
   themeIds: string[] | null;
   minTrackSeconds: number | null;
@@ -116,6 +147,13 @@ function showStringList(opts: {
       }),
   );
 }
+
+// Per-show jingle filenames / bed names: same shape on save and on load.
+const IMAGING_ALLOWLIST_REPAIR = { max: SHOW_IMAGING_ALLOWLIST_MAX, itemMax: SHOW_IMAGING_ITEM_MAX };
+const imagingAllowlist = () => showStringList({
+  ...IMAGING_ALLOWLIST_REPAIR,
+  overflowError: `must have at most ${SHOW_IMAGING_ALLOWLIST_MAX} entries`,
+});
 
 // One era-window year bound, shared by showYear and the load path's
 // repairEraWindow. null / '' means "open end"; a numeric string is accepted
@@ -242,7 +280,7 @@ function showObjectSchema(ctx: ShowSchemaContext) {
       ),
       personaId: z
         .string({ error: 'Pick a host persona' })
-        .refine((v) => ctx.personaIds.includes(v), 'must reference an existing persona'),
+        .refine((v) => ctx.personaIds == null || ctx.personaIds.includes(v), 'must reference an existing persona'),
       // Host exclusion and dedupe happen in the object transform below.
       guestPersonaIds: z.preprocess(
         nullToUndefined,
@@ -250,12 +288,18 @@ function showObjectSchema(ctx: ShowSchemaContext) {
           .array(
             z
               .string()
-              .refine((v) => ctx.personaIds.includes(v), 'must reference existing personas'),
+              .refine(
+                (v) => ctx.personaIds == null || ctx.personaIds.includes(v),
+                'must reference existing personas',
+              ),
           )
           .max(GUESTS_PER_SHOW, `must have at most ${GUESTS_PER_SHOW} entries`)
           .default([]),
       ),
       banter: showBool(),
+      // Long skill segments may take a genuine music-free break. This is a
+      // show-level opt-in: unscheduled/autonomous programming keeps ducking.
+      pauseTalk: showBool(),
       programme: showBool(),
       // Free text, resolved against the live skill catalog at air time.
       segmentSkill: z.preprocess(
@@ -266,6 +310,7 @@ function showObjectSchema(ctx: ShowSchemaContext) {
           .max(SHOW_SEGMENT_SKILL_MAX, `must be ${SHOW_SEGMENT_SKILL_MAX} characters or fewer`)
           .default(''),
       ),
+      preparationSkill: z.preprocess(nullToUndefined, z.string().trim().max(SHOW_SEGMENT_SKILL_MAX).default('')),
       // Empty means "Any": the autonomous dominantMood chain applies on air.
       moods: showStringList({
         max: SHOW_FILTER_VALUES_MAX,
@@ -383,18 +428,62 @@ function showObjectSchema(ctx: ShowSchemaContext) {
       // The window is counted AFTER strict locks and excluded playlists, in
       // music/show-recency.ts.
       playlistExhaust: showBool(),
+      // Play in order: picks walk the anchor top to bottom (several playlists
+      // back to back, in playlistIds order), resume where the last airing left
+      // off and wrap at the end. A NO-OP without `playlistStrict`, for the same
+      // reason as playlistExhaust: a soft anchor mixes other tracks in, so a
+      // running order has nothing to be true of. Supersedes playlistExhaust
+      // when on. The walk and its position live in music/playlist-order.ts.
+      playlistInOrder: showBool(),
       excludedPlaylistIds: showStringList({
         max: EXCLUDED_PLAYLISTS_PER_SHOW,
         overflowError: `must have at most ${EXCLUDED_PLAYLISTS_PER_SHOW} entries`,
+      }),
+      // A clean show: tracks tagged explicit stay off air (music/explicit-policy.ts).
+      // Stands alone, not one of the filters filtersStrict governs.
+      excludeExplicit: showBool(),
+      // Album kinds this show never plays (Library → Era sets a kind per album),
+      // e.g. 'dj-mix': a track cut out of a continuous mix starts and ends
+      // mid-blend. Hard-dropped with the excluded playlists
+      // (show-playlist.resolveExcludedPlaylistIds). [] = no constraint.
+      excludedAlbumKinds: showStringList({
+        max: ALBUM_KINDS.length,
+        values: ALBUM_KINDS,
+        overflowError: `must have at most ${ALBUM_KINDS.length} entries`,
       }),
       // Organisation only, declared LAST so persisted key order is unchanged.
       // Unlike every other list here a bad entry is REFUSED rather than dropped:
       // a tag is typed by hand and must not vanish on save. The load twin
       // (repairShowTags) drops instead.
       tags: showTags,
+      // Imaging allowlists: jingle filenames and bed names the automatic draws
+      // may use while this show is on air. Empty = every one. Shape-checked
+      // only, like playlistIds: a deleted entry matches nothing at pick time.
+      allowedJingles: imagingAllowlist(),
+      allowedBeds: imagingAllowlist(),
+      // What listeners read on the schedule and the On Now card (#2358). ''
+      // means "not set": listener surfaces fall back to `topic`. Never read by
+      // a model path; `topic` alone is the DJ's brief. Declared last so the
+      // persisted key order is otherwise unchanged.
+      description: z.preprocess(
+        nullToUndefined,
+        z
+          .string()
+          .trim()
+          .max(SHOW_DESCRIPTION_MAX, `description must be 0-${SHOW_DESCRIPTION_MAX} chars`)
+          .default(''),
+      ),
+      // Listener requests closed while this show is on air (a live set, an
+      // album played start to finish). Off by default, and off is requests as
+      // they always were. The decision is util/requests-open.ts; operator
+      // pushes never pass through it. Declared last for the key order.
+      closeRequests: showBool(),
     })
     // Needs two fields at once, so it cannot live on guestPersonaIds.
     .check((c) => {
+      if (c.value.preparationSkill && c.value.preparationSkill === c.value.segmentSkill) {
+        c.issues.push({ code: 'custom', input: c.value.segmentSkill, path: ['segmentSkill'], message: 'must differ from the show preparation skill' });
+      }
       if (c.value.guestPersonaIds.includes(c.value.personaId)) {
         c.issues.push({
           code: 'custom',
@@ -501,9 +590,15 @@ export function repairShowForLoad(
     id: typeof raw.id === 'string' && SHOW_ID_RE.test(raw.id) ? raw.id : undefined,
     name: typeof raw.name === 'string' ? raw.name.trim().slice(0, SHOW_NAME_MAX) : undefined,
     topic: typeof raw.topic === 'string' ? raw.topic.slice(0, SHOW_TOPIC_MAX) : undefined,
-    segmentSkill: typeof raw.segmentSkill === 'string'
+    // Trimmed before the cut, unlike topic: the schema trims too, so an
+    // untrimmed 300-char cut could still overflow after a leading space.
+    description: typeof raw.description === 'string'
+      ? raw.description.trim().slice(0, SHOW_DESCRIPTION_MAX)
+      : undefined,
+    segmentSkill: typeof raw.segmentSkill === 'string' && raw.segmentSkill.trim() !== (typeof raw.preparationSkill === 'string' ? raw.preparationSkill.trim() : '')
       ? raw.segmentSkill.trim().slice(0, SHOW_SEGMENT_SKILL_MAX)
       : undefined,
+    preparationSkill: typeof raw.preparationSkill === 'string' ? raw.preparationSkill.trim().slice(0, SHOW_SEGMENT_SKILL_MAX) : undefined,
     themeId: typeof raw.themeId === 'string'
       ? raw.themeId.trim().slice(0, SHOW_THEME_ID_MAX)
       : undefined,
@@ -540,8 +635,16 @@ export function repairShowForLoad(
     // than failing the show. Non-array reads as absent (schema's [] default).
     tags: repairShowTags(raw.tags),
     playlistIds: repairShowStringList(raw.playlistIds, { max: PLAYLISTS_PER_SHOW }),
+    // An unknown kind is dropped, never fatal: a show that stops leaving one
+    // kind out beats a show that stops loading.
+    excludedAlbumKinds: repairShowStringList(raw.excludedAlbumKinds, {
+      max: ALBUM_KINDS.length,
+      values: ALBUM_KINDS,
+    }),
     excludedPlaylistIds: repairShowStringList(raw.excludedPlaylistIds, {
       max: EXCLUDED_PLAYLISTS_PER_SHOW,
     }),
+    allowedJingles: repairShowStringList(raw.allowedJingles, IMAGING_ALLOWLIST_REPAIR),
+    allowedBeds: repairShowStringList(raw.allowedBeds, IMAGING_ALLOWLIST_REPAIR),
   };
 }

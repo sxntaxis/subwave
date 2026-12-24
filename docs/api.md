@@ -22,9 +22,10 @@ tabs:
   setup is offered as the local-only alternative.
 - **Integrations** — the stream URLs (with live on/off state per mount),
   now-playing feeds, and paste-ready recipes for **Music Assistant** and **Home
-  Assistant**.
+  Assistant**. To send listener requests from a Home Assistant dashboard or
+  from Assist, see [Request a song from Home Assistant](./homeassistant/README.md).
 - **Webhooks** — the push direction: register outbound HTTP POSTs that fire on
-  station events (track changes, requests, on-air segments), with every payload
+  station events (track changes, likes, requests, on-air segments), with every payload
   shape documented.
 
 ## Building a public station page
@@ -43,6 +44,18 @@ an admin credential:
   than `activePersonaId` behind the mic).
 - `GET /now-playing` — the current track, plus `context.activeShow` with the
   live show's host and guests already hydrated.
+- `GET /lyrics/current` — lyrics for the track a listener is hearing, when the
+  operator has the Lyrics panel on (see **Lyrics** below).
+- `GET /now-playing/peaks` — waveform bars for the track a listener is hearing
+  (see **Waveform bars** below).
+
+**Show text for listeners.** A show carries two pieces of text. `description`
+(up to 300 characters, `''` when the operator has not set one) is written for
+listeners. `topic` is the DJ's brief: instructions written for the model, often
+long. Show `description` when it is non-empty and fall back to `topic` when it is
+empty, which is what the web player does. Both `/schedule`'s shows and
+`/now-playing`'s `context.activeShow` carry both fields; `description` is absent
+from an older controller, so treat a missing key as empty.
 
 **Persona souls are opt-in.** A persona's `soul` is its system prompt rather
 than a written bio, so the roster-wide reads above publish it only when the
@@ -67,6 +80,17 @@ each one:
   without handing it the admin console.
 - **admin** — HTTP Basic with `ADMIN_USER` / `ADMIN_PASS`. `/dj/*`, `/library/*`,
   `/settings`, `/sfx`, `/jingles`, and everything else operational.
+  Ten different wrong passwords lock the client for 15 minutes: a `429` with
+  `Retry-After` and `{"code":"admin_locked"}`, which refuses the right password
+  too. Re-sending one wrong password counts once. A client that draws its own
+  sign-in form checks a password with `GET /admin-auth` (`204` when right, a
+  `401` with no Basic challenge when wrong). Once three or fewer tries are left,
+  that `401` carries `X-Admin-Attempts-Remaining` (`3` down to `0`, where `0` is
+  the try that locked), so the form can warn before the lock. Earlier wrong
+  tries carry no count. Every route behind the same sign-in gate
+  (`requireAdminUi`) sends it the same way, which is `GET /admin-auth` and the
+  console's `GET /geocode`; no ordinary admin route does. See
+  [the login recovery notes](updating.md#the-admin-console-wont-accept-your-login).
 
 A station-gated read takes the password in any of three carriers, tried in that
 order:
@@ -88,6 +112,183 @@ them here would quietly widen the gate.
 Failed attempts on a station-gated read are rate-limited per IP (20 per 15
 minutes) in their **own** counter — spending them cannot lock a listener out of
 the player's password box, which has a separate one.
+
+## Listener requests
+
+`POST /request` takes a listener's free-text request (see the Connect page for
+the receipt and `GET /request/:id` polling). A client can tell whether the
+request line is open **before** a listener types, from `GET /state` →
+`requests`. This field is a public contract:
+
+```json
+{ "requests": { "open": true } }
+```
+
+```json
+{
+  "requests": {
+    "open": false,
+    "reason": "show",
+    "message": "Requests are closed during Harbour Session. They reopen when the show ends."
+  }
+}
+```
+
+- `open: true` carries nothing else. `open: false` always carries `reason`
+  and `message`, and nothing else.
+- `reason` is `"station"` (the operator turned requests off for the station:
+  **Settings → Station → Listener requests**, or `REQUESTS_DISABLED`) or
+  `"show"` (the show on air, by schedule or takeover, has **Close listener
+  requests** on). The station switch wins when both apply.
+- `message` is the line to show in place of the request form: one line of
+  plain text, never markup, ready to show as it is. Render it as text, not
+  HTML, since it can carry the operator's show name. The lines are
+  `Requests are temporarily closed.` for `station`, and
+  `Requests are closed during <show>. They reopen when the show ends.` for
+  `show` (`Requests are closed during this show. They reopen when it ends.`
+  for a show with no name). When the show after it closes requests too, the
+  `show` line makes no promise to reopen:
+  `Requests are closed during <show>, and the show after it keeps them closed.`
+  Show the line you are given rather than rebuilding it from `reason`.
+- **A missing `requests` field means open.** A controller from before this
+  field publishes none, and its `POST /request` still answers for itself.
+- The field follows the clock and the schedule: when a closing show starts or
+  ends, by the weekly grid or a takeover, the next `GET /state` says so, with
+  no restart. A request accepted before a closing show starts that would air
+  inside it is dropped before it airs, though its `GET /request/:id` status
+  still reads as accepted. Players poll `/state` every 5 s, so a client's copy can lag by
+  its own poll interval.
+
+`GET /state` and `POST /request` read one decision. Whenever `requests.open`
+is `false`, `POST /request` answers `503 { "success": false, "message" }` with
+the same `message`, before it looks anything up. The reverse does **not** make
+every request succeed: `POST /request` can still answer `503` while `/state`
+says open, when nobody is tuned in (the DJ is on autopilot and the request
+line reopens the moment someone listens), or while the operator has the station
+off air. That pause is left out of
+`requests` on purpose: the client asking is often the first listener, and
+showing them a closed line would be wrong the moment they tune in. Handle a
+`503` from `POST /request` by showing its `message`, whatever `/state` said.
+The usual `400` and `429` answers apply as well.
+
+## Lyrics
+
+`GET /lyrics/current` serves lyrics to listener-facing players and custom
+skins. It is on by default, and the operator can turn it off under **Settings →
+Listeners → Lyrics** (`settings.lyrics.enabled`); while off it answers `403` and
+`GET /state` carries `lyrics: { enabled: false }`, which is how a skin knows to
+hide its panel. It is
+a **station** read, gated like `/similar-tracks`: open on a public station, and
+on a private one it needs the station password (`x-station-auth` header).
+
+A listener hears the stream `stream.bufferSeconds` behind the live edge, so a
+player passes the track it is showing as `?songId=` (now-playing's
+`subsonic_id`). The station answers for the on-air track or one of the three
+before it, and refuses anything older with `409`. Without `songId` it answers
+for the on-air track.
+
+```json
+{
+  "songId": "abc123",
+  "synced": true,
+  "offsetMs": 0,
+  "lines": [
+    { "startMs": 12500, "text": "First lyric line" },
+    { "startMs": 15300, "text": "Second lyric line" }
+  ],
+  "source": "music-server",
+  "pending": false
+}
+```
+
+- `startMs` is on the **played** timeline: when the dead-air trim cut a silent
+  head off the track, the lines are already moved back by the same amount, so a
+  player compares them with elapsed time since the track started. Untimed
+  lines carry `null` and `synced` is `false`.
+- `offsetMs` is the station's correction for this track's lyric file, set by
+  the operator. It is not folded into the lines; a player adds it at render
+  time: `effectiveElapsedMs = elapsedSinceTrackStartMs + offsetMs`. Positive
+  advances the highlighting, negative delays it.
+- Empty `lines` means the track has no lyrics, or the item is not a library
+  track (`songId: null`). Instrumental placeholders (`[au: instrumental]`) count
+  as no lyrics, and so does a music server without the OpenSubsonic lyrics
+  endpoint (it answers that call with HTTP 404 or 501).
+- `503` means the music server did not answer. It is never "no lyrics": retry
+  after the `Retry-After` seconds.
+- `source` is where the lines came from: `music-server`, or `lrclib` (below).
+  It is `null` when there are no lines. A player can credit LRCLIB with it.
+- `pending: true` means the station is still looking the track up on LRCLIB and
+  the answer may improve, so ask again after a few seconds. Both fields are
+  optional: a station from before the fallback omits them.
+
+**The LRCLIB fallback.** With **Settings → Listeners → Lyrics panel → LRCLIB
+fallback** on (`settings.lyrics.lrclib`, on by default, and only while the
+panel itself is on), a track whose music-server lyrics are untimed or missing is
+looked up on [LRCLIB](https://lrclib.net) when it joins the queue, and again
+when it goes on air if that first try failed. That sends the
+track's artist, title, album and length to lrclib.net, or to `LRCLIB_URL` for a
+self-hosted instance. Only a file within 2 seconds of the track's length is
+used, so a different cut is not timed against this one. The music server's
+timed lyrics always win, and LRCLIB lyrics reach this panel only, never the
+DJ's vocal timing. The station remembers each answer, so a track is asked about
+once (a miss again after 30 days). The station offset and the trim shift apply
+to LRCLIB lines exactly as to the music server's.
+
+The operator sets the correction with `PUT /lyrics/offsets/:trackId` (admin),
+body `{ "offsetMs": 2900 }`, a whole number from `-30000` to `30000`; `0`
+clears it. It applies to every listener. The Classic and Drift players show
+synced lyrics on the stage (Classic beside the track info, Drift as the centre of
+the page), and their timing controls (beside **♪ Lyrics**) offer this control to
+a browser signed in to the admin console. A listener hides or shows lyrics with
+the lyrics button beside the track, or `L`. The native app shows them on its Live
+page under a one-row track header, applies this offset, and offers only the
+device's own timing nudge, since it has no admin sign-in.
+
+## Waveform bars
+
+`GET /now-playing/peaks?n=120&songId=…` gives a player the real shape of the
+track it is playing, for drawing under its seek bar. It is a **station** read,
+gated like `/lyrics/current`: open on a public station, and on a private one it
+needs the station password.
+
+```json
+{
+  "id": "abc123",
+  "play": "on-air",
+  "peaks": [0.12, 0.31, 0.88, 1, 0.94, 0.4],
+  "durationMs": 164000,
+  "scale": "loudness",
+  "cueInMs": 850,
+  "cueOutMs": null
+}
+```
+
+- The bars are the same ones the admin's `GET /library/track/:id/peaks` gives
+  when it names no range (its close view, `scale: "rms"`, is never answered here):
+  `n` bars (default 200, 1–2000) from 0 to 1 across the **whole file**, 0 to
+  `durationMs`. `scale: "loudness"` means a bar is short-term loudness as an
+  amplitude against the track's own loudest point, so it shows the track's
+  shape (intro, breakdown, drop, fade) rather than its transients. Draw only a
+  scale you know.
+- `songId` is the track the player is showing (now-playing's `subsonic_id`).
+  The station answers for the on-air track, one of the three plays before it,
+  or the first row up next on `GET /state`, and `play` says which (`on-air`,
+  `recent`, `next`). Anything else gets a `409`, so the read cannot walk the
+  library. Without `songId` it answers for the on-air track.
+- `cueInMs` and `cueOutMs` are the span of the file this play airs, after the
+  dead-air trim, a length cap, a show-boundary fade or a blend. `null` means
+  the file's own start or end. The listener's clock (elapsed since the track
+  started) is file time less `cueInMs`, so the playhead sits at
+  `cueInMs + elapsedMs` on the bars. For `play: "next"` they are a forecast
+  until the track airs.
+- `peaks: null` with a `reason` (`not-measured`, `no-curve` or `too-short`)
+  means the station has no curve for this track: keep a stand-in. The curve
+  comes from the whole-file analysis pass, which is opt-in
+  (`ANALYZE_WHOLE_FILE=1`), so on a station that has not run it every track
+  answers `not-measured`. `404` means the track is not in the library.
+- The answer holds for the whole play. It carries an `ETag` and
+  `Cache-Control: private, no-cache`, so fetch it once when the track changes,
+  not on every poll; a repeat with `If-None-Match` gets a `304`.
 
 ## OpenAPI
 

@@ -25,8 +25,31 @@ export const PERSONA_LIMIT = 48;
 export const PERSONA_NAME_MAX = 40;
 export const PERSONA_TAGLINE_MAX = 80;
 export const PERSONA_LANGUAGE_MAX = 60;
+// HALF the composed-style budget, and that is the whole derivation.
+//
+// The 300 this replaces equalled `VOICE_STYLE_MAX` — the entire budget
+// `geminiStyle()` composes for one render — so a directive at the cap consumed
+// all of it and `budget = max(0, 300 - operator - station)` left the persona's
+// character excerpt at zero. Every station with a pronunciation note lost the
+// character on every segment, silently, with no error anywhere.
+//
+// It is NOT a provider limit. `speech_metadata.style` has no documented
+// per-field cap, and rendering with 300 / 1000 / 3000 / 6000-character styles all
+// returned 200 against both models in MODELS. The ceiling that matters is local:
+// operator directive first, station note second, character excerpt with whatever
+// is left. 300 therefore could never be right, because it is the total.
+//
+// Half the budget leaves the other half to the two things this must not crowd
+// out. With a typical station note that is a ~130-character character excerpt —
+// enough to read as character — and the note is still honoured in full, because
+// only the excerpt is budget-limited.
+export const PERSONA_VOICE_STYLE_MAX = 150;
 // A soul rides in the system prompt on every call: a per-call token cost.
 export const PERSONA_SOUL_MAX = 2000;
+// Unlike Soul, musical leanings are a compact backstage selection cue. Keeping
+// this deliberately shorter prevents a second persona prompt from growing into
+// an unbounded editorial brief on every pick.
+export const PERSONA_MUSIC_LEAN_MAX = 500;
 export const PERSONA_SKILLS_LIMIT = 64;
 
 // Freeform organisation tags. Third copy of one pattern (skill.ts, show.ts) —
@@ -49,6 +72,11 @@ export const PERSONA_SCRIPT_LENGTHS = [
   'extended',
   'storyteller',
 ] as const;
+
+// Station IDs can use operator-written lines instead of improvising.
+export const PERSONA_IDENT_MODES = ['improvise', 'verbatim'] as const;
+export const PERSONA_IDENT_LINES_LIMIT = 20;
+export const PERSONA_IDENT_LINE_MAX = 300;
 
 // 'natural' (default) is the ordinary between-track link; 'announce' is exactly
 // "This is <artist>." Absent/invalid → 'natural', so an upgrade is unchanged.
@@ -82,6 +110,7 @@ export const TTS_ENGINES = [
   'pocket-tts',
   'cloud',
   'remote',
+  'gemini',
 ] as const;
 
 /**
@@ -102,6 +131,38 @@ export const PERSONA_TTS_ENGINES = [PERSONA_TTS_INHERIT, ...TTS_ENGINES] as cons
  * chosen without knowing the engine fails the synth or 400s there.
  */
 export const TTS_INHERITABLE_VOICE_ENGINES = ['piper', 'kokoro'] as const;
+
+// ── Gemini TTS vocabularies ──────────────────────────────────────────────────
+//
+// MODELS — verified through the EXACT request gemini.ts builds (`/interactions`
+// with a `speech_metadata` annotation AND a `speech_config` voice), because a
+// model that synthesises audio through generateContent can still 400 on every
+// render through this engine. The engine always sends a speech annotation,
+// because per-persona voiceStyle is sent on every turn:
+//
+//   gemini-3.1-flash-tts-preview  -> "Speech metadata is not supported for this model."
+//   gemini-2.5-flash-preview-tts -> "Speech annotations are not supported for model"
+//   gemini-2.5-pro-preview-tts   -> "Speech annotations are not supported for model"
+//
+// They are deliberately ABSENT rather than offered-and-broken. Unlocking them
+// means the engine has to omit an empty annotation, which it cannot do while a
+// persona's voiceStyle may be set — a separate decision, not a dropdown entry.
+//
+// VOICES — the 30 prebuilt studio voices, verified by rendering through each.
+// `GET /v1beta/voices` is NOT the source: it is the Live/native-audio catalogue
+// (1000 rows, 198 unique), which omits Puck/Zephyr/Kore entirely.
+export const GEMINI_TTS_MODELS = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+] as const;
+
+export const GEMINI_TTS_VOICES = [
+  'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede',
+  'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba',
+  'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar',
+  'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi',
+  'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat',
+] as const;
 
 export const TTS_CLOUD_PROVIDERS = [
   'openai',
@@ -143,6 +204,22 @@ export function clampTtsSpeed(v: unknown): number {
   if (!Number.isFinite(n)) return TTS_SPEED_DEFAULT;
   const c = Math.max(TTS_SPEED_MIN, Math.min(TTS_SPEED_MAX, n));
   return Math.round(c * 20) / 20;
+}
+
+/** Bounds-clamp an effective speech rate without snapping it back to the saved
+ *  controls' 0.05 grid. Products such as 0.90 engine x 1.15 persona are real
+ *  1.035x rates, as are the non-grid daypart/show factors applied on air. */
+export function clampEffectiveTtsSpeed(v: unknown): number {
+  if (v === null || v === undefined || v === '') return TTS_SPEED_DEFAULT;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return TTS_SPEED_DEFAULT;
+  return Math.max(TTS_SPEED_MIN, Math.min(TTS_SPEED_MAX, n));
+}
+
+/** Compose the two saved speed controls for a deterministic persona preview.
+ *  Live programme pacing is deliberately a separate, on-air-only factor. */
+export function composeTtsControlSpeeds(engineSpeed: unknown, personaSpeed: unknown): number {
+  return clampEffectiveTtsSpeed(clampTtsSpeed(engineSpeed) * clampTtsSpeed(personaSpeed));
 }
 
 export interface TtsVoiceSlot {
@@ -228,10 +305,12 @@ export function ttsVoiceSlotSchema(where: string, opts?: { allowInherit?: boolea
       } else if (voice.length < 1 || voice.length > TTS_VOICE_MAX) {
         return fail(`${where}.voice must be 1-${TTS_VOICE_MAX} chars`);
       }
-    } else if (engine === 'remote' || engine === PERSONA_TTS_INHERIT) {
-      // remote: sidecar-interpreted ids. inherit: no engine is known yet, so no
-      // per-engine rule can apply (resolvePersonaVoiceSlot decides at speak
-      // time). Both leave only the length cap, and empty is valid.
+    } else if (engine === 'remote' || engine === 'gemini' || engine === PERSONA_TTS_INHERIT) {
+      // remote: sidecar-interpreted ids. gemini: a Google voice name, or a
+      // designed/replicated `voice_…`/`voicekey_…` handle, or empty for the
+      // station floor. inherit: no engine is known yet, so no per-engine rule
+      // can apply (resolvePersonaVoiceSlot decides at speak time). All three
+      // leave only the length cap, and empty is valid.
       if (voice.length > TTS_VOICE_MAX) {
         return fail(`${where}.voice must be 0-${TTS_VOICE_MAX} chars`);
       }
@@ -308,6 +387,9 @@ export function repairTtsVoiceSlot(raw: unknown, opts?: { allowInherit?: boolean
     engine !== 'chatterbox' &&
     engine !== 'piper' &&
     engine !== 'remote' &&
+    // gemini reads a Google voice id (or empty = the station floor), so a
+    // Kokoro id here would be spoken as gibberish rather than merely unused.
+    engine !== 'gemini' &&
     engine !== PERSONA_TTS_INHERIT
   ) {
     voice = 'bf_isabella';
@@ -319,6 +401,57 @@ export function repairTtsVoiceSlot(raw: unknown, opts?: { allowInherit?: boolean
     gainDb: clampTtsGain(r.gainDb),
     speed: clampTtsSpeed(r.speed),
   };
+}
+
+/**
+ * A persona's own RESCUE voice (#2029): the engine + voice its lines take when
+ * its own engine fails, tried before the station-wide `settings.tts.fallback`.
+ * Voice identity only. Credentials always come from the station's `tts.*`
+ * blocks, and the persona's own `tts` is never forwarded to a rescue (#1793).
+ *
+ * Same shape as the station slot: no gainDb/speed (a third trim on a rescue
+ * would be a level surprise nobody configured) and no `enabled` flag — null is
+ * "none".
+ */
+export interface PersonaFallbackVoice {
+  engine: string;
+  cloudProvider: string;
+  voice: string;
+}
+
+/** Strict `fallbackVoice`: absent/null → null, else the shared voice-slot rules
+ *  WITHOUT `inherit` (a rescue cannot follow the station, the same rule as
+ *  `tts.fallback`), projected to engine + provider + voice. */
+const personaFallbackVoice = z
+  .unknown()
+  .optional()
+  .transform((raw, ctx): PersonaFallbackVoice | null => {
+    if (raw == null) return null;
+    // An absent provider reads as 'openai' only where it is unused (every
+    // engine but cloud), so `{engine: 'gemini', voice: 'Kore'}` saves. A cloud
+    // rescue must name its provider: defaulting it would quietly point an
+    // ElevenLabs station's rescue at OpenAI.
+    const r = (typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const parsed = ttsVoiceSlotSchema('fallbackVoice').safeParse(
+      r.engine === 'cloud' ? r : { ...r, cloudProvider: r.cloudProvider ?? 'openai' },
+    );
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ code: 'custom', message: issue.message });
+      }
+      return z.NEVER;
+    }
+    const { engine, cloudProvider, voice } = parsed.data;
+    return { engine, cloudProvider, voice };
+  });
+
+/** The lenient LOAD-path twin: anything the strict field refuses becomes null.
+ *  Deliberately NOT repaired onto a piper/kokoro floor — inventing a rescue
+ *  voice the operator never chose is worse than having none. */
+export function repairPersonaFallbackVoice(raw: unknown): PersonaFallbackVoice | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = personaFallbackVoice.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 // Explicit null reads as "absent" on every OPTIONAL field; zod's `.default()`
@@ -349,15 +482,21 @@ export interface PersonaParsed {
   tagline: string;
   frequency: string;
   scriptLength: string;
+  identMode: 'improvise' | 'verbatim';
+  identLines: string[];
   djMode: boolean;
   linkStyle: string;
   humour: number;
   localColour: number;
   warmth: number;
   soul: string;
+  musicLean: string;
   language: string;
+  voiceStyle: string;
+  alsoSpeaks: string;
   avatar: string;
   tts: TtsVoiceSlot;
+  fallbackVoice: PersonaFallbackVoice | null;
   skills: string[] | null;
   tags: string[];
 }
@@ -407,6 +546,9 @@ export const personaSchema = z
   .object({
     name: personaCoercedText('name', 1, PERSONA_NAME_MAX),
     soul: personaCoercedText('soul', 1, PERSONA_SOUL_MAX),
+    // A private, music-specific editorial preference. It never changes the
+    // presenter's voice and never overrides show filters or safety policy.
+    musicLean: personaCoercedText('musicLean', 0, PERSONA_MUSIC_LEAN_MAX),
     tagline: personaCoercedText('tagline', 0, PERSONA_TAGLINE_MAX),
     // Optional free text. Absent/empty → '' (English, no directive injected).
     // Unlike name/soul this REFUSES a non-string instead of coercing.
@@ -416,6 +558,22 @@ export const personaSchema = z
         .string({ error: 'language must be a string' })
         .trim()
         .max(PERSONA_LANGUAGE_MAX, `language must be 0-${PERSONA_LANGUAGE_MAX} chars`)
+        .default(''),
+    ),
+    voiceStyle: z.preprocess(
+      personaNullToUndefined,
+      z.string({ error: 'voiceStyle must be a string' }).trim()
+        .max(PERSONA_VOICE_STYLE_MAX, `voiceStyle must be 0-${PERSONA_VOICE_STYLE_MAX} chars`)
+        .default(''),
+    ),
+    // Languages a multilingual DJ mixes INTO `language`, comma-separated.
+    // '' = one language. Read only by settings/persona.ts personaLanguages.
+    alsoSpeaks: z.preprocess(
+      personaNullToUndefined,
+      z
+        .string({ error: 'alsoSpeaks must be a string' })
+        .trim()
+        .max(PERSONA_LANGUAGE_MAX, `alsoSpeaks must be 0-${PERSONA_LANGUAGE_MAX} chars`)
         .default(''),
     ),
     frequency: z.enum(PERSONA_FREQUENCIES, {
@@ -428,6 +586,24 @@ export const personaSchema = z
           error: `scriptLength must be one of: ${PERSONA_SCRIPT_LENGTHS.join(', ')}`,
         })
         .default('concise'),
+    ),
+    identMode: z.preprocess(
+      personaNullToUndefined,
+      z.enum(PERSONA_IDENT_MODES, {
+        error: `identMode must be one of: ${PERSONA_IDENT_MODES.join(', ')}`,
+      }).default('improvise'),
+    ),
+    identLines: z.preprocess(
+      personaNullToUndefined,
+      z.array(z.string({ error: 'identLines must contain strings' }), {
+        error: 'identLines must be an array of strings',
+      })
+        .transform(items => items.map(line => line.trim()).filter(Boolean))
+        .refine(items => items.length <= PERSONA_IDENT_LINES_LIMIT,
+          `identLines must be at most ${PERSONA_IDENT_LINES_LIMIT} lines`)
+        .refine(items => items.every(line => line.length <= PERSONA_IDENT_LINE_MAX),
+          `identLines must be at most ${PERSONA_IDENT_LINE_MAX} chars per line`)
+        .default([]),
     ),
     // Absent → false. Present must be a real boolean (unlike a show's `=== true`
     // booleans): the strict path has always refused a non-boolean here.
@@ -467,6 +643,7 @@ export const personaSchema = z
         .transform((v) => v ?? ''),
     ),
     tts: ttsVoiceSlotSchema('tts', { allowInherit: true }),
+    fallbackVoice: personaFallbackVoice,
     // Absent → null ("all skills", the legacy default).
     skills: z.preprocess(
       personaNullToUndefined,
@@ -508,15 +685,21 @@ export const personaSchema = z
       tagline: p.tagline,
       frequency: p.frequency,
       scriptLength: p.scriptLength,
+      identMode: p.identMode,
+      identLines: p.identLines,
       djMode: p.djMode,
       linkStyle: p.linkStyle,
       humour: p.humour,
       localColour: p.localColour,
       warmth: p.warmth,
       soul: p.soul,
+      musicLean: p.musicLean,
       language: p.language,
+      voiceStyle: p.voiceStyle,
+      alsoSpeaks: p.alsoSpeaks,
       avatar: p.avatar,
       tts: p.tts,
+      fallbackVoice: p.fallbackVoice,
       skills: p.skills,
       tags: p.tags,
     }),
@@ -546,11 +729,21 @@ export function repairPersonaForLoad(
     id: typeof raw.id === 'string' && PERSONA_ID_RE.test(raw.id) ? raw.id : undefined,
     name: typeof raw.name === 'string' ? raw.name.trim().slice(0, PERSONA_NAME_MAX) : undefined,
     soul: typeof raw.soul === 'string' ? raw.soul.trim().slice(0, PERSONA_SOUL_MAX) : undefined,
+    musicLean: typeof raw.musicLean === 'string'
+      ? raw.musicLean.trim().slice(0, PERSONA_MUSIC_LEAN_MAX)
+      : '',
     tagline:
       typeof raw.tagline === 'string' ? raw.tagline.trim().slice(0, PERSONA_TAGLINE_MAX) : '',
     language:
       typeof raw.language === 'string'
         ? raw.language.trim().slice(0, PERSONA_LANGUAGE_MAX)
+        : undefined,
+    voiceStyle: typeof raw.voiceStyle === 'string'
+      ? raw.voiceStyle.trim().slice(0, PERSONA_VOICE_STYLE_MAX)
+      : undefined,
+    alsoSpeaks:
+      typeof raw.alsoSpeaks === 'string'
+        ? raw.alsoSpeaks.trim().slice(0, PERSONA_LANGUAGE_MAX)
         : undefined,
     frequency: (PERSONA_FREQUENCIES as readonly string[]).includes(raw.frequency as string)
       ? raw.frequency
@@ -559,6 +752,14 @@ export function repairPersonaForLoad(
       raw.scriptLength as string,
     )
       ? raw.scriptLength
+      : undefined,
+    identMode: (PERSONA_IDENT_MODES as readonly string[]).includes(raw.identMode as string)
+      ? raw.identMode
+      : undefined,
+    identLines: Array.isArray(raw.identLines)
+      ? raw.identLines.filter((line): line is string => typeof line === 'string')
+          .map(line => line.trim().slice(0, PERSONA_IDENT_LINE_MAX)).filter(Boolean)
+          .slice(0, PERSONA_IDENT_LINES_LIMIT)
       : undefined,
     djMode: raw.djMode === true ? true : undefined,
     linkStyle: (PERSONA_LINK_STYLES as readonly string[]).includes(raw.linkStyle as string)
@@ -569,6 +770,7 @@ export function repairPersonaForLoad(
         ? raw.avatar.trim()
         : undefined,
     tts: repairTtsVoiceSlot(raw.tts, { allowInherit: true }),
+    fallbackVoice: repairPersonaFallbackVoice(raw.fallbackVoice),
     // Non-array → undefined → the schema's null default ("all skills"). Renames
     // are applied here, not in the schema: a rename migrates stored data rather
     // than stating a rule a submitted value must satisfy.
@@ -666,8 +868,9 @@ export function repairDjPromptForLoad(
 
 /**
  * Personas that will NOT speak through the station voice `{engine, provider}` —
- * what the admin DJ Brain section warns about and its one-click fix patches to
- * 'inherit'. A persona already on `inherit` is never listed.
+ * what the admin TTS voice page warns about under a DJ Brain studio voice, and
+ * its one-click fix patches to 'inherit'. A persona already on `inherit` is
+ * never listed.
  *
  * `provider` matters: the four cloud providers share one dispatcher but are
  * independent targets, so cloud/openai does not follow an openai-compatible

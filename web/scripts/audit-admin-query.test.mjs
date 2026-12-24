@@ -30,9 +30,19 @@ const validImperativeFixtures = {
   // admin-query-imperative: diagnosis-stream
   return adminResponse(adminFetch, '/doctor/stream', { headers: { Accept: 'text/event-stream' } });
 }\n`,
+  'DiscoveryPanel.tsx': `export async function run(adminFetch, name) {
+  // admin-query-imperative: discovery-tool-preview
+  await adminJson(adminFetch, \`/debug/discovery/tool/\${name}\`, { method: 'POST' });
+  // admin-query-imperative: discovery-comparison-preview
+  return adminJson(adminFetch, '/debug/discovery/compare', { method: 'POST' });
+}\n`,
   'PersonasPanel.tsx': `export async function run(adminFetch, id) {
   // admin-query-imperative: persona-bundle-export
   return adminResponse(adminFetch, \`/personas/\${id}/export\`);
+}\n`,
+  'debug/PlaybackFailures.tsx': `export async function run(adminFetch) {
+  // admin-query-imperative: playback-failure-export
+  return adminResponse(adminFetch, '/debug/playback-failures/export');
 }\n`,
   'debug/LlmCalls.tsx': `export async function run(adminFetch, format) {
   // admin-query-imperative: llm-call-export
@@ -46,9 +56,17 @@ const validImperativeFixtures = {
   // admin-query-imperative: operator-api-command
   return adminResponse(adminFetch, relPath, { method: endpoint.method });
 }\n`,
-  'personas/helpers.ts': `export async function run(style, seed, size) {
-  // admin-query-imperative: random-avatar-download
-  return fetch(\`https://api.dicebear.com/9.x/\${style}/png?seed=\${seed}&size=\${size}\`);
+  'library/EraReviewSection.tsx': `export async function run(adminFetch) {
+  // admin-query-imperative: era-csv-export
+  return adminResponse(adminFetch, '/library/era/csv');
+}\n`,
+  'library/LibraryCounts.tsx': `export async function run(adminFetch) {
+  // admin-query-imperative: needs-you-csv-export
+  return adminResponse(adminFetch, '/library/attention/csv');
+}\n`,
+  'library/useTaggerRunLog.ts': `export async function run(adminFetch, id) {
+  // admin-query-imperative: tagger-log-download
+  return adminResponse(adminFetch, \`/library/tagger/logs/\${id}\`);
 }\n`,
   'playlist-builder/generate.ts': `export async function run(fetcher, id) {
   const init = { method: 'POST' };
@@ -58,6 +76,10 @@ const validImperativeFixtures = {
   await fetcher('/playlists/generate', init);
   // admin-query-imperative: generation-job-poll
   return fetcher(\`/playlists/generate/jobs/\${id}\`);
+}\n`,
+  'settings/LlmSection.tsx': `export async function run(adminFetch) {
+  // admin-query-imperative: llm-swap-fit-preview
+  return adminResponse(adminFetch, '/settings/llm/swap/fit');
 }\n`,
   'settings/LibrarySection.tsx': `export async function run(adminFetch, url) {
   // admin-query-imperative: locca-discovery-probe

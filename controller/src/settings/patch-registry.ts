@@ -30,21 +30,30 @@
 import { ZodError, type ZodType } from 'zod';
 import {
   archivePatchSchema,
+  alexaPatchSchema,
   audioPatchSchema,
   backupsPatchSchema,
+  taggerPatchSchema,
   bedsPatchSchema,
   silenceTrimPatchSchema,
   crossfadeDurationSchema,
   duckingPatchSchema,
   handoverPatchSchema,
+  autoReturnPatchSchema,
+  micPatchSchema,
   djHouseRulesSchema,
+  djBehaviourPatchSchema,
   djSpeakClockSchema,
   djTalkOnlyBetweenTracksSchema,
+  pauseTalkMinSecondsSchema,
   fadeAtShowEndSchema,
   festivalsSchema,
   jingleRatioSchema,
+  jinglePlacementSchema,
   jingleRotateSchema,
   likesPatchSchema,
+  lyricsPatchSchema,
+  musicSourcePatchSchema,
   localeSchema,
   loudnessPatchSchema,
   moodScheduleSchema,
@@ -60,6 +69,7 @@ import {
   streamPatchSchema,
   timezoneSchema,
   transitionsPatchSchema,
+  ttsPatchSchema,
   uiPatchSchema,
   weatherMoodsSchema,
   weatherPatchSchema,
@@ -69,6 +79,7 @@ import {
   activeDjPromptIdSchema,
   djPromptTextSchema,
   maxTrackSecondsSchema,
+  maxTrackLengthModeSchema,
   themePatchSchema,
 } from '../schemas/settings.js';
 import {
@@ -79,6 +90,7 @@ import {
 } from '../schemas/persona.js';
 import { scheduleOverrideSchema, scheduleSchema } from '../schemas/schedule.js';
 import { SHOW_MAX_TRACK_SECONDS, showsSchema } from '../schemas/show.js';
+import { steerSchema } from '../schemas/steer.js';
 import { webhooksSchema } from '../schemas/webhook.js';
 
 // Mirrors settings/defaults.ts's BOUNDS.maxTrackSeconds, which reads its ceiling
@@ -106,13 +118,18 @@ import { firstMessage, flattenIssues } from '../util/zod-error.js';
 export const SETTINGS_PATCH_KEYS = [
   'jingleRatio',
   'jingleRotate',
+  'jinglePlacement',
   'crossfadeDuration',
   'ducking',
   'handover',
+  'autoReturn',
+  'mic',
+  'maxTrackLengthMode',
   'maxTrackSeconds',
   'maxTrackMinutes',
   'archive',
   'backups',
+  'tagger',
   'stream',
   'loudness',
   'weather',
@@ -129,13 +146,16 @@ export const SETTINGS_PATCH_KEYS = [
   'activeDjPromptId',
   'djPrompt',
   'djHouseRules',
+  'djBehaviour',
   'djSpeakClock',
   'djTalkOnlyBetweenTracks',
+  'pauseTalkMinSeconds',
   'fadeAtShowEnd',
   'personas',
   'shows',
   'schedule',
   'scheduleOverride',
+  'steer',
   'activePersonaId',
   'tts',
   'llm',
@@ -149,12 +169,15 @@ export const SETTINGS_PATCH_KEYS = [
   'beds',
   'silenceTrim',
   'ui',
+  'alexa',
   'privacy',
   'requests',
   'webhooks',
   'webhooksPolicy',
   'scrobble',
   'likes',
+  'lyrics',
+  'musicSource',
 ] as const;
 
 export type SettingsPatchKey = (typeof SETTINGS_PATCH_KEYS)[number];
@@ -201,11 +224,15 @@ type SettingsPatchEntry = ZodType | ((ctx: SettingsPatchContext) => ZodType);
 export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, SettingsPatchEntry>>> = {
   jingleRatio: jingleRatioSchema,
   jingleRotate: jingleRotateSchema,
+  jinglePlacement: jinglePlacementSchema,
   crossfadeDuration: crossfadeDurationSchema,
   ducking: duckingPatchSchema,
   handover: handoverPatchSchema,
+  autoReturn: autoReturnPatchSchema,
+  mic: micPatchSchema,
   archive: archivePatchSchema,
   backups: backupsPatchSchema,
+  tagger: taggerPatchSchema,
   stream: streamPatchSchema,
   loudness: loudnessPatchSchema,
   weather: weatherPatchSchema,
@@ -214,8 +241,10 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   stationDescription: stationDescriptionSchema,
   locale: localeSchema,
   djHouseRules: djHouseRulesSchema,
+  djBehaviour: djBehaviourPatchSchema,
   djSpeakClock: djSpeakClockSchema,
   djTalkOnlyBetweenTracks: djTalkOnlyBetweenTracksSchema,
+  pauseTalkMinSeconds: pauseTalkMinSecondsSchema,
   fadeAtShowEnd: fadeAtShowEndSchema,
   search: searchPatchSchema,
   audio: audioPatchSchema,
@@ -227,13 +256,17 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   webhooksPolicy: webhooksPolicyPatchSchema,
   scrobble: scrobblePatchSchema,
   likes: likesPatchSchema,
+  lyrics: lyricsPatchSchema,
+  musicSource: musicSourcePatchSchema,
   moods: moodsSchema,
   moodSchedule: moodScheduleSchema,
   weatherMoods: weatherMoodsSchema,
   festivals: festivalsSchema,
   timezone: timezoneSchema,
+  alexa: alexaPatchSchema,
   privacy: privacyPatchSchema,
   requests: requestsPatchSchema,
+  tts: ttsPatchSchema,
   // Both are validated by the SAME schema update() reaches through
   // validatePersonasStrict / validateDjPromptsStrict. Their branches are NOT
   // switched to parseSettingsPatchKey, because both need a server-only step the
@@ -250,6 +283,7 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   // library. Registering the pure half is still worth it: it is what gives these
   // inputs a `fieldErrors` key, and it moves the refusal to the boundary.
   theme: themePatchSchema,
+  maxTrackLengthMode: maxTrackLengthModeSchema,
   maxTrackSeconds: maxTrackSecondsSchema(MAX_TRACK_SECONDS_BOUNDS),
   activeDjPromptId: activeDjPromptIdSchema,
   djPrompt: djPromptTextSchema({ min: DJ_PROMPT_TEXT_MIN, max: DJ_PROMPT_TEXT_MAX }),
@@ -258,6 +292,8 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   // pin is how a takeover is cancelled.
   scheduleOverride: (ctx) =>
     scheduleOverrideSchema({ showIds: ctx.showIds, now: null }).nullable(),
+  // Nullable for the same reason: null is how a steer is cleared.
+  steer: steerSchema({ now: null }).nullable(),
   // These three were already on a shared schema before this registry existed —
   // update() reaches them through validateShowsStrict / validateScheduleStrict /
   // validateWebhooksStrict, which is where their server-only halves live (id
@@ -271,10 +307,10 @@ export const SETTINGS_PATCH_SCHEMAS: Readonly<Partial<Record<SettingsPatchKey, S
   // the same body may be changing. Shape and per-field rules still apply.
   shows: (ctx) =>
     showsSchema({
-      // personaIds is NOT nullable on ShowSchemaContext — a show with no owner
-      // has none on either path — so the route passes the empty roster, which
-      // makes host membership unresolvable and therefore unchecked here.
-      personaIds: [],
+      // The route cannot know the effective persona roster: personas may ride
+      // in this same patch. update() validates against its resolved roster
+      // after applying personas, so this pass checks shape and pure rules only.
+      personaIds: null,
       moodNames: ctx.moodNames,
       themeIds: null,
       minTrackSeconds: null,
@@ -361,6 +397,8 @@ const SETTINGS_PATCH_ROOTED_KEYS: ReadonlySet<string> = new Set<SettingsPatchKey
   // because validateScheduleOverrideStrict has always rooted them here. Adding
   // the key to the text instead would double it on that path.
   'scheduleOverride',
+  // validateSteerStrict roots its messages the same way.
+  'steer',
   // The same three validate*Strict functions already root at their settings
   // key, so the route must too or the two disagree about the same body.
   'shows',

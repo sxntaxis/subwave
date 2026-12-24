@@ -22,13 +22,29 @@ See [`README.md`](README.md) for the architecture and [`DEPLOY.md`](DEPLOY.md)
 for deployment. For local development:
 
 ```bash
-cd docker && docker compose up -d        # Icecast + Liquidsoap + Controller
-cd controller && npm install && npm run dev
-cd web && npm install && npm run dev     # web UI on :7700
+./scripts/setup.sh                               # root .env + state/
+docker compose -f docker-compose.dev.yml up -d   # Icecast + Liquidsoap + controller (hot-reloads)
+cd web && npm install && npm run dev             # web UI on :7700
 ```
 
-There is no test runner, linter, or formatter configured. Match the style of
-the surrounding code.
+Compose files live at the repo root, not under `docker/` — the full set, and what
+each deployment shape is for, is in [`CLAUDE.md`](CLAUDE.md).
+
+These four packages expose `npm run lint`, and CI runs all four on every PR.
+`controller/`, `web/` and `router/` also expose `npm test`; `npm test --
+<substring>` filters to matching paths.
+
+- `controller/` — `eslint . && tsc --noEmit`. Tests are `node:test` files under
+  `controller/scripts/`, discovered as `*.test.ts`.
+- `web/` — `eslint . && tsc --noEmit`. Tests are discovered under `tests/`,
+  `components/`, `hooks/`, `lib/` and `scripts/`, as `*.test.ts`, `*.test.tsx` or
+  `*.test.mjs`.
+- `router/` — `tsc --noEmit`. Tests are `router/scripts/*.test.ts`.
+- `mcp-subwave/` — `tsc --noEmit` only. No tests.
+
+**CI does not run these test suites** (apart from two ffmpeg tests), so run them
+yourself before pushing: a green lint says nothing about them. There is no formatter; match the style of the
+surrounding code.
 
 ## Reporting bugs
 
@@ -36,7 +52,7 @@ Open an issue with:
 
 - what you expected vs. what happened,
 - steps to reproduce,
-- relevant logs (`docker compose logs -f controller` / `liquidsoap`).
+- relevant logs (`docker compose logs -f controller` / `broadcast`).
 
 ## Pull requests
 
@@ -83,9 +99,10 @@ generated-by footers, session links).
 
 Two things survive the cut: a `Co-Authored-By:` line you are deliberately
 keeping to credit a genuine human co-author, and a `BREAKING CHANGE:` footer the
-change actually needs. The release PR is merged rather than squashed, for
-reasons of its own — see
-[`.claude/skills/subwave-release-pr/SKILL.md`](.claude/skills/subwave-release-pr/SKILL.md).
+change actually needs. The release PR (`develop` → `main`) is merged with a merge commit, never
+squashed: release-please bumps the version from the individual `feat:` / `fix:`
+commits it finds on `main`, and a squash leaves it only a `release: …` commit,
+which it skips.
 
 ## Releases
 
@@ -95,6 +112,9 @@ workflow opens (or updates) a release PR that bumps `package.json` +
 `CHANGELOG.md` based on the Conventional Commits since the last tag. Merging
 that PR creates a `vX.Y.Z` tag and a GitHub Release, which triggers
 `publish-images.yml` to build and push the Docker images to GHCR.
+`publish-cli.yml` builds the CLI binaries from the same tag but keeps the
+release marked pre-release until that version's images are on GHCR, then
+attaches the binaries and marks it latest.
 
 ## Code of conduct
 

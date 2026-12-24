@@ -1,40 +1,90 @@
-// Schemas for individual `POST /settings` patch keys (#1348). One schema per
-// top-level key, never one over the whole settings object: the body is a
-// partial patch and `z.object` would strip whatever a form learns to send next.
+// Shared schemas for individual `POST /settings` patch keys — the first slice
+// of the mega-endpoint conversion (#1348, split out of #1337).
 //
-// Each helper reproduces its hand-rolled branch's coercion exactly. Tightening
-// one is a behaviour change and belongs in its own PR.
+// HARD RULE: this file may import ONLY from 'zod'. It is copied verbatim into
+// the web bundle, so a project import or a node builtin here breaks the mirror.
+// Enforced by controller/eslint.config.mjs and by gen-schemas.ts.
 //
-// Bounds live here, not in defaults.ts's BOUNDS, so the browser pre-flight
-// reads the same numbers; BOUNDS re-exports them.
+// WHY A KEY AT A TIME, AND NOT ONE SCHEMA FOR THE SETTINGS OBJECT
+// ---------------------------------------------------------------
+// The `/settings` body is a partial PATCH: every admin panel posts only the keys
+// it owns. `z.object` strips unknown keys, so a schema over the whole settings
+// object would silently delete whatever a form learns to send next. Instead each
+// top-level key owns its own schema here and patch-registry.ts runs only the
+// keys a patch actually carries, keeping the stripping scoped to blocks whose
+// shape is fully known.
+//
+// FIDELITY IS THE POINT
+// ---------------------
+// No conversion may introduce a silent repair where the operator previously got
+// a refusal, or vice versa (#1337's rule). The hand-rolled branches these
+// replace carry a lot of ACCIDENTAL leniency, and reproducing it is most of the
+// work:
+//
+//   * `parseInt`/`parseFloat` stringify first, so '5' and even '5abc' parse, and
+//     a float on an int key TRUNCATES rather than failing (jingleRatio: 5.7
+//     saves as 5). `z.number().int()` refuses all three — hence
+//     settingsIntLike / settingsFloatLike.
+//   * `!!value` accepts anything, so `enabled: 1` is `true`. See settingsBoolLike.
+//   * `patch.beds || {}` makes a non-object block a silent no-op, not an error.
+//     See settingsBlockOf.
+//
+// Tightening any of these is defensible — webhooks did exactly that — but it is
+// a behaviour change and belongs in a PR that says so, so the frame itself can't
+// be what hides a regression.
+//
+// The bounds live HERE rather than in defaults.ts's BOUNDS because a mirrored
+// module may not import a non-mirrored one and the browser needs the same
+// numbers to pre-flight the form; BOUNDS re-exports them. The web side must read
+// from the mirror rather than hand-copying — which is what BedsSection did with
+// a bare `60` and `15`.
 import { z } from 'zod';
 
-// Every top-level name in schemas/*.ts shares ONE scope in the flat mirror,
-// hence the SETTINGS_/settings prefixes.
+// Every top-level name in schemas/*.ts shares ONE scope in the flat mirror
+// (module-private ones included), hence the SETTINGS_/settings prefixes.
 export interface SettingsNumericBound {
   min: number;
   max: number;
 }
 
-// 0 = jingles off entirely; radio.liq skips the rotate on a 0 ratio file (#997).
+// 0 = jingles off entirely — radio.liq skips the jingle rotate when the ratio
+// file reads 0 (issue #997).
 export const JINGLE_RATIO_BOUNDS: SettingsNumericBound = { min: 0, max: 1000 };
 
-// 0 = bed every link whose incoming vocal onset is unknown.
+// 0 = bed every link whose incoming vocal onset is unknown. The ceiling is
+// deliberately low: past ~60s the DJ has outlasted any script the generators
+// produce, so a higher value is indistinguishable from beds being off.
 export const BEDS_THRESHOLD_SEC_BOUNDS: SettingsNumericBound = { min: 0, max: 60 };
 
-// The bed's ramp into the next song; bed-policy clamps it against the bed length too.
+// The bed's ramp into the next song. bed-policy clamps this against the bed's
+// own length too, so a long ramp on a short link can't invert the arithmetic.
 export const BEDS_CROSS_SEC_BOUNDS: SettingsNumericBound = { min: 0, max: 15 };
 export const BEDS_TAIL_SEC_BOUNDS: SettingsNumericBound = { min: 0, max: 15 };
 
-// Dead-air trim: smallest edge gap worth cutting. The floor keeps the feature
-// off deliberate silence (a segued album leaves a beat between tracks).
+// Dead-air trim: the smallest edge gap worth cutting. The FLOOR is what keeps
+// the feature from eating deliberate silence — a segued album leaves a beat
+// between tracks on purpose, and a mastering blank worth a cue point is
+// measured in seconds, not frames. The ceiling bounds the same mistake from
+// the other side: past 30s an operator is describing a different problem
+// (a corrupt rip) than the one a cue point solves.
 export const SILENCE_TRIM_MIN_GAP_MS_BOUNDS: SettingsNumericBound = { min: 250, max: 30000 };
+// transitions.fadeAudibleEndDb: how far under the track's own loudness a fade
+// ending stops being audible (music/silence-trim.ts).
+export const FADE_AUDIBLE_END_DB_BOUNDS: SettingsNumericBound = { min: 15, max: 35 };
 
 /**
- * `parseInt(raw, 10)` + bounds: accepts string forms and TRUNCATES a float
- * rather than refusing it. Not `z.coerce.number().int()`, which refuses both.
- * `message` is the flat `error` string the operator sees, so it names its own
- * field; patch-registry.ts supplies the dotted path for `fieldErrors`.
+ * `parseInt(raw, 10)` + a bounds check, exactly as the hand-rolled branch did.
+ *
+ * The parse is deliberately NOT `z.coerce.number().int()`. parseInt stringifies
+ * its argument and reads a LEADING integer, so it accepts the string forms an
+ * older admin build still posts and truncates a float instead of refusing it.
+ * Swapping in a strict numeric schema turns three silent repairs into refusals
+ * at once, which is the failure #1337 rules out.
+ *
+ * `message` names its own field because it is also the flat `error` string the
+ * operator's toast shows, and those strings are unchanged from the branches
+ * this replaces. patch-registry.ts is what supplies the dotted path for
+ * `fieldErrors`, so the location is never lost.
  */
 export function settingsIntLike(bounds: SettingsNumericBound, message: string) {
   return z
@@ -48,7 +98,7 @@ export function settingsIntLike(bounds: SettingsNumericBound, message: string) {
     .transform((raw) => parseInt(raw as string, 10));
 }
 
-/** `parseFloat(raw)` + bounds. Same posture as settingsIntLike. */
+/** `parseFloat(raw)` + a bounds check. Same rationale as settingsIntLike. */
 export function settingsFloatLike(bounds: SettingsNumericBound, message: string) {
   return z
     .unknown()
@@ -62,19 +112,28 @@ export function settingsFloatLike(bounds: SettingsNumericBound, message: string)
 }
 
 /**
- * `!!value` — accepts anything. Not `z.boolean()`: backup restore posts a whole
- * settings.json through update(), and a truthy non-boolean that saves today
- * would start failing the entire restore.
+ * `!!value` — accepts anything, like the branches this replaces.
+ *
+ * Not `z.boolean()`. These keys are reached by backup restore, which posts a
+ * whole (possibly hand-edited) settings.json straight to update(); a truthy
+ * non-boolean that saves today would begin failing the entire restore.
  */
 export function settingsBoolLike() {
   return z.unknown().transform((v) => !!v);
 }
 
 /**
- * A settings BLOCK — `{ enabled?, … }` — with the branches' leniency: a
- * non-object block is an empty patch rather than an error, an explicitly
- * undefined field is absent, and unknown fields inside are DROPPED (only the
- * top-level key inventory rejects unknowns, so a newer backup still restores).
+ * A settings BLOCK — `{ enabled?, … }` — with the branches' own leniency:
+ *
+ *  - a non-object (or null) block is an empty patch, not an error, because
+ *    `patch.beds || {}` followed by `bd.x !== undefined` no-ops on anything
+ *    that isn't an object;
+ *  - an explicitly-undefined field is absent, matching `!== undefined`;
+ *  - unknown fields inside the block are dropped rather than refused. Only the
+ *    TOP-level key inventory rejects unknowns (see patch-registry.ts), and for
+ *    the same reason it is a route-only posture: a backup written by a newer
+ *    version carries block fields this one has never heard of, and restore must
+ *    not die on them.
  */
 export function settingsBlockOf<T extends z.ZodRawShape>(shape: T) {
   return z.preprocess((raw) => {
@@ -88,9 +147,14 @@ export function settingsBlockOf<T extends z.ZodRawShape>(shape: T) {
 }
 
 /**
- * `Number(raw)` + bounds, no rounding. Opposite of the parseInt family on both
- * counts: '10abc' is NaN (refused) while ''/null/[] are 0 (accepted). Not
- * interchangeable with settingsIntLike.
+ * `Number(raw)` + a bounds check, with NO rounding.
+ *
+ * A THIRD numeric family, and the distinction is load-bearing. `Number('10abc')`
+ * is NaN where `parseInt('10abc')` is 10, and `Number('')`/`Number(null)`/
+ * `Number([])` are 0 where parseInt gives NaN. Branches using `Number()` refuse
+ * junk strings and accept empty-ish values as zero — the exact opposite of the
+ * parseInt family on both counts. Reusing settingsIntLike here would silently
+ * start accepting '10abc' and start refusing null.
  */
 export function settingsNumberLike(bounds: SettingsNumericBound, message: string) {
   return z
@@ -118,9 +182,13 @@ export function settingsNumberFloorLike(bounds: SettingsNumericBound, message: s
 }
 
 /**
- * `Math.round(Number(raw))` + bounds, checked on the ROUNDED value, so a value
- * can cross a bound in either direction: with [1, 25], 0.6 is accepted and 0.4
- * refused; 25.4 accepted, 25.5 refused. likes.maxTracks / likes.windowDays.
+ * `Math.round(Number(raw))` + bounds, checked on the ROUNDED value.
+ *
+ * The rounding happens BEFORE the bounds test, so it can carry a value across
+ * a bound in both directions: with [1, 25], `0.6` rounds to 1 and is accepted
+ * while `0.4` rounds to 0 and is refused; `25.4` is accepted and `25.5` is
+ * refused. A `z.number().int().min(1).max(25)` refuses all four. Preserved
+ * deliberately — this is likes.maxTracks / likes.windowDays.
  */
 export function settingsNumberRoundLike(bounds: SettingsNumericBound, message: string) {
   return z
@@ -135,8 +203,11 @@ export function settingsNumberRoundLike(bounds: SettingsNumericBound, message: s
 }
 
 /**
- * `Number(raw)` bounds-checked BEFORE rounding, then rounded. stream.bufferSeconds
- * only: 59.6 passes `<= 60` and stores as 60, while 60.4 is refused.
+ * `Number(raw)` bounds-checked BEFORE rounding, then rounded.
+ *
+ * stream.bufferSeconds only, and the order is the whole point: `59.6` passes
+ * the `<= 60` test and stores as 60, while `60.4` fails it. Checking after the
+ * round would accept 60.4; checking without rounding would store the fraction.
  */
 export function settingsNumberPreRoundLike(bounds: SettingsNumericBound, message: string) {
   return z
@@ -165,7 +236,10 @@ export function settingsIntOneOf(allowed: readonly number[], message: string) {
 
 /**
  * Membership tested on the RAW value — no String(), no trim, no case folding.
- * Not `z.enum`: the registry carries these messages verbatim to the operator.
+ *
+ * Deliberately not `z.enum`: zod's built-in message names the constraint in its
+ * own words ('Invalid option: expected one of …'), and the registry carries the
+ * message verbatim to the operator. These strings must not change.
  */
 export function settingsStrictOneOf<T>(allowed: readonly T[], message: string) {
   return z
@@ -177,8 +251,11 @@ export function settingsStrictOneOf<T>(allowed: readonly T[], message: string) {
 }
 
 /**
- * `String(raw ?? '').trim()` + max length measured after the trim. The `?? ''`
- * makes null CLEAR the field; settingsRawStringLike is the other posture.
+ * `String(raw ?? '').trim()` + a maximum length, measured AFTER the trim.
+ *
+ * Note `?? ''`: null becomes the empty string (clearing the field), NOT the
+ * literal 'null'. Which of those a branch does varies by key and both are
+ * reproduced — see settingsRawStringLike for the other posture.
  */
 export function settingsTrimmedString(max: number, message: string) {
   return z
@@ -190,8 +267,26 @@ export function settingsTrimmedString(max: number, message: string) {
 }
 
 /**
- * `String(raw)` with NO trim and NO nullish default — search.apiKey's posture,
- * so `null` is stored as the literal string 'null'. Shipping behaviour.
+ * A control character (C0 or DEL) in a saved secret. No real key holds one, and
+ * fetch refuses a header value with a NUL, CR or LF in it, quoting the whole
+ * value in its error. Every save path strips them, as the admin form's inputs
+ * already do for line breaks, so a key pasted across a wrap through the API or
+ * a restored backup is joined rather than refused; the key probes refuse one
+ * instead (setup/secrets.ts secretValueIssue). The load path leaves a stored
+ * value alone. Defined here because a mirrored module may import only zod.
+ */
+export const SECRET_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+
+export function stripSecretControlChars(value: string): string {
+  return value.replace(new RegExp(SECRET_CONTROL_CHAR_RE.source, 'g'), '');
+}
+
+/**
+ * `String(raw)` with NO trim and NO nullish default — search.apiKey's posture.
+ *
+ * `null` becomes the four-character string 'null' and is STORED. That is not a
+ * good design, but it is the shipping one, and a secret field is the last place
+ * to change storage behaviour by accident.
  */
 export function settingsRawStringLike(max: number, message: string) {
   return z
@@ -202,15 +297,34 @@ export function settingsRawStringLike(max: number, message: string) {
     .transform((raw) => String(raw));
 }
 
-// The header-name grammar `stream.countryHeader` accepts: RFC 7230 token chars,
-// capped at 64. `broadcast/listener-country.ts` imports it, so the save path,
-// the browser pre-flight and the read path share one declaration.
+/**
+ * The header-name grammar `stream.countryHeader` accepts.
+ *
+ * RFC 7230 token characters minus the separators nobody puts in a proxy header,
+ * capped at 64. It lives HERE rather than beside the resolver because a
+ * mirrored module may import only `zod`, so the schema cannot import the
+ * constant — the resolver (`broadcast/listener-country.ts`) imports it from
+ * this file instead, keeping one declaration for the save path, the browser
+ * pre-flight and the read path alike.
+ */
 export const STREAM_COUNTRY_HEADER_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
 
-// `llm.headers` / `llm.fallback.headers` (#1618). Name is the same RFC 7230
-// token, so it's an alias rather than a second copy. Values are printable ASCII
-// on one line: a CR/LF is header injection, so it is REFUSED, never repaired.
-// `applyLlmLegPatch` and `normalizeLlmHeaders` both import these.
+/**
+ * `llm.headers` / `llm.fallback.headers` — extra request headers the
+ * openai-compatible transport sends on every call (#1618).
+ *
+ * The NAME grammar is `STREAM_COUNTRY_HEADER_RE`, not a second copy of it:
+ * both fields are naming an HTTP header and the rule is the same RFC 7230
+ * token, so this is an alias for the same reason `settings/vocab.ts`'s `ID_RE`
+ * aliases `SHOW_ID_RE`. The VALUE grammar is printable ASCII on one line — a
+ * header value is latin-1 on the wire, and a CR/LF in one is header injection
+ * rather than a typo, so it is REFUSED rather than repaired.
+ *
+ * They live here for the same reason the country header's rule does: the admin
+ * form runs the mirrored copy so a bad header name is caught before the save,
+ * and the save path (`applyLlmLegPatch`) and the lenient load path
+ * (`normalizeLlmHeaders`) import them rather than each restating the rule.
+ */
 export const LLM_HEADER_NAME_RE = STREAM_COUNTRY_HEADER_RE;
 export const LLM_HEADER_VALUE_RE = /^[\x20-\x7E]+$/;
 
@@ -218,13 +332,58 @@ export const LLM_HEADER_VALUE_RE = /^[\x20-\x7E]+$/;
 export const LLM_HEADERS_MAX = 10;
 export const LLM_HEADER_VALUE_MAX = 500;
 
+/**
+ * Free-form request-body rows, `{ key, value }`: the openai-compatible cloud
+ * TTS provider's `tts.cloud.compatParams` (#1317) and the chat legs'
+ * `llm.bodyParams` / `llm.toolCallBodyParams` (#2296). One row grammar for
+ * both, here so the admin form can pre-flight a row with the same rule the
+ * save path (`settings/compat-params.ts` `validateCompatParams`) enforces.
+ * A value that parses as a JSON literal is sent as one, anything else as a
+ * string.
+ */
+export const BODY_PARAM_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+export const BODY_PARAM_MAX_ENTRIES = 20;
+export const BODY_PARAM_KEY_MAX = 60;
+export const BODY_PARAM_VALUE_MAX = 400;
+
+/**
+ * Chat body fields the station sets on every request, refused in both LLM
+ * lists at save time and skipped at send time: overriding any of them could
+ * break a forced tool call, the output cap or the hosted #1693 pairing.
+ * `max_completion_tokens` is the output cap's other spelling: the SDK sends it
+ * only for OpenAI reasoning ids, and vLLM reads it ahead of `max_tokens`.
+ */
+export const LLM_BODY_PARAM_RESERVED_KEYS = [
+  'model', 'messages', 'tools', 'tool_choice', 'stream',
+  'max_tokens', 'max_completion_tokens', 'response_format', 'stream_options',
+];
+
+// Native Google safety flags are independent per LLM leg. Only a literal true
+// enables blocking; absent or malformed flags preserve the permissive default.
+const geminiSafetyFlagSchema = z.unknown().transform((raw) => raw === true).default(false);
+export const geminiSafetySchema = z.object({
+  harassment: geminiSafetyFlagSchema,
+  hateSpeech: geminiSafetyFlagSchema,
+  sexuallyExplicit: geminiSafetyFlagSchema,
+  dangerousContent: geminiSafetyFlagSchema,
+});
+export type GeminiSafety = z.output<typeof geminiSafetySchema>;
+
+export function normalizeGeminiSafety(raw: unknown): GeminiSafety {
+  return geminiSafetySchema.parse(
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {},
+  );
+}
+
 /** Path length cap for `stream.geoipDbPath` — a generous PATH_MAX. */
 export const STREAM_GEOIP_DB_PATH_MAX = 512;
 
 /**
- * `String(raw ?? '').trim()` + the header-name grammar. Empty means "don't read
- * a second header" and is accepted; anything else is matched or REFUSED, never
- * repaired into a header the operator did not name.
+ * `String(raw ?? '').trim()` + the header-name grammar, empty allowed.
+ *
+ * Empty is the default and means "don't read a second header", so it must stay
+ * accepted; anything else either matches the grammar or is REFUSED, because a
+ * repaired header name would silently read a header the operator never named.
  */
 export function settingsHeaderNameLike(message: string) {
   return z
@@ -238,8 +397,10 @@ export function settingsHeaderNameLike(message: string) {
 
 /**
  * A URL field: trim, length, then an http(s) scheme test on a non-empty value.
- * `stripTrailingSlashes` is per-field: embedding's URLs strip, search.baseUrl
- * and scrobble.listenbrainz.baseUrl keep theirs (those consumers append a path).
+ *
+ * `stripTrailingSlashes` is per-field and must be set from the branch being
+ * replaced — embedding's URLs strip them, search.baseUrl and
+ * scrobble.listenbrainz.baseUrl keep theirs (that consumer appends a path).
  */
 export function settingsUrlLike(opts: {
   max: number;
@@ -265,14 +426,17 @@ export function settingsUrlLike(opts: {
     });
 }
 
-// Vocabularies for the converted keys, re-exported by settings/vocab.ts and
-// settings/defaults.ts rather than duplicated.
+// --- vocabularies the converted keys need ----------------------------------
+// Re-exported by settings/vocab.ts and settings/defaults.ts rather than
+// duplicated: a mirrored module may not import a non-mirrored one, so whichever
+// feature converts first owns the constant.
 
-// Allowed MP3 bitrates, shared by the hourly archive and the live /stream.mp3
-// mount. %mp3(bitrate=…) needs a parse-time int, so radio.liq pre-bakes one
-// encoder branch per value: adding a value here needs a branch there.
+// Allowed MP3 bitrates — shared by the hourly archive and the live /stream.mp3
+// mount. Matches the literal branches in radio.liq — %mp3(bitrate=…) needs a
+// parse-time int, so the encoder is pre-baked for this small set. Add a branch
+// in radio.liq if you add a value here.
 export const SETTINGS_MP3_BITRATES = [64, 96, 128, 160, 192, 320] as const;
-// Opus + AAC encoders share the same parse-time-literal constraint.
+// Opus + AAC encoders share the same parse-time-literal constraint as %mp3.
 export const SETTINGS_OPUS_BITRATES = [96, 128, 192, 256, 320] as const;
 export const SETTINGS_AAC_BITRATES = [128, 192, 256] as const;
 
@@ -283,71 +447,228 @@ export const SETTINGS_LOUDNESS_SOURCES = [
   'measured',
 ] as const;
 
-export const SETTINGS_SEARCH_PROVIDERS = ['duckduckgo', 'tavily', 'brave', 'searxng'] as const;
+// The search Select's groups, in display order.
+export const SEARCH_PROVIDER_GROUPS = ['keyless', 'keyed', 'self-hosted'] as const;
+export type SearchProviderGroup = (typeof SEARCH_PROVIDER_GROUPS)[number];
 
-// Cap for the optional SearXNG `engines=` pin (a comma-separated name list).
+export interface SearchProviderEntry {
+  id: string;
+  group: SearchProviderGroup;
+  // The Settings → Web search dropdown label, and the hint under it.
+  label: string;
+  hint: string;
+  // How the backend takes the shared SEARCH_API_KEY: it needs one, it searches
+  // without one and a key raises its limits, or it takes none.
+  key: 'required' | 'optional' | 'none';
+  // The key field: whose key it is, its placeholder, and where to get one.
+  keyName?: string;
+  keyPlaceholder?: string;
+  keyUrl?: string;
+  // An optional key is sent only when it starts with this, so a key left in the
+  // shared slot by another provider is ignored rather than sent.
+  keyPrefix?: string;
+}
+
+// The web-search backends, one record each and data only, in the order
+// GET /settings serves them. Lives beside searchPatchSchema because a mirrored
+// module may not import a sibling. The backends themselves are
+// skills/web-search.ts and the key probes routes/settings/llm.ts.
+export const SEARCH_PROVIDER_CATALOG = [
+  {
+    id: 'duckduckgo', group: 'keyless', label: 'DuckDuckGo (free, no key)', key: 'none',
+    hint: 'DuckDuckGo Instant Answer, free and keyless. Useful for definitions and well-known entities; silent otherwise. The segment director treats silence as a valid outcome.',
+  },
+  {
+    id: 'tavily', group: 'keyed', label: 'Tavily (paid web search)', key: 'required',
+    keyName: 'Tavily', keyPlaceholder: 'tvly-…', keyUrl: 'https://app.tavily.com/home',
+    hint: 'Tavily, paid web search with full results and an answer summary. Needs an API key.',
+  },
+  {
+    id: 'brave', group: 'keyed', label: 'Brave Search (API key, free monthly credits)', key: 'required',
+    keyName: 'Brave Search', keyPlaceholder: 'BSA…', keyUrl: 'https://api-dashboard.search.brave.com/app/keys',
+    hint: 'Brave Search API: real web + news results for artist queries. Metered billing with $5/month in free credits (~1,000 queries; a card on file is required). SUB/WAVE caches every search for 30 minutes.',
+  },
+  {
+    id: 'searxng', group: 'self-hosted', label: 'SearXNG (self-hosted)', key: 'none',
+    hint: 'SearXNG, self-hosted meta-search aggregating Google, Brave, DDG and more. No API key needed, just a running SearXNG instance.',
+  },
+  {
+    id: 'keenable', group: 'keyless', label: 'Keenable (free, no key needed)', key: 'optional',
+    keyName: 'Keenable', keyPlaceholder: 'keen_…', keyUrl: 'https://keenable.ai/console', keyPrefix: 'keen_',
+    hint: 'Keenable web search: real web results with no signup or API key, rate limited per IP. An optional Keenable key raises the limit. SUB/WAVE caches every search for 30 minutes.',
+  },
+  {
+    id: 'parallel', group: 'keyless', label: 'Parallel (no key needed)', key: 'none',
+    hint: 'Parallel web search via its anonymous MCP endpoint. No signup or key needed; free-tier rate limits apply. SUB/WAVE caches every search for 30 minutes.',
+  },
+  {
+    id: 'firecrawl', group: 'keyed', label: 'Firecrawl (API key)', key: 'required',
+    keyName: 'Firecrawl', keyPlaceholder: 'fc-…', keyUrl: 'https://www.firecrawl.dev/app/api-keys',
+    hint: 'Firecrawl web search: real web results for artist queries. Needs an API key. SUB/WAVE caches every search for 30 minutes.',
+  },
+  {
+    id: 'outcrawl', group: 'keyed', label: 'Outcrawl (API key, free monthly credits)', key: 'required',
+    keyName: 'Outcrawl', keyPlaceholder: 'ock_…', keyUrl: 'https://outcrawl.ai/console',
+    hint: 'Outcrawl web search: real web results for artist queries. Needs an API key; the free tier includes 1,000 credits a month. SUB/WAVE caches every search for 30 minutes.',
+  },
+  {
+    id: 'specstream', group: 'keyed', label: 'SpecStream (API key)', key: 'required',
+    keyName: 'SpecStream', keyPlaceholder: 'ss_live_…', keyUrl: 'https://specstream.ai/signup',
+    hint: 'SpecStream web search: real web results for artist queries. Needs an API key; a paid API at $1 per 1,000 searches. SUB/WAVE caches every search for 30 minutes.',
+  },
+] as const satisfies readonly SearchProviderEntry[];
+
+export const SETTINGS_SEARCH_PROVIDERS = SEARCH_PROVIDER_CATALOG.map((p) => p.id);
+
+// One catalogue row by id, or undefined for an id the catalogue doesn't list.
+export function searchProviderEntry(id: string | undefined): SearchProviderEntry | undefined {
+  return SEARCH_PROVIDER_CATALOG.find((p) => p.id === id);
+}
+
+// A key name with its indefinite article: "a Tavily", "an Outcrawl". Every
+// sentence that names a provider's key, in the controller and the admin UI,
+// takes its article from here, so the two can't disagree.
+export function withIndefiniteArticle(name: string): string {
+  return /^[aeiou]/i.test(name) ? `an ${name}` : `a ${name}`;
+}
+
+/**
+ * Cap for the optional SearXNG `engines=` pin. Generous on purpose — the value
+ * is a comma-separated list of SearXNG `name:` fields, so a dozen engines with
+ * multi-word names still fits well inside it.
+ */
 export const SETTINGS_SEARXNG_ENGINES_MAX = 500;
 
 export const CROSSFADE_DURATION_BOUNDS: SettingsNumericBound = { min: 0, max: 30 };
 
-// `smooth_add`'s `p`: the fraction of the music LEFT UP under a voice channel,
-// so SMALLER is a deeper duck. 1 is no duck, 0 is a full mute under the voice.
-// Shared by both ducking layers — the same knob at two depths.
+// `smooth_add`'s `p` — the fraction of the music the mixer LEAVES UP while a
+// voice channel has signal, so it reads backwards from a dB cut: SMALLER is a
+// deeper duck. 1 is no duck at all (the DJ competes with the song) and 0 is a
+// full mute under the voice, which is a legitimate operator taste and is NOT
+// the music-paused interlude — the music keeps rolling underneath, silenced.
+// Shared by both layers because they are the same knob at two depths.
 export const DUCK_DEPTH_BOUNDS: SettingsNumericBound = { min: 0, max: 1 };
 
-// Station-clock minutes before a show boundary at which the outgoing host signs
-// off (`handover.offsetMinutes`). Must be a multiple of
-// HANDOVER_OFFSET_STEP_MINUTES or the programme row never samples the window
-// and the outro silently never airs. Max 20 keeps it clear of the :35-:39
-// feature beat.
+// How long BEFORE a show boundary the outgoing host signs off — the programme
+// outro beat's placement, in station-clock minutes (`handover.offsetMinutes`).
+//
+// The step is not decoration. The outro is a window on the STATION clock that
+// the talk table's programme row samples on a fixed PROCESS stride (see
+// HANDOVER_OFFSET_STEP_MINUTES); the row gets exactly one sample inside a
+// window only while that window is as wide as the stride and opens on a
+// multiple of it. An offset the stride cannot land on is an outro that never
+// airs at all, so the constraint is enforced at the save path rather than left
+// to be discovered on air.
+//
+// The maximum keeps the moved window clear of the feature beat at :35–:39: at
+// 20 the outro opens at :40, and anything larger would have the show sign off
+// on top of its own feature.
 export const HANDOVER_OFFSET_BOUNDS: SettingsNumericBound = { min: 5, max: 20 };
 
-// The process-minute stride the talk table's programme row samples the station
-// clock on, so also the width and alignment of every station-clock beat window.
-// broadcast/talk-scheduler.ts imports it as the row's `stride`; it lives beside
-// the bound it constrains so the two cannot drift. 5 works for every IANA zone
-// (offsets are multiples of 15, so process and station minutes agree mod 5).
+// The station-minute stride the talk table's programme row is sampled on, and
+// therefore the width and alignment every station-clock beat
+// window must have. Lives here — with the bound it constrains — rather than as
+// a literal in the table, so the row and the operator's offset cannot drift
+// apart: broadcast/talk-scheduler.ts imports it as the row's `stride`.
+//
+// Every real IANA zone's offset is a multiple of 15 minutes, so process and
+// station minutes agree modulo 5 and the row lands on the same ticks either way.
 export const HANDOVER_OFFSET_STEP_MINUTES = 5;
 // −23 (EBU R128 broadcast) … −9 (very loud); −14 is the streaming standard.
 export const LOUDNESS_TARGET_LUFS_BOUNDS: SettingsNumericBound = { min: -23, max: -9 };
-// 0 disables boosting entirely (cut-only levelling).
+// 0 disables boosting entirely (cut-only levelling); 12 dB is plenty.
 export const LOUDNESS_MAX_BOOST_DB_BOUNDS: SettingsNumericBound = { min: 0, max: 12 };
-// 0 disables burst-on-connect. settings.load() bounds the stored value against
-// these same figures, so keep it reading from here rather than hand-copying.
+// 0 disables burst-on-connect; past 60 a listener is a full minute behind the
+// live edge and <queue-size> (which must exceed the burst) gets unreasonable.
+// Named rather than inline because settings.load() bounds the stored value
+// against the SAME figures — a hand-copied pair there is how the save path and
+// the load path drift.
 export const STREAM_BUFFER_SECONDS_BOUNDS: SettingsNumericBound = { min: 0, max: 60 };
 
-// Icecast's <limits><clients> ceiling. Floor is 1: 0 renders a station nobody
-// can tune into. First-class setting because some licensing bodies charge on
-// simultaneous listener capacity (#1300 FR 15).
+// Icecast's <limits><clients> ceiling. 1 is the floor because 0 would render a
+// station nobody can tune into; 10000 is far past what one homelab box serves
+// and exists only to keep a typo out of the config. Licensing bodies in some
+// countries calculate fees on simultaneous listener capacity, which is why this
+// is a first-class setting rather than a convenience (#1300 FR 15).
 export const STREAM_MAX_LISTENERS_BOUNDS: SettingsNumericBound = { min: 1, max: 10000 };
 
-// Album cooldown in HOURS (#1485 FR 3). 0 = off and is the shipped default, so
-// an upgrade picks byte-identically. Fractional hours are allowed; past 72 this
-// is a second no-repeat window rather than a cooldown.
+// Falling back to the product default is what an emptied station name does —
+// see stationSchema.
+// Album cooldown, in HOURS: how long after a track from a record airs before
+// another track from that same record may be picked (#1485 FR 3). 0 = off, and
+// off is the shipped default — the artist window already spaces everything an
+// album window below it would catch, so a non-zero default would be a
+// behaviour change on upgrade rather than a setting.
+//
+// Fractional hours are allowed (0.5 is a real answer on a small library) and
+// the ceiling is 72: past three days this stops being a cooldown and becomes a
+// second no-repeat window, which is what llm.noRepeatWindow is for, and on any
+// catalogue small enough to notice the difference it would just walk the
+// starvation cascade every pick.
 export const PICKER_ALBUM_HOURS_BOUNDS: SettingsNumericBound = { min: 0, max: 72 };
 
-// Station-wide minimum track length in SECONDS: shorter tracks are never PICKED
-// (#1573). 0 = off, the shipped default. NOT settings.minTrackSeconds(), which
-// is the crossfade-derived floor on the max-length CAP and is this key's own
-// lower bound (enforced in update(), where the crossfade is known). The ceiling
-// twins schemas/show.ts's SHOW_MIN_TRACK_LENGTH_MAX; move them together.
+// Station-wide minimum track length, in SECONDS: a track shorter than this is
+// never PICKED (#1573). 0 = off, and off is the shipped default so an upgrade
+// picks byte-identically.
+//
+// This is NOT settings.minTrackSeconds(), which is the crossfade-derived floor
+// on the max-track-length CAP. That figure is this key's own lower bound (a
+// positive value below it is refused in update(), where the crossfade is
+// known), which is why the two must not share a name.
+//
+// The ceiling twins schemas/show.ts's SHOW_MIN_TRACK_LENGTH_MAX, which bounds
+// the per-show override — a mirrored module may import only zod, so the two are
+// separate declarations of one number and must move together.
 export const PICKER_MIN_TRACK_LENGTH_BOUNDS: SettingsNumericBound = { min: 0, max: 3600 };
+
+// Track Shortlist discovery passes (#1687): how many controller-run source
+// calls build one shortlist. Unlike the agent's discoverySteps, 0 has no
+// meaning here, because one pass is the smallest real shortlist.
+export const SHORTLIST_PASSES_BOUNDS: SettingsNumericBound = { min: 1, max: 5 };
+export const SHORTLIST_PASSES_DEFAULT = 3;
+
+// Which of the three model routes run an agent tool loop (#1687): track
+// selection, listener-request matching and segment delivery each choose
+// independently. The agent deadline, the context-window floor and the
+// output-cap warning apply to whichever of them are agentic, so every reader
+// (DJ Doc, the Music selection form) asks here instead of re-deriving it.
+// Absent values read as the shipped default, which is agentic for all three.
+export function settingsAgentRoutes(llm: {
+  trackSelection?: unknown;
+  requestMatching?: unknown;
+  segmentRuntime?: unknown;
+} | null | undefined) {
+  const picks = llm?.trackSelection !== 'shortlist';
+  const requests = llm?.requestMatching !== 'direct';
+  const segments = llm?.segmentRuntime !== 'direct';
+  return { picks, requests, segments, any: picks || requests || segments };
+}
 
 export const SETTINGS_STATION_DEFAULT_NAME = 'SUB/WAVE';
 export const SETTINGS_STATION_NAME_MAX = 80;
 export const SETTINGS_STATION_DESCRIPTION_MAX = 200;
 export const SETTINGS_DJ_HOUSE_RULES_MAX = 2000;
 
-// The skin slug is never checked against a registry: the web side resolves it
-// and falls back, so an unrecognised value is DROPPED here rather than refused.
+// The player skin is stored as a slug and never checked against a registry:
+// the WEB side resolves it and falls back on unknowns, so an unrecognised value
+// is DROPPED here rather than refused.
 export const SETTINGS_SKIN_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-// Tracks between jingles. Needs a mixer restart, which update() decides — a
-// schema says what a value may BE, never what applying it costs.
+// --- the converted keys ----------------------------------------------------
+
+// How many tracks play between jingles. Needs a mixer restart, which update()
+// still decides — a schema says what a value may BE, never what applying it
+// costs.
 export const jingleRatioSchema = settingsIntLike(
   JINGLE_RATIO_BOUNDS,
   `jingleRatio must be int in [${JINGLE_RATIO_BOUNDS.min}, ${JINGLE_RATIO_BOUNDS.max}]`,
 );
+
+export const JINGLE_PLACEMENTS = ['between', 'over', 'both'] as const;
+export type JinglePlacement = (typeof JINGLE_PLACEMENTS)[number];
+export const jinglePlacementSchema = z.enum(JINGLE_PLACEMENTS, {
+  error: `jinglePlacement must be one of ${JINGLE_PLACEMENTS.join(', ')}`,
+});
 
 /**
  * WHO counts the tracks between jingles (#1619).
@@ -405,9 +726,10 @@ export const crossfadeDurationSchema = settingsFloatLike(
   `crossfadeDuration must be number in [${CROSSFADE_DURATION_BOUNDS.min}, ${CROSSFADE_DURATION_BOUNDS.max}]`,
 );
 
-// Both depths ride ONE block so the pair is posted together: they are read once
-// at mixer startup from two liquidsoap_duck_*.txt files, and a half-applied
-// pair leaves the light layer louder than the heavy one until the next save.
+// Both depths ride ONE block so the pair is edited and posted together — they
+// are read once at mixer startup out of two liquidsoap_duck_*.txt files, and a
+// half-applied pair would leave the light layer louder than the heavy one until
+// the next save.
 export const duckingPatchSchema = settingsBlockOf({
   voice: settingsFloatLike(
     DUCK_DEPTH_BOUNDS,
@@ -419,8 +741,9 @@ export const duckingPatchSchema = settingsBlockOf({
   ),
 });
 
-// Show handover timing (#1576). A block rather than a flat key so a second
-// timing knob lands beside this one.
+// Show handover timing (#1576). One field today, a block because the ordering
+// half of the handover is a placement rule with no dial — a second timing knob
+// belongs beside this one rather than as another flat top-level key.
 export const handoverOffsetMinutesSchema = settingsIntLike(
   HANDOVER_OFFSET_BOUNDS,
   `handover.offsetMinutes must be int in [${HANDOVER_OFFSET_BOUNDS.min}, ${HANDOVER_OFFSET_BOUNDS.max}]`,
@@ -433,9 +756,51 @@ export const handoverPatchSchema = settingsBlockOf({
   offsetMinutes: handoverOffsetMinutesSchema,
 });
 
-// Per-effect kill switches for the DJ transition kit (#1565). Nested rather
-// than flat beside pairDrain/stemBlends, which are drain SCHEDULING. Every
-// field is absent-means-on; settings/transition-effects.ts is the one resolver.
+// Auto-return (S19, getsubwave/desktop#20): how long a station in Manual (or
+// Assist, which runs as Manual) may sit with no DJ track queued before it goes
+// back to Auto by itself. The clock and its rules are broadcast/auto-return-
+// policy.ts. The floor is 1, never 0: an operator may change the time but may
+// never turn the return off (decided 2026-12-02), so there is no "off" value
+// for this schema to accept. Two hours is the ceiling, long enough for a DJ who
+// steps away mid-set and short enough that a forgotten desk still comes back.
+export const AUTO_RETURN_MINUTES_BOUNDS: SettingsNumericBound = { min: 1, max: 120 };
+export const AUTO_RETURN_MINUTES_DEFAULT = 10;
+
+export const autoReturnMinutesSchema = settingsIntLike(
+  AUTO_RETURN_MINUTES_BOUNDS,
+  `autoReturn.minutes must be int in [${AUTO_RETURN_MINUTES_BOUNDS.min}, ${AUTO_RETURN_MINUTES_BOUNDS.max}]`,
+);
+
+export const autoReturnPatchSchema = settingsBlockOf({
+  minutes: autoReturnMinutesSchema,
+});
+
+// The live mic (S20, routes/mic.ts). `enabled` builds the mixer's harbor
+// input, so it takes a mixer restart and is off by default: a station that
+// never turns it on runs exactly as before. `maxSeconds` is how long a DJ may
+// hold the music for one break; the hold is that long, so the mixer ends a
+// break nobody closes by itself. It can change, never turn off.
+export const MIC_MAX_SECONDS_BOUNDS: SettingsNumericBound = { min: 30, max: 600 };
+export const MIC_MAX_SECONDS_DEFAULT = 180;
+
+export const micMaxSecondsSchema = settingsIntLike(
+  MIC_MAX_SECONDS_BOUNDS,
+  `mic.maxSeconds must be int in [${MIC_MAX_SECONDS_BOUNDS.min}, ${MIC_MAX_SECONDS_BOUNDS.max}]`,
+);
+
+export const micPatchSchema = settingsBlockOf({
+  enabled: settingsBoolLike(),
+  maxSeconds: micMaxSecondsSchema,
+});
+
+// Per-effect kill switches for the DJ transition kit (#1565). A nested block
+// rather than six flat keys beside pairDrain/stemBlends: those two are drain
+// SCHEDULING, these are which gestures may air, and one operator turning off
+// the dissolve should not read as a sibling of the pair-drain kill switch.
+//
+// Every field is absent-means-on, so a station that has never written this
+// block keeps the whole kit — the resolver is settings/transition-effects.ts
+// and it is the only place that rule is stated.
 export const TRANSITION_EFFECTS = ['sweep', 'washout', 'blend', 'dissolve', 'chop', 'loop'] as const;
 export type TransitionEffect = (typeof TRANSITION_EFFECTS)[number];
 
@@ -449,10 +814,34 @@ const transitionEffectsPatchSchema = settingsBlockOf({
 });
 
 export const transitionsPatchSchema = settingsBlockOf({
-  // stemBlends needs pairDrain, but that is resolved at drain time in
-  // broadcast/drain-policy.ts and has never been a save-time refusal.
+  stemsEnabled: settingsBoolLike(),
+  stemsStyle: settingsStrictOneOf(['legacy', 'new-style'] as const, 'transitions.stemsStyle must be legacy or new-style'),
+  newStyleStemBlends: settingsBoolLike(),
+  cacheNewStyleStems: settingsStrictOneOf([true, false], 'transitions.cacheNewStyleStems must be true or false'),
+  // Accept the old setting for compatibility with older clients.
   pairDrain: settingsBoolLike(),
   stemBlends: settingsBoolLike(),
+  newStyleStemBeats: settingsStrictOneOf([true, false], 'transitions.newStyleStemBeats must be true or false'),
+  pickTimeStems: settingsBoolLike(),
+  equalPowerCrossfade: settingsBoolLike(),
+  // New keys, so no stored leniency to preserve: refused unless a real
+  // boolean / a real number in range (load() repairs a hand edit instead).
+  fadeAudibleEnd: settingsStrictOneOf([true, false], 'transitions.fadeAudibleEnd must be true or false'),
+  fadeAudibleEndDb: z
+    .unknown()
+    .superRefine((raw, ctx) => {
+      if (
+        typeof raw !== 'number' || !Number.isFinite(raw)
+        || raw < FADE_AUDIBLE_END_DB_BOUNDS.min || raw > FADE_AUDIBLE_END_DB_BOUNDS.max
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `transitions.fadeAudibleEndDb must be number in [${FADE_AUDIBLE_END_DB_BOUNDS.min}, ${FADE_AUDIBLE_END_DB_BOUNDS.max}]`,
+        });
+      }
+    })
+    .transform((raw) => raw as number),
+  tailFromCurve: settingsStrictOneOf([true, false], 'transitions.tailFromCurve must be true or false'),
   effects: transitionEffectsPatchSchema,
 });
 
@@ -463,9 +852,10 @@ export const webhooksPolicyPatchSchema = settingsBlockOf({
 export const uiPatchSchema = settingsBlockOf({
   boothBuddy: settingsBoolLike(),
   tuneInOverlay: settingsBoolLike(),
-  // Silently DROPPED when it doesn't match, never refused. No `?? ''`, so
-  // String(null) is 'null' and String(7) is '7', both of which match the slug
-  // pattern and are stored today. undefined is how a field opts out.
+  // Silently DROPPED when it doesn't match, never refused — and note there is
+  // no `?? ''`, so String(null) is 'null' and String(7) is '7', both of which
+  // match the slug pattern and are stored today. Returning undefined is how a
+  // field opts out; the applier skips undefined.
   skin: z.unknown().transform((raw) => {
     const slug = String(raw).trim().toLowerCase();
     return SETTINGS_SKIN_RE.test(slug) ? slug : undefined;
@@ -493,21 +883,28 @@ export const archivePatchSchema = settingsBlockOf({
     SETTINGS_MP3_BITRATES,
     `archive.bitrate must be one of: ${SETTINGS_MP3_BITRATES.join(', ')}`,
   ),
-  // The dash in the message is an EN DASH (U+2013). Retyping it as a hyphen
-  // changes the operator's toast.
+  // The dash below is an EN DASH (U+2013), carried over verbatim from the
+  // branch this replaces. Retyping it as a hyphen changes the operator's toast.
   retentionDays: settingsIntLike(
     { min: 0, max: 3650 },
     'archive.retentionDays must be 0 (keep forever) or 1–3650 days',
   ),
 });
 
-// Scheduled, rotating backups (#1570). `off` MUST stay first: an upgraded
-// station has no `backups` block, reads as `off` and writes nothing. Cadences
-// are elapsed-time, not calendar (`monthly` is 30 days); an hourly tick applies
-// them, so a station up part of the day still gets its backup. See backup/pure.ts.
+// Scheduled, rotating backups (#1570). `off` is the default and MUST be first:
+// a station that upgrades and changes nothing has no `backups` block at all,
+// reads as `off`, and writes nothing — the absent-coerces-to-prior-behaviour
+// rule, which for a feature that DELETES files is the whole safety story.
+//
+// Cadences are elapsed-time, not calendar (`monthly` is 30 days); the tick that
+// applies them is hourly, so a station that is only up for part of the day
+// still gets its backup. See backup/pure.ts.
 export const SETTINGS_BACKUP_CADENCES = ['off', 'daily', 'weekly', 'monthly'] as const;
 
-// Named once so a cadence added here is a compile error everywhere it is not
+// The vocabulary and the block shape, named once. Every path that handles a
+// schedule — the normaliser, `update()`, the runner, the admin card's labels —
+// spells the same two names instead of restating `{ cadence: string; keep:
+// number }`, so a cadence added here is a compile error everywhere it is not
 // handled rather than a silent `?? id` fallback (#1585 review).
 export type BackupCadence = (typeof SETTINGS_BACKUP_CADENCES)[number];
 export interface ScheduledBackupSettings {
@@ -515,27 +912,52 @@ export interface ScheduledBackupSettings {
   keep: number;
 }
 
-// Keep-last-N. Floor is 1, not 0: a retention that could delete the backup the
-// run just wrote leaves nothing behind. Ceiling is disk sympathy.
+// Keep-last-N. The floor is 1, not 0: a retention that could delete the backup
+// the run just wrote is a schedule that runs forever and leaves nothing behind.
+// The ceiling is disk sympathy — a tag DB for a 30k-track library is >100 MB,
+// so 100 kept dailies is already a hundred gigabytes.
 export const BACKUP_KEEP_BOUNDS: SettingsNumericBound = { min: 1, max: 100 };
 
-// Shipped retention, and the answer every lenient path gives for an unreadable
-// `keep` — see clampBackupKeep.
+// The shipped retention, named rather than spelled `7` in three files. It is
+// also the answer every lenient path gives for a `keep` it cannot read — see
+// clampBackupKeep.
 export const BACKUP_KEEP_DEFAULT = 7;
 
 /**
- * The one lenient reading of `keep`, shared by settings.load()'s normaliser and
- * the retention sweep. An unreadable value falls to BACKUP_KEEP_DEFAULT, never
- * to the floor of 1, which is the most destructive answer available. The strict
- * path (`backupsPatchSchema`) refuses what this repairs.
+ * The one lenient reading of `keep`, shared by every path that repairs rather
+ * than refuses: `settings.load()`'s normaliser and the retention sweep itself.
+ *
+ * An unreadable value falls to BACKUP_KEEP_DEFAULT, never to the floor. The
+ * floor is 1 — "keep only the newest" — which is the most destructive answer
+ * available, and this is the only scheduled job in the station that deletes
+ * operator files. Two copies of this clamp disagreeing about that direction is
+ * exactly the drift the module boundary exists to stop, so there is one copy
+ * and it lives beside the bound it enforces.
+ *
+ * The strict path (`backupsPatchSchema`) still REFUSES what this repairs — the
+ * usual normalize-vs-validate split, neither restating the other's rule.
  */
 export function clampBackupKeep(raw: unknown): number {
-  // Absent and empty are NO answer, not zero: Number(null)/Number('') are both
-  // 0 and would clamp to the floor.
-  if (raw === null || raw === undefined || raw === '') return BACKUP_KEEP_DEFAULT;
+  return clampSettingsIntOr(raw, BACKUP_KEEP_BOUNDS, BACKUP_KEEP_DEFAULT);
+}
+
+/**
+ * The lenient integer reading behind clampBackupKeep and the scheduled
+ * tagger's `limit` (settings/normalize.ts): a number-like value floored and
+ * clamped into `bounds`, anything unreadable the `fallback`. Absent and empty
+ * are NO answer, not zero: `Number(null)` and `Number('')` are both 0, which
+ * would clamp to the floor (for `keep`, 1: the most destructive reading
+ * available) for a settings block that simply has no such field in it.
+ */
+export function clampSettingsIntOr(
+  raw: unknown,
+  bounds: { min: number; max: number },
+  fallback: number,
+): number {
+  if (raw === null || raw === undefined || raw === '') return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n)) return BACKUP_KEEP_DEFAULT;
-  return Math.min(BACKUP_KEEP_BOUNDS.max, Math.max(BACKUP_KEEP_BOUNDS.min, Math.floor(n)));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(bounds.max, Math.max(bounds.min, Math.floor(n)));
 }
 
 export const backupsPatchSchema = settingsBlockOf({
@@ -543,18 +965,104 @@ export const backupsPatchSchema = settingsBlockOf({
     SETTINGS_BACKUP_CADENCES,
     `backups.cadence must be one of: ${SETTINGS_BACKUP_CADENCES.join(', ')}`,
   ),
-  // parseInt family, like archive.retentionDays: the admin number input posts a
-  // string on some paths, and a float is truncated rather than refused.
+  // parseInt-family, like archive.retentionDays next door: the admin number
+  // input posts a string on some paths and a float here is a typo worth
+  // truncating rather than a body worth refusing.
   keep: settingsIntLike(
     BACKUP_KEEP_BOUNDS,
     `backups.keep must be int in [${BACKUP_KEEP_BOUNDS.min}, ${BACKUP_KEEP_BOUNDS.max}]`,
   ),
 });
 
+// Days before a "no source knows this year" answer (or a lookup that failed
+// every retry) is asked again (#2681). 0 = never on its own.
+export const ORIGINAL_YEAR_RETRY_DAYS_BOUNDS: SettingsNumericBound = { min: 0, max: 3650 };
+export const ORIGINAL_YEAR_RETRY_DAYS_DEFAULT = 90;
+
+// Scheduled tagging (#2282): a daily tagger run at a set station-clock time,
+// so new music reaches the air without an operator pressing Start. `off` is
+// the default and MUST be first: a station that upgrades and changes nothing
+// has no `tagger` block, reads as `off` and never starts a run on its own.
+// The decision lives in music/tag-schedule-policy.ts, the tick in
+// broadcast/tag-schedule.ts.
+export const SETTINGS_TAGGER_AUTO_MODES = ['off', 'daily'] as const;
+export type TaggerAutoMode = (typeof SETTINGS_TAGGER_AUTO_MODES)[number];
+
+// 24-hour `HH:MM` on the station clock.
+export const TAGGER_AUTO_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// The run's `--limit`: 0 = every untagged track, the Run tab's "all". The
+// ceiling only stops a typo; no library reaches it.
+export const TAGGER_AUTO_LIMIT_BOUNDS: SettingsNumericBound = { min: 0, max: 1_000_000 };
+
+// The Run tab's four step toggles, by the names POST /tag-library takes.
+export interface TaggerAutoSteps {
+  reconcile: boolean;
+  enrich: boolean;
+  tagMoods: boolean;
+  analyze: boolean;
+}
+export const TAGGER_AUTO_STEP_KEYS = ['reconcile', 'enrich', 'tagMoods', 'analyze'] as const;
+
+export interface TaggerAutoSettings {
+  mode: TaggerAutoMode;
+  time: string;
+  limit: number;
+  steps: TaggerAutoSteps;
+}
+
+// The shipped block: settings/defaults.ts DEFAULTS.tagger.auto, and the admin
+// card's form before its first read. Off, so an upgrade changes nothing.
+export const TAGGER_AUTO_DEFAULTS: Readonly<TaggerAutoSettings> = Object.freeze({
+  mode: 'off',
+  time: '02:30',
+  limit: 0,
+  steps: Object.freeze({ reconcile: true, enrich: true, tagMoods: true, analyze: true }),
+});
+
+export const taggerAutoTimeSchema = z
+  .unknown()
+  .superRefine((raw, ctx) => {
+    if (typeof raw !== 'string' || !TAGGER_AUTO_TIME_RE.test(raw)) {
+      ctx.addIssue({ code: 'custom', message: 'tagger.auto.time must be HH:MM (24-hour)' });
+    }
+  })
+  .transform((raw) => raw as string);
+
+// Each field schema is named once: the POST /settings patch (partial, with
+// settingsBlockOf's leniency) and the Run tab's form (the whole block, through
+// useZodForm) are both built from these, so neither restates a rule.
+const taggerAutoStepsShape = {
+  reconcile: settingsBoolLike(),
+  enrich: settingsBoolLike(),
+  tagMoods: settingsBoolLike(),
+  analyze: settingsBoolLike(),
+};
+const taggerAutoFieldsShape = {
+  mode: settingsStrictOneOf(
+    SETTINGS_TAGGER_AUTO_MODES,
+    `tagger.auto.mode must be one of: ${SETTINGS_TAGGER_AUTO_MODES.join(', ')}`,
+  ),
+  time: taggerAutoTimeSchema,
+  limit: settingsIntLike(
+    TAGGER_AUTO_LIMIT_BOUNDS,
+    `tagger.auto.limit must be int in [${TAGGER_AUTO_LIMIT_BOUNDS.min}, ${TAGGER_AUTO_LIMIT_BOUNDS.max}] (0 = all untagged)`,
+  ),
+};
+
+export const taggerPatchSchema = settingsBlockOf({
+  auto: settingsBlockOf({ ...taggerAutoFieldsShape, steps: settingsBlockOf(taggerAutoStepsShape) }),
+});
+
+/** The whole `tagger.auto` block, as the admin card edits and posts it. */
+export const taggerAutoFormSchema = z.object({
+  ...taggerAutoFieldsShape,
+  steps: z.object(taggerAutoStepsShape),
+});
+
 export const streamPatchSchema = settingsBlockOf({
   opusEnabled: settingsBoolLike(),
   flacEnabled: settingsBoolLike(),
-  oggIcyMetadata: settingsBoolLike(),
   aacEnabled: settingsBoolLike(),
   idleWhenEmpty: settingsBoolLike(),
   opusBitrate: settingsIntOneOf(
@@ -569,8 +1077,8 @@ export const streamPatchSchema = settingsBlockOf({
     SETTINGS_MP3_BITRATES,
     `stream.bitrate must be one of: ${SETTINGS_MP3_BITRATES.join(', ')}`,
   ),
-  // Number(), not parseInt: ''/null/[] are 0 (a legal "no burst") and '5abc' is
-  // refused. Bounds tested before the round.
+  // Number(), not parseInt — so '' / null / [] are 0 (a legal "no burst") and
+  // '5abc' is refused. Bounds tested before the round; see the helper.
   bufferSeconds: settingsNumberPreRoundLike(
     STREAM_BUFFER_SECONDS_BOUNDS,
     `stream.bufferSeconds must be a number between ${STREAM_BUFFER_SECONDS_BOUNDS.min} and ${STREAM_BUFFER_SECONDS_BOUNDS.max}`,
@@ -583,13 +1091,17 @@ export const streamPatchSchema = settingsBlockOf({
     STREAM_MAX_LISTENERS_BOUNDS,
     `stream.maxListeners must be an integer between ${STREAM_MAX_LISTENERS_BOUNDS.min} and ${STREAM_MAX_LISTENERS_BOUNDS.max}`,
   ),
-  // A header NAME, not a country. Malformed is REFUSED, not dropped: the only
-  // other feedback is the Stats page staying blank a day later.
+  // A header NAME, not a country. Refused rather than dropped when malformed:
+  // this is typed by hand into a field whose only feedback is the Stats page
+  // staying blank a day later, so a silent drop is the operator watching their
+  // own input disappear — the same reasoning as the roster tag fields.
   countryHeader: settingsHeaderNameLike(
     'stream.countryHeader must be a header name (letters, digits and - _ . ~ ! # $ % & \' * + ^ ` |), or empty',
   ),
-  // Absolute path to an operator-supplied .mmdb. Not existence-checked: the
-  // bind mount may belong to another container, and the reader fails open.
+  // Absolute path to an operator-supplied MaxMind-format (.mmdb) database. Not
+  // existence-checked here: a settings save must not depend on a bind mount the
+  // broadcast container has and this process may not, and the reader already
+  // fails open with a log line naming the path it could not read.
   geoipDbPath: settingsTrimmedString(
     STREAM_GEOIP_DB_PATH_MAX,
     `stream.geoipDbPath must be ${STREAM_GEOIP_DB_PATH_MAX} characters or fewer`,
@@ -599,8 +1111,8 @@ export const streamPatchSchema = settingsBlockOf({
 export const weatherPatchSchema = settingsBlockOf({
   lat: settingsFloatLike({ min: -90, max: 90 }, 'weather.lat out of range'),
   lng: settingsFloatLike({ min: -180, max: 180 }, 'weather.lng out of range'),
-  // Non-string or blank is IGNORED, not refused, so the weather label can never
-  // be blanked; over-80 truncates rather than failing.
+  // Non-string or blank is IGNORED, not refused — the weather label can never
+  // be blanked, and over-80 truncates rather than failing.
   locationName: z.unknown().transform((raw) => {
     if (typeof raw !== 'string' || !raw.trim()) return undefined;
     return raw.trim().slice(0, 80);
@@ -616,7 +1128,8 @@ export const weatherPatchSchema = settingsBlockOf({
   ),
 });
 
-// Refuses over-length where load() truncates: the strict/lenient split.
+// Refuses over-length where load() truncates — the established strict/lenient
+// split, not an oversight.
 export const stationSchema = settingsTrimmedString(
   SETTINGS_STATION_NAME_MAX,
   `station name must be ${SETTINGS_STATION_NAME_MAX} chars or fewer`,
@@ -632,25 +1145,98 @@ export const djHouseRulesSchema = settingsTrimmedString(
   `djHouseRules must be at most ${SETTINGS_DJ_HOUSE_RULES_MAX} chars`,
 );
 
-// The three switches below are strict `z.boolean()`, NOT settingsBoolLike():
-// only a PATCH is refused, since load() coerces a hand-edited settings.json to
-// the default. A show's own `fadeAtShowEnd` (schemas/show.ts) is the tri-state
-// that overrides the station default here.
+/**
+ * Deliberately NOT settingsBoolLike(): this key's branch has always been the
+ * strict `typeof !== 'boolean'` refusal, the same posture `requests`' booleans
+ * take, and loosening it to `!!value` here would be a behaviour change smuggled
+ * in with a conversion. A hand-edited settings.json is unaffected either way —
+ * load() coerces a non-boolean to the default, so only a PATCH is refused.
+ */
 export const djSpeakClockSchema = z.boolean({
   error: 'djSpeakClock must be a boolean',
 });
 
+/**
+ * Talk placement switch (FR 5b of #1485). Same strict posture as
+ * `djSpeakClockSchema` above and for the same reason: this key has never had a
+ * hand-rolled branch to inherit leniency from, so it starts strict rather than
+ * acquiring a coercion nobody asked for. load() still coerces a hand-edited
+ * settings.json to the default, so only a PATCH is refused.
+ */
 export const djTalkOnlyBetweenTracksSchema = z.boolean({
   error: 'djTalkOnlyBetweenTracks must be a boolean',
 });
 
+export const ttsVoiceLevellingSchema = z.boolean({
+  error: 'tts.voiceLevelling must be a boolean',
+});
+
+// Only this new flag is stateless; the other TTS fields retain their merged-state validation.
+export const ttsPatchSchema = settingsBlockOf({
+  voiceLevelling: ttsVoiceLevellingSchema,
+});
+export type TtsPatch = z.infer<typeof ttsPatchSchema>;
+
+// The floor a rendered skill segment must clear before an opted-in show gives
+// it a real gap instead of a duck. settingsIntLike, like every other numeric
+// settings key: it accepts the admin form's string and truncates a float rather
+// than refusing either, and its message names the field in house style instead
+// of leaking zod's own wording.
+export const PAUSE_TALK_MIN_SECONDS_BOUNDS: SettingsNumericBound = { min: 5, max: 90 };
+export const pauseTalkMinSecondsSchema = settingsIntLike(
+  PAUSE_TALK_MIN_SECONDS_BOUNDS,
+  'pauseTalkMinSeconds must be a whole number of seconds between 5 and 90',
+);
+
+// The prompt-memory recap injected into every DJ script. The four-hour session
+// roll is the hard ceiling on useful history, and the line/character caps keep
+// an operator typo from consuming the model's whole context window.
+export const DJ_RECAP_LIMIT_BOUNDS: SettingsNumericBound = { min: 1, max: 50 };
+export const DJ_RECAP_MINUTES_BOUNDS: SettingsNumericBound = { min: 1, max: 240 };
+export const DJ_RECAP_CHARS_BOUNDS: SettingsNumericBound = { min: 40, max: 1000 };
+
+// DJ policy controls are grouped so future speaking/transition behaviour has
+// one stable home in Settings. A missing block remains the pre-existing off.
+export const djBehaviourPatchSchema = settingsBlockOf({
+  showWelcome: z.boolean({ error: 'djBehaviour.showWelcome must be a boolean' }),
+  previewNextShow: z.boolean({ error: 'djBehaviour.previewNextShow must be a boolean' }),
+  sameHostAcknowledgement: z.boolean({ error: 'djBehaviour.sameHostAcknowledgement must be a boolean' }),
+  holdDuckBetweenSpeakers: z.boolean({ error: 'djBehaviour.holdDuckBetweenSpeakers must be a boolean' }),
+  extendedSleeveNotes: z.boolean({ error: 'djBehaviour.extendedSleeveNotes must be a boolean' }),
+  releaseYearMentions: z.enum(['regular', 'occasional', 'rare'], {
+    error: 'djBehaviour.releaseYearMentions must be regular, occasional or rare',
+  }),
+  recapLimit: settingsIntLike(
+    DJ_RECAP_LIMIT_BOUNDS,
+    'djBehaviour.recapLimit must be a whole number between 1 and 50',
+  ),
+  recapMinutes: settingsIntLike(
+    DJ_RECAP_MINUTES_BOUNDS,
+    'djBehaviour.recapMinutes must be a whole number of minutes between 1 and 240',
+  ),
+  recapChars: settingsIntLike(
+    DJ_RECAP_CHARS_BOUNDS,
+    'djBehaviour.recapChars must be a whole number between 40 and 1000',
+  ),
+});
+
+/**
+ * Station default for the show-boundary fade (#1574). Strict boolean, the same
+ * posture as the two switches above and for the same reason — the key is new,
+ * so there is no hand-rolled branch whose accidental leniency has to be
+ * preserved. A show's own `fadeAtShowEnd` (schemas/show.ts) is the tri-state
+ * that overrides it; this one is only ever true or false.
+ */
 export const fadeAtShowEndSchema = z.boolean({
   error: 'fadeAtShowEnd must be a boolean',
 });
 
 /**
- * Trim FIRST, then a strict pair: ' en-GB ' saves, 'en-gb' does not. Not
- * settingsStrictOneOf, which tests the raw value.
+ * Trim FIRST, then a strict pair — ' en-GB ' saves, 'en-gb' does not.
+ *
+ * Not settingsStrictOneOf: that tests the raw value, which is right for
+ * weather.units / loudness.source / search.provider (all raw `includes` today)
+ * and wrong here, where the branch coerces and trims before comparing.
  */
 export const localeSchema = z
   .unknown()
@@ -665,29 +1251,37 @@ export const localeSchema = z
 export const audioPatchSchema = settingsBlockOf({
   embeddings: settingsBoolLike(),
   vocalActivity: settingsBoolLike(),
+  wholeFile: settingsBoolLike(),
+  beatGridBackgroundPaused: settingsBoolLike(),
+  beatGridPickTimeDevice: settingsStrictOneOf(['cpu', 'gpu'] as const, 'Pick-time device must be cpu or gpu'),
+  wholeTrackBeatGrids: settingsBoolLike(),
   stemCache: settingsBoolLike(),
   analyzeQuietOnly: settingsBoolLike(),
-  // Number() with NO floor: a fractional GB budget stores as a float, and
-  // load() doesn't floor it either.
+  // Number() with NO floor — a fractional GB budget is stored as a float today,
+  // and load() doesn't floor it either.
   stemCacheGb: settingsNumberLike(
     { min: 1, max: 1000 },
     'audio.stemCacheGb must be between 1 and 1000',
   ),
+  stemOrphanPurgeEnabled: settingsBoolLike(),
   analyzeQuietMinutes: settingsNumberFloorLike(
     { min: 1, max: 120 },
     'audio.analyzeQuietMinutes must be between 1 and 120',
   ),
 });
 
-// Track-selection windows both pick paths read. New key, so settingsNumberLike
-// is chosen on merit (refuses '6abc', keeps the fraction).
+// Track-selection windows that are neither LLM config nor stream config, and
+// that BOTH pick paths read. A new key, so there is no hand-rolled branch to
+// reproduce: `settingsNumberLike` is chosen on merit (Number() refuses '6abc'
+// and keeps the fraction) rather than to preserve an accident.
 export const pickerPatchSchema = settingsBlockOf({
   albumHours: settingsNumberLike(
     PICKER_ALBUM_HOURS_BOUNDS,
     `picker.albumHours must be between ${PICKER_ALBUM_HOURS_BOUNDS.min} and ${PICKER_ALBUM_HOURS_BOUNDS.max} (0 = off)`,
   ),
-  // Bounds only. The crossfade-derived lower bound on a positive value is a
-  // function of settings.crossfadeDuration, so update() enforces it.
+  // Bounds only. The crossfade-derived lower bound on a POSITIVE value is a
+  // function of settings.crossfadeDuration, which a stateless schema does not
+  // have — update() enforces it, exactly as it does for maxTrackSeconds.
   minTrackLengthSeconds: settingsNumberLike(
     PICKER_MIN_TRACK_LENGTH_BOUNDS,
     `picker.minTrackLengthSeconds must be between ${PICKER_MIN_TRACK_LENGTH_BOUNDS.min} and ${PICKER_MIN_TRACK_LENGTH_BOUNDS.max} (0 = off)`,
@@ -705,13 +1299,30 @@ export const likesPatchSchema = settingsBlockOf({
   ),
 });
 
+// The listener Lyrics panel and its public read (`GET /lyrics/current`). On by
+// default, and an operator can switch it off: it republishes third-party lyric
+// text on an unauthenticated route and turns listener polling into calls
+// against the music server.
+export const lyricsPatchSchema = settingsBlockOf({
+  enabled: settingsBoolLike(),
+  // The LRCLIB fallback for tracks with no timed lyrics on the music server.
+  // Its own switch, also on by default: it sends what the station plays to a
+  // third party.
+  lrclib: settingsBoolLike(),
+});
+
+export const musicSourcePatchSchema = settingsBlockOf({
+  reportRealPath: settingsBoolLike(),
+});
+
 export const searchPatchSchema = settingsBlockOf({
   provider: settingsStrictOneOf(
     SETTINGS_SEARCH_PROVIDERS,
     `search.provider must be one of: ${SETTINGS_SEARCH_PROVIDERS.join(', ')}`,
   ),
-  // The one field here that TYPE-CHECKS instead of coercing: a number or null
-  // is refused, where scrobble.listenbrainz.baseUrl stringifies it. Not unified.
+  // The one field here that TYPE-CHECKS instead of coercing. A number or null
+  // is refused, where scrobble.listenbrainz.baseUrl (same shape, same message
+  // tail) stringifies it. Do not unify them.
   baseUrl: z
     .unknown()
     .superRefine((raw, ctx) => {
@@ -732,9 +1343,11 @@ export const searchPatchSchema = settingsBlockOf({
       }
     })
     .transform((raw) => String(raw).trim()),
-  apiKey: settingsRawStringLike(200, 'search.apiKey must be 0-200 chars'),
+  apiKey: settingsRawStringLike(200, 'search.apiKey must be 0-200 chars').transform(stripSecretControlChars),
   // Optional comma-separated SearXNG engine pin (#1353), appended as the
-  // `engines=` query param when non-empty. Trimmed posture, unlike search.apiKey.
+  // `engines=` query param when non-empty. New field, so it takes the trimmed
+  // posture rather than search.apiKey's raw one — there is no stored behaviour
+  // to preserve here, and a stray space around a name is a typo, not a value.
   searxngEngines: settingsTrimmedString(
     SETTINGS_SEARXNG_ENGINES_MAX,
     `search.searxngEngines must be 0-${SETTINGS_SEARXNG_ENGINES_MAX} chars`,
@@ -744,15 +1357,15 @@ export const searchPatchSchema = settingsBlockOf({
 const scrobbleLastfmSchema = settingsBlockOf({
   enabled: settingsBoolLike(),
   username: settingsTrimmedString(40, 'scrobble.lastfm.username must be 0-40 chars'),
-  apiKey: settingsTrimmedString(200, 'scrobble.lastfm.apiKey must be 0-200 chars'),
-  apiSecret: settingsTrimmedString(200, 'scrobble.lastfm.apiSecret must be 0-200 chars'),
-  sessionKey: settingsTrimmedString(200, 'scrobble.lastfm.sessionKey must be 0-200 chars'),
+  apiKey: settingsTrimmedString(200, 'scrobble.lastfm.apiKey must be 0-200 chars').transform(stripSecretControlChars),
+  apiSecret: settingsTrimmedString(200, 'scrobble.lastfm.apiSecret must be 0-200 chars').transform(stripSecretControlChars),
+  sessionKey: settingsTrimmedString(200, 'scrobble.lastfm.sessionKey must be 0-200 chars').transform(stripSecretControlChars),
 });
 
 const scrobbleListenbrainzSchema = settingsBlockOf({
   enabled: settingsBoolLike(),
   username: settingsTrimmedString(40, 'scrobble.listenbrainz.username must be 0-40 chars'),
-  userToken: settingsTrimmedString(200, 'scrobble.listenbrainz.userToken must be 0-200 chars'),
+  userToken: settingsTrimmedString(200, 'scrobble.listenbrainz.userToken must be 0-200 chars').transform(stripSecretControlChars),
   // No trailing-slash strip: the consumer appends /submit-listens.
   baseUrl: settingsUrlLike({
     max: 500,
@@ -761,8 +1374,9 @@ const scrobbleListenbrainzSchema = settingsBlockOf({
   }),
 });
 
-// Navidrome (#1298) carries an enable flag only: the credentials are already
-// the station's own `config.navidrome`.
+// Navidrome (#1298) carries an enable flag and nothing else: the credentials
+// are already the station's own `config.navidrome` (env / setup-config), so
+// there is no key to paste here and no secret to redact.
 const scrobbleNavidromeSchema = settingsBlockOf({
   enabled: settingsBoolLike(),
 });
@@ -774,10 +1388,13 @@ export const scrobblePatchSchema = settingsBlockOf({
 });
 
 /**
- * `''` = Auto (container TZ). A try/catch probe rather than
- * `Intl.supportedValuesOf` so aliases validate too (Europe/Kiev, US/Pacific,
- * +05:30). Case-insensitive, and the accepted string is stored verbatim.
- * time.ts re-exports this rather than keeping a second copy.
+ * `''` = Auto (container TZ). Anything else must be a zone ICU knows.
+ *
+ * A try/catch probe rather than `Intl.supportedValuesOf`, so ALIASES validate
+ * too (Europe/Kiev, US/Pacific, and numeric offsets like +05:30). It is also
+ * case-insensitive, and the accepted string is stored verbatim rather than
+ * canonicalised. `Intl` exists in the browser, so this mirrors cleanly;
+ * time.ts re-exports it rather than keeping a second copy.
  */
 export function settingsIsValidTimezone(tz: string): boolean {
   try {
@@ -795,7 +1412,7 @@ export const timezoneSchema = z
     if (v !== '' && !settingsIsValidTimezone(v)) {
       ctx.addIssue({
         code: 'custom',
-        // The dash is an EM DASH (U+2014).
+        // The dash is an EM DASH (U+2014), carried over verbatim.
         message: `invalid timezone "${v}" — use an IANA name like Europe/Athens`,
       });
     }
@@ -803,9 +1420,14 @@ export const timezoneSchema = z
   .transform((raw) => String(raw ?? '').trim());
 
 /**
- * The privacy block's FIELD rules only. The lock-needs-a-password invariant
- * reads the MERGED state, so it stays in update() alongside the listenerAuth
- * restart decision. `publishPersonaSouls` is outside that invariant.
+ * The privacy block's FIELD rules. The lock-needs-a-password invariant is NOT
+ * here and cannot be: it reads the MERGED state (a lock may be turned on by
+ * this patch while the password comes from what is already stored), so it is a
+ * property of the result rather than of the submitted value. It stays in
+ * update(), which is also where the listenerAuth restart decision lives.
+ *
+ * `publishPersonaSouls` is deliberately outside that invariant — it is a
+ * disclosure toggle, not a lock.
  */
 export const privacyPatchSchema = settingsBlockOf({
   privatePlayer: settingsBoolLike(),
@@ -819,8 +1441,9 @@ export const privacyPatchSchema = settingsBlockOf({
         ctx.addIssue({ code: 'custom', message: 'privacy.password must be 0-128 chars' });
         return;
       }
-      // The password travels in basic-auth userinfo and ?auth= query strings.
-      // trim() has stripped the ends, so this only fires on interior space.
+      // The password travels in basic-auth userinfo and ?auth= query strings;
+      // whitespace/control chars only cause client-side grief there. trim()
+      // has already stripped the ends, so this only fires on INTERIOR space.
       if (/[\s]/.test(v)) {
         ctx.addIssue({
           code: 'custom',
@@ -831,15 +1454,78 @@ export const privacyPatchSchema = settingsBlockOf({
     .transform((raw) => String(raw ?? '').trim()),
 });
 
+// Alexa is a direct, station-owned integration. The merged-state check that
+// requires a Skill ID lives in settings.update(), because enabled and skillId
+// may arrive in the same patch. Protected listener streams use a temporary
+// signed URL, so listener authentication is intentionally compatible with Alexa.
+export const ALEXA_STREAM_MOUNTS = [
+  '/stream.mp3',
+  '/stream.opus',
+  '/stream.aac',
+] as const;
+export type AlexaStreamMount = typeof ALEXA_STREAM_MOUNTS[number];
+
+export const ALEXA_INTENT_POLICY_CAPABILITIES = [
+  'playback.start',
+  'request.status',
+  'track.now',
+  'track.previous',
+  'track.upcoming',
+  'queue.preview',
+  'station.status',
+  'track.recent',
+  'track.details',
+  'show.current',
+  'request.song',
+  'request.similar',
+  'request.same-artist',
+  'request.dedication',
+  'request.replace',
+  'request.cancel',
+  'request.reminder',
+] as const;
+export type AlexaIntentPolicyCapabilityId = typeof ALEXA_INTENT_POLICY_CAPABILITIES[number];
+export const ALEXA_INTENT_POLICY_DEFAULT_ALLOWED = [...ALEXA_INTENT_POLICY_CAPABILITIES] as const;
+
+const alexaIntentPolicyCapabilitySchema = z.enum(ALEXA_INTENT_POLICY_CAPABILITIES);
+export const alexaIntentPolicySchema = z.object({
+  version: z.literal(1),
+  mode: z.literal('allowlist'),
+  allowed: z.array(alexaIntentPolicyCapabilitySchema)
+    .max(ALEXA_INTENT_POLICY_CAPABILITIES.length)
+    .refine(values => new Set(values).size === values.length, 'Alexa intent policy contains duplicate capabilities.'),
+});
+
+export const alexaPatchSchema = settingsBlockOf({
+  enabled: settingsBoolLike(),
+  skillId: settingsTrimmedString(200, 'alexa.skillId must be 200 chars or fewer'),
+  streamMount: settingsStrictOneOf(
+    ALEXA_STREAM_MOUNTS,
+    `alexa.streamMount must be one of: ${ALEXA_STREAM_MOUNTS.join(', ')}`,
+  ),
+  tokenTtlHours: settingsIntLike(
+    { min: 1, max: 168 },
+    'alexa.tokenTtlHours must be an integer from 1 to 168',
+  ),
+  intentPolicy: alexaIntentPolicySchema,
+});
+
 /**
  * `requests` — every field falls back to the CURRENT stored value, so the
- * schema only decides "usable or absent" and update() supplies the fallback.
- * Usable is narrow on purpose: only a number, bigint or NON-BLANK string.
- * null/''/false/[] all coerce to 0 under Number(), and an emptied admin input
- * arrives as JSON null, so without the guard it clamps to the field's floor.
+ * schema's job is to decide "usable or absent" and let update() spread the
+ * result over what is stored.
  *
- * The booleans are `typeof === 'boolean'`, NOT `!!` — a truthy non-boolean is
- * IGNORED, the opposite posture to ui/privacy. Neither may be unified.
+ * The usability rule is `intIn`'s and it is deliberately narrow: only a number,
+ * a bigint or a NON-BLANK string counts. `null`, `''`, `false` and `[]` all
+ * coerce to 0 under `Number()`, and without this guard an emptied admin input
+ * (which arrives as JSON null) clamped to the field's FLOOR and silently
+ * committed it — clearing the station hourly cap set it to 5/hour and closed
+ * the request line. Anything unusable is dropped here, which update() reads as
+ * "leave it alone".
+ *
+ * Note the booleans are `typeof === 'boolean'`, NOT `!!` — a truthy non-boolean
+ * is IGNORED rather than coerced, the opposite posture to ui/privacy. Both are
+ * shipping behaviour and neither may be unified onto the other.
  */
 function settingsRequestsInt(bounds: SettingsNumericBound) {
   return z.unknown().transform((raw) => {
@@ -868,6 +1554,8 @@ export const requestsPatchSchema = settingsBlockOf({
   perIpHourlyCap: settingsRequestsInt({ min: 1, max: 100 }),
 });
 
+// --- the mood family -------------------------------------------------------
+
 export const SETTINGS_MOODS_LIMIT = 40;
 export const SETTINGS_MOOD_NAME_MAX = 40;
 export const SETTINGS_MOOD_PROMPT_MAX = 200;
@@ -893,10 +1581,14 @@ export function settingsNormalizeMoodName(raw: unknown): string {
 }
 
 /**
- * Context the three mood maps validate against. `moodNames: null` means "this
- * caller cannot check that rule" (the ShowSchemaContext convention): the route
- * passes null and checks SHAPE only, because the effective vocabulary depends
- * on whether `moods` rides in the same patch, which is update()'s to know.
+ * The context the three mood MAPS validate against.
+ *
+ * `moodNames` is nullable and null means "this caller cannot check that rule" —
+ * the same convention ShowSchemaContext and ScheduleSchemaContext use. The
+ * route passes null: the effective vocabulary depends on whether `moods` is in
+ * the same patch and on what validating it produced, which is update()'s
+ * ordering to know, not the middleware's. So the route checks SHAPE and
+ * update() checks membership, one schema, two postures.
  */
 export interface SettingsMoodContext {
   moodNames: string[] | null;
@@ -935,7 +1627,7 @@ export const moodsSchema = z
         });
         return;
       }
-      // Duplicates are detected on the NORMALISED name, so 'Chill' + 'chill'
+      // Duplicate detection runs on the NORMALISED name, so 'Chill' + 'chill'
       // is a refusal rather than two rows.
       if (seen.has(name)) {
         ctx.addIssue({
@@ -959,10 +1651,13 @@ export const moodsSchema = z
   );
 
 /**
- * A fixed-key mood map, rebuilt over its own key set. `allowEmpty` is the one
- * difference and it is not cosmetic: moodSchedule requires all 8 periods (an
- * omitted one coerces to '' and refuses), while weatherMoods reads '' as "no
- * mood steer", so a patch naming one condition BLANKS the other five and 200s.
+ * A fixed-key mood map. Both maps are rebuilt over their own key set.
+ *
+ * `allowEmpty` is the one difference between the two and it is NOT cosmetic:
+ * moodSchedule requires every one of its 8 periods (an omitted period coerces
+ * to '' and refuses), while weatherMoods treats '' as "no mood steer" — so a
+ * weatherMoods patch naming one condition silently BLANKS the other five and
+ * answers 200. Both behaviours are preserved exactly as they are.
  */
 function settingsMoodMap(
   keys: readonly string[],
@@ -1010,12 +1705,115 @@ export function weatherMoodsSchema(ctx: SettingsMoodContext) {
   return settingsMoodMap(SETTINGS_WEATHER_CONDITIONS, 'weatherMoods', true, ctx);
 }
 
-// Festival field bounds. Named because the admin editor reads the same numbers
-// for its maxLength / min / max attributes.
+// Festival field bounds. Named rather than left as literals inside the schema
+// because the admin editor needs the same numbers for its maxLength / min / max
+// attributes, and it was hard-coding them — the drift that had already bitten
+// the persona editor.
 export const SETTINGS_FESTIVAL_NAME_MAX = 80;
 export const SETTINGS_FESTIVAL_DESCRIPTION_MAX = 200;
-// Days either side of the date on which the festival's mood applies.
+// Days either side of the date on which the festival's mood applies. The
+// ceiling is deliberately low: past a fortnight a "festival window" is just a
+// season, which is what moodSchedule is for.
 export const SETTINGS_FESTIVAL_WINDOW_DAYS_MAX = 14;
+// A festival with an end date (#2112) runs month/day through endMonth/endDay
+// inclusive, wrapping past New Year when the end falls earlier in the year,
+// and windowDays does not apply to it. The cap is higher than the window's
+// because operators asked for their own start and stop dates around a season
+// (a family's Christmas from late November into January), but it still stops
+// a festival from standing in for moodSchedule all year: while one is active
+// its mood outranks weather and time of day in dominantMood.
+export const SETTINGS_FESTIVAL_RANGE_DAYS_MAX = 60;
+
+// Feb has 29 so a range is measured on the longest calendar it can span.
+const FESTIVAL_DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function festivalDayOfYear(month: number, day: number): number {
+  let n = day;
+  for (let i = 0; i < month - 1; i++) n += FESTIVAL_DAYS_IN_MONTH[i] ?? 31;
+  return n;
+}
+
+function festivalMonthDayOk(month: unknown, day: unknown): boolean {
+  return Number.isInteger(month)
+    && (month as number) >= 1 && (month as number) <= 12
+    && Number.isInteger(day)
+    && (day as number) >= 1
+    && (day as number) <= (FESTIVAL_DAYS_IN_MONTH[(month as number) - 1] ?? 31);
+}
+
+/** Days a start/end pair covers, both ends counted. An end before the start wraps the year. */
+export function festivalRangeDays(
+  month: number, day: number, endMonth: number, endDay: number,
+): number {
+  const span = festivalDayOfYear(endMonth, endDay) - festivalDayOfYear(month, day);
+  return (span < 0 ? span + 366 : span) + 1;
+}
+
+/**
+ * A festival's end date, or null when it is a single day (± window). The one
+ * read of endMonth/endDay for every caller: a half-set, malformed or
+ * over-long end, which only a hand-edited settings.json can hold, reads as
+ * absent, so that festival keeps today's single-day behaviour.
+ */
+export function festivalEnd(f: {
+  month?: unknown; day?: unknown; endMonth?: unknown; endDay?: unknown;
+}): { month: number; day: number } | null {
+  if (f.endMonth == null || f.endDay == null) return null;
+  const month = Number(f.month);
+  const day = Number(f.day);
+  const endMonth = Number(f.endMonth);
+  const endDay = Number(f.endDay);
+  if (!festivalMonthDayOk(month, day) || !festivalMonthDayOk(endMonth, endDay)) return null;
+  if (festivalRangeDays(month, day, endMonth, endDay) > SETTINGS_FESTIVAL_RANGE_DAYS_MAX) return null;
+  return { month: endMonth, day: endDay };
+}
+
+const FESTIVAL_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Is the festival on, on this calendar date (the station's local date)? The
+ * one rule for the controller (getFestivalContext) and the admin panel's
+ * "now" badge.
+ *
+ * A single-day festival compares real dates, so its window spans month and
+ * year boundaries, and a Feb 29 date rolls to Mar 1 in a common year
+ * (Date.UTC). A ranged one compares month/day keys like the blocklist's
+ * seasonal window: a Feb 29 start begins Mar 1 in a common year, and a Feb 29
+ * end ends on Feb 28. A range of one day is that single day, window ignored.
+ */
+export function festivalActiveOn(
+  f: { month: number; day: number; windowDays?: number; endMonth?: unknown; endDay?: unknown },
+  today: { year: number; month: number; day: number },
+): boolean {
+  const end = festivalEnd(f);
+  if (end) {
+    const k = today.month * 100 + today.day;
+    const from = f.month * 100 + f.day;
+    const to = end.month * 100 + end.day;
+    // A one-day range is that day with no window, judged below like any
+    // single day: a Feb 29 → Feb 29 range would otherwise start Mar 1 and end
+    // Feb 28, and never be on in a common year.
+    if (from !== to) return from <= to ? k >= from && k <= to : k >= from || k <= to;
+  }
+  const window = end ? 0 : f.windowDays || 0;
+  const t = Date.UTC(today.year, today.month - 1, today.day);
+  // Adjacent years cover a window reaching across Dec 31 / Jan 1.
+  for (const yy of [today.year - 1, today.year, today.year + 1]) {
+    if (Math.abs(Date.UTC(yy, f.month - 1, f.day) - t) <= window * FESTIVAL_DAY_MS) return true;
+  }
+  return false;
+}
+
+export type SettingsFestival = {
+  month: number;
+  day: number;
+  name: string;
+  mood: string;
+  description: string;
+  windowDays: number;
+  endMonth?: number;
+  endDay?: number;
+};
 
 export function festivalsSchema(ctx: SettingsMoodContext) {
   const names = ctx.moodNames ? new Set(ctx.moodNames) : null;
@@ -1056,11 +1854,12 @@ export function festivalsSchema(ctx: SettingsMoodContext) {
           add(`festivals[${i}].month must be an integer 1-12`, 'month');
           return;
         }
-        // Feb allows 29; in a common year a leap-day festival fires Mar 1
-        // (Date.UTC rolls over in getFestivalContext). Indexed off the month,
-        // so it must stay downstream of the month check. `?? 31` is
-        // unreachable but the web build typechecks the mirror under
-        // noUncheckedIndexedAccess.
+        // Feb allows 29 — in a common year a leap-day festival fires Mar 1
+        // (Date.UTC rolls the date over in getFestivalContext). The day bound
+        // is indexed off the month, so it must stay downstream of a valid one.
+        // The `?? 31` is unreachable (month is already 1-12) but the WEB build
+        // typechecks the mirror under noUncheckedIndexedAccess, where a bare
+        // index is `number | undefined`.
         const daysInMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 31;
         const day = Number(f.day);
         if (!Number.isInteger(day) || day < 1 || day > daysInMonth) {
@@ -1070,8 +1869,9 @@ export function festivalsSchema(ctx: SettingsMoodContext) {
           );
           return;
         }
-        // '' is not allowed: it simply fails set membership.
         const mood = String(f.mood ?? '').trim();
+        // '' is NOT allowed — every festival must name a mood, so the empty
+        // string simply fails the set membership.
         if (names && !names.has(mood)) {
           add(`festivals[${i}].mood must be one of: ${list}`, 'mood');
           return;
@@ -1086,11 +1886,44 @@ export function festivalsSchema(ctx: SettingsMoodContext) {
             `festivals[${i}].windowDays must be an integer 0-${SETTINGS_FESTIVAL_WINDOW_DAYS_MAX}`,
             'windowDays',
           );
+          return;
+        }
+        // Optional end date (#2112): both or neither. null/undefined is
+        // "no end", so a festival saved before this field is unchanged.
+        const hasEndMonth = f.endMonth != null;
+        const hasEndDay = f.endDay != null;
+        if (!hasEndMonth && !hasEndDay) return;
+        if (!hasEndMonth || !hasEndDay) {
+          add(
+            `festivals[${i}] needs both endMonth and endDay, or neither`,
+            hasEndMonth ? 'endDay' : 'endMonth',
+          );
+          return;
+        }
+        const endMonth = Number(f.endMonth);
+        if (!Number.isInteger(endMonth) || endMonth < 1 || endMonth > 12) {
+          add(`festivals[${i}].endMonth must be an integer 1-12`, 'endMonth');
+          return;
+        }
+        const endDaysInMonth = FESTIVAL_DAYS_IN_MONTH[endMonth - 1] ?? 31;
+        const endDay = Number(f.endDay);
+        if (!Number.isInteger(endDay) || endDay < 1 || endDay > endDaysInMonth) {
+          add(
+            `festivals[${i}].endDay must be an integer 1-${endDaysInMonth} for month ${endMonth}`,
+            'endDay',
+          );
+          return;
+        }
+        if (festivalRangeDays(month, day, endMonth, endDay) > SETTINGS_FESTIVAL_RANGE_DAYS_MAX) {
+          add(
+            `festivals[${i}] may run at most ${SETTINGS_FESTIVAL_RANGE_DAYS_MAX} days, start and end included`,
+            'endDay',
+          );
         }
       });
     })
     .transform((raw) =>
-      (raw as Array<Record<string, unknown>>).map((f) => ({
+      (raw as Array<Record<string, unknown>>).map((f): SettingsFestival => ({
         month: Number(f.month),
         day: Number(f.day),
         name: String(f.name ?? '').trim(),
@@ -1100,17 +1933,32 @@ export function festivalsSchema(ctx: SettingsMoodContext) {
             ? f.description.trim().slice(0, SETTINGS_FESTIVAL_DESCRIPTION_MAX)
             : '',
         windowDays: Number(f.windowDays ?? 0),
+        // Present only on a ranged festival, so a single-day one saves
+        // exactly the shape it always has.
+        ...(f.endMonth != null && f.endDay != null
+          ? { endMonth: Number(f.endMonth), endDay: Number(f.endDay) }
+          : {}),
       })),
     );
 }
 
 
+// ── theme ────────────────────────────────────────────────────────────────────
+
 /**
- * `theme` — only `active` is a settings value; the rest is derived at serve
- * time. A non-object block is a no-op, and `{theme: {}}` is a legal no-op.
- * The "does this theme id exist" check stays in update(): it is async and it
- * FALLS BACK to the built-in default rather than refusing (#917), so a restore
- * naming a retired theme still lands.
+ * `theme` — only `active` is a settings value; everything else in the block is
+ * derived at serve time.
+ *
+ * A NON-OBJECT block is a silent no-op (`patch.theme || {}`), so it is coerced
+ * rather than refused — the settingsBlockOf posture. And `active` is optional
+ * BECAUSE the branch acts only `if (t.active !== undefined)`: a patch of
+ * `{theme: {}}` has always been a legal no-op.
+ *
+ * What stays in update(): the "is this a theme id that actually exists" check.
+ * It is async (the registry reads the themes dir) and it FALLS BACK to the
+ * built-in default rather than refusing (#917 — throwing there aborted the whole
+ * restore for any install whose active theme id had since been retired), which
+ * is a repair only the server can make.
  */
 export const themePatchSchema = z.preprocess(
   (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}),
@@ -1130,10 +1978,26 @@ export const themePatchSchema = z.preprocess(
   }),
 );
 
+export const maxTrackLengthModeSchema = z.enum(['cut', 'exclude'], { error: 'maxTrackLengthMode must be cut or exclude' });
+
+// ── maxTrackSeconds ──────────────────────────────────────────────────────────
+
 /**
- * The station-wide track-length cap. 0 = unlimited. BOUNDS ONLY: the
- * crossfade-derived floor ("a non-zero cap must leave solo airtime") is a
- * function of a crossfade the same patch may be changing, so update() judges it.
+ * The station-wide track-length cap. 0 = unlimited.
+ *
+ * BOUNDS ONLY. The crossfade-derived FLOOR ("a non-zero cap must leave solo
+ * airtime") stays in update(), for the reason ShowSchemaContext's
+ * `minTrackSeconds: null` documents: the floor is a function of the crossfade,
+ * which the SAME patch may be changing, so only update() — which applies the
+ * crossfade first — can judge it.
+ *
+ * The legacy `maxTrackMinutes` alias is deliberately NOT registered beside this.
+ * One branch serves both keys through `rawMaxTrackSec`, whose precedence rule is
+ * "seconds wins whenever it is present and non-empty" — so when both ride along,
+ * an unusable minutes value is IGNORED today, and a schema on that key would
+ * refuse a body that currently saves. An empty/absent seconds value passes here
+ * for the same reason: precedence hands off to minutes, and update() is still
+ * the authoritative chokepoint for whatever it resolves.
  */
 export function maxTrackSecondsValueSchema(bounds: SettingsNumericBound) {
   return settingsIntLike(
@@ -1143,12 +2007,17 @@ export function maxTrackSecondsValueSchema(bounds: SettingsNumericBound) {
 }
 
 /**
- * The registry entry: same rule, one posture looser. `rawMaxTrackSec`'s
- * precedence is "seconds wins when present and non-empty", so an absent/empty
- * value beside a legacy `maxTrackMinutes` hands off rather than failing;
- * update() then validates the RESOLVED value with the schema above. The
- * `maxTrackMinutes` alias is deliberately not registered — an unusable minutes
- * value is ignored today, and a schema on it would refuse a body that saves.
+ * The REGISTRY entry — the same rule, one posture looser.
+ *
+ * `rawMaxTrackSec`'s precedence is "seconds wins whenever it is present and
+ * non-empty", so an absent or empty `maxTrackSeconds` beside a `maxTrackMinutes`
+ * is a legal body that hands off rather than a failure. update() validates the
+ * RESOLVED value with maxTrackSecondsValueSchema above, which is why the bound
+ * itself is written once.
+ *
+ * The legacy `maxTrackMinutes` alias is deliberately NOT registered: when both
+ * ride along, an unusable minutes value is IGNORED today, and a schema on that
+ * key would refuse a body that currently saves.
  */
 export function maxTrackSecondsSchema(bounds: SettingsNumericBound) {
   const value = maxTrackSecondsValueSchema(bounds);
@@ -1161,10 +2030,16 @@ export function maxTrackSecondsSchema(bounds: SettingsNumericBound) {
   });
 }
 
+// ── the DJ prompt selection ──────────────────────────────────────────────────
+
 /**
- * `activeDjPromptId` — '' selects the built-in default, otherwise a djPrompts
- * id. Coercion only: whether the id resolves is answered after `djPrompts` has
- * been applied, so it stays in update().
+ * `activeDjPromptId` — '' selects the built-in default, otherwise the id of a
+ * djPrompts entry.
+ *
+ * Coercion ONLY: `String(x ?? '').trim()` is the whole of what the branch does
+ * to this value. Whether the id resolves is a cross-key question answered after
+ * `djPrompts` has been applied, and it stays in update() — the same patch may be
+ * replacing the library the id has to name.
  */
 export const activeDjPromptIdSchema = z
   .unknown()
@@ -1172,9 +2047,12 @@ export const activeDjPromptIdSchema = z
   .transform((raw) => String(raw ?? '').trim());
 
 /**
- * `djPrompt` — the legacy single-field prompt (onboarding, older clients). The
- * MAPPING onto the library stays in update(): '' selects the default, custom
- * text reuses an identical entry or appends a new one, and can hit the cap.
+ * `djPrompt` — the legacy single-field prompt (onboarding, older clients).
+ *
+ * Its two rules are pure and convert; what stays in update() is the MAPPING onto
+ * the library — '' selects the default, and custom text reuses the entry with
+ * identical text or appends a new "Custom prompt" — which reads and writes
+ * `next.djPrompts` and can hit the library cap.
  */
 export function djPromptTextSchema(bounds: { min: number; max: number }) {
   return z
@@ -1196,4 +2074,60 @@ export function djPromptTextSchema(bounds: { min: number; max: number }) {
       }
       return v;
     });
+}
+
+// ── Gemini Extended Voice Library default filter ──────────────────────────────
+// A BCP-47 language tag, used ONLY to decide which page of the voice catalogue
+// the admin browser opens on. It is not a constraint on a persona's voice and it
+// never reaches the engine — Gemini takes its accent from the voice itself.
+//
+// Deliberately NOT an enum of the languages Google currently serves. That
+// vocabulary changes under us, and a list here would silently exclude a voice
+// the operator can see in AI Studio (the failure being fixed). The shape is
+// checked instead; the real values are discovered at browse time.
+export const GEMINI_LIBRARY_LANGUAGE_MAX = 35;
+
+// language[-Script][-REGION][-variant…]: a 2-3 letter (or 5-8 letter) primary
+// subtag, then optional 4-letter script, 2-letter/3-digit region, and any number
+// of 1-8 alphanumeric subtags. Structural only — it proves the string is a tag,
+// never that Google serves it.
+const BCP47 = /^[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?(-[a-z0-9]{1,8})*$/i;
+
+/** Canonicalise a BCP-47 tag so `en-au`, `EN-AU` and `en-AU` cannot become three
+ *  dropdown entries: primary subtag lowercase, script Titlecase, region
+ *  UPPERCASE. Google's filter is a case-insensitive exact match, so this is
+ *  safe, and an unrecognisable tag is returned trimmed rather than dropped. */
+export function normalizeGeminiLibraryLanguage(raw: unknown): string {
+  const v = String(raw ?? '').trim();
+  if (!v) return '';
+  // Index-safe rather than `parts[0]` / `p[0]`: this file is COPIED into the web
+  // bundle, which compiles it with `noUncheckedIndexedAccess`, and a mirror that
+  // does not typecheck is a mirror nobody can regenerate.
+  const out: string[] = [];
+  const parts = v.split('-');
+  for (let i = 0; i < parts.length; i += 1) {
+    const p = parts[i] ?? '';
+    // Empty segments are KEPT, not skipped. Skipping them turned the malformed
+    // `en-AU-` into the valid `en-AU`, so a typo was silently repaired into a
+    // setting the operator never typed — the exact silent-repair behaviour the
+    // patch-path rules forbid. Preserved, the trailing hyphen fails BCP47 below
+    // and the save is refused, which is the answer the operator needs.
+    if (i > 0 && /^[a-z]{4}$/i.test(p)) {
+      out.push(p.charAt(0).toUpperCase() + p.slice(1).toLowerCase());
+    } else if (i > 0 && /^([a-z]{2}|[0-9]{3})$/i.test(p)) {
+      out.push(p.toUpperCase());
+    } else {
+      out.push(p.toLowerCase());
+    }
+  }
+  return out.join('-');
+}
+
+/** Whether a value is a usable `libraryLanguage`. Empty is valid and means
+ *  "every language". Shared by the strict save path and the lenient load path
+ *  so a hand-edited settings.json cannot wedge boot — and mirrored, so the
+ *  admin form pre-flights with the same rule the route enforces. */
+export function isGeminiLibraryLanguage(raw: unknown): boolean {
+  const v = normalizeGeminiLibraryLanguage(raw);
+  return v === '' || (v.length <= GEMINI_LIBRARY_LANGUAGE_MAX && BCP47.test(v));
 }

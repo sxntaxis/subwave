@@ -1,7 +1,6 @@
 'use client';
 
-// Search across every setting, on the vendored cmdk primitives. The chord is
-// `/`, not ⌘K: AdminShell owns ⌘K for the admin-wide panel jump list.
+// Use / for settings search; AdminShell owns the Cmd+K shortcut.
 
 import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
@@ -11,7 +10,7 @@ import {
 import { Kbd } from '../../ui/kbd';
 import { Pill } from '../ui';
 import {
-  SETTINGS_INDEX, sectionById, isAdvancedCard, type SectionId,
+  SETTINGS_INDEX, sectionById, isAdvancedCard, type SectionId, type SectionSpec,
 } from './registry';
 import { cardAnchor } from '../ui';
 
@@ -24,6 +23,7 @@ export interface SettingsJump {
 }
 
 interface SettingsSearchProps {
+  sections: readonly SectionSpec[];
   onJump: (jump: SettingsJump) => void;
 }
 
@@ -52,7 +52,7 @@ function isOverlayOpen(): boolean {
   ].join(','));
 }
 
-export function SettingsSearch({ onJump }: SettingsSearchProps) {
+export function SettingsSearch({ onJump, sections }: SettingsSearchProps) {
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -83,7 +83,7 @@ export function SettingsSearch({ onJump }: SettingsSearchProps) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="flex w-full cursor-pointer items-stretch border border-ink bg-[var(--field)] text-left font-[inherit] transition-colors hover:bg-[var(--ink-soft)]"
+        className="flex w-full cursor-pointer items-stretch border border-input bg-field text-left font-[inherit] transition-colors hover:bg-[var(--ink-soft)]"
       >
         <span className="inline-flex items-center border-r border-[var(--separator-strong)] px-2.5 text-muted">
           <Search className="size-3.5" strokeWidth={2} aria-hidden />
@@ -98,15 +98,11 @@ export function SettingsSearch({ onJump }: SettingsSearchProps) {
 
       <CommandDialog open={open} onOpenChange={setOpen} label="Search settings">
         <CommandInput placeholder="Search every setting…" />
-        {/* Deliberately FLAT — no CommandGroup per section. cmdk sorts within a
-            group and leaves group order as authored, so grouping buried the
-            best match: typing "bitrate" put Station's "Seconds between
-            requests" above every actual bitrate field, purely because Station
-            is the first section. Flat lets one ranking cover all 100 rows, and
-            each row carries its own section in the trail line anyway. */}
+        {/* cmdk ranks within groups, so use a flat list to rank all settings together. */}
         <CommandList>
           <CommandEmpty>No matching settings.</CommandEmpty>
           {SETTINGS_INDEX.map((entry, index) => {
+            if (!sections.some(s => s.id === entry.section)) return null;
             const section = sectionById(entry.section);
             const anchor = cardAnchor(entry.card);
             return (

@@ -30,6 +30,9 @@ export interface Finding {
   detail?: string;
   hint?: string;
   fix?: FixAction;
+  /** True when the operator explicitly dismissed this warning (#2406). Only
+   *  set on `warn` findings; excluded from active warning counts and badges. */
+  dismissed?: boolean;
 }
 
 export interface DoctorSection {
@@ -68,6 +71,9 @@ export interface DoctorReview {
 export interface StationSettings {
   llm?: {
     pickerAgent?: boolean;
+    trackSelection?: 'agentic' | 'shortlist';
+    requestMatching?: 'agentic' | 'direct';
+    segmentRuntime?: 'agentic' | 'direct';
     reasoning?: boolean;
     agentTimeoutMs?: number;
     provider?: string;
@@ -79,10 +85,16 @@ export interface StationSettings {
     pauseWhenEmpty?: boolean;
     noRepeatWindow?: number;
   };
-  tts?: { defaultEngine?: string; byKind?: Record<string, string | undefined> };
+  tts?: { defaultEngine?: string; byKind?: Record<string, string | undefined>; cloud?: { provider?: string } };
+  // Only what the co-host rescue-voice check reads (#2029).
+  personas?: Array<{ id?: string; name?: string; tts?: unknown; fallbackVoice?: unknown }>;
+  shows?: Array<{ name?: string; personaId?: string; guestPersonaIds?: string[] }>;
   search?: { provider?: string };
   audio?: { embeddings?: boolean; vocalActivity?: boolean; stemCache?: boolean; stemCacheGb?: number };
-  transitions?: { pairDrain?: boolean; stemBlends?: boolean };
+  transitions?: {
+    pairDrain?: boolean; stemBlends?: boolean; stemsEnabled?: boolean; stemsStyle?: string;
+    newStyleStemBlends?: boolean; newStyleStemBeats?: boolean;
+  };
   stream?: { opusEnabled?: boolean; flacEnabled?: boolean; aacEnabled?: boolean };
   archive?: { enabled?: boolean };
   crossfadeDuration?: number;

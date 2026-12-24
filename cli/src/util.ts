@@ -1,9 +1,8 @@
 // Misc helpers. Kept dependency-free so any module can pull these in.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import { requireSubwaveHome } from './home.ts';
 
 // Resolved lazily so `subwave init` (no home yet) and `subwave --version` can
@@ -16,19 +15,32 @@ export function getSubwaveHome(): string {
 
 // Call these rather than caching at module load; that would force home
 // resolution at import time and break `subwave init`.
-export function getScriptsDir(): string { return resolve(getSubwaveHome(), 'scripts'); }
 export function getRootEnv(): string { return resolve(getSubwaveHome(), '.env'); }
 export function getRootEnvExample(): string { return resolve(getSubwaveHome(), '.env.example'); }
 export function getStateDir(): string { return resolve(getSubwaveHome(), 'state'); }
-export function getSetupConfigPath(): string { return resolve(getStateDir(), 'setup-config.json'); }
-export function getSecretsEnvPath(): string { return resolve(getStateDir(), 'secrets.env'); }
+function getSetupConfigPath(): string { return resolve(getStateDir(), 'setup-config.json'); }
 export function getLegacyControllerEnv(): string { return resolve(getSubwaveHome(), 'controller', '.env'); }
-export function getLegacyDockerEnv(): string { return resolve(getSubwaveHome(), 'docker', '.env'); }
 
-export function expandHome(p: string): string {
-  if (p.startsWith('~/')) return resolve(homedir(), p.slice(2));
-  if (p === '~') return homedir();
-  return p;
+// An install is a home with a .env; the legacy controller/.env counts too.
+// False when no home resolves.
+export function haveEnvFile(): boolean {
+  try { return existsSync(getRootEnv()) || existsSync(getLegacyControllerEnv()); }
+  catch { return false; }
+}
+
+// Reads `--name value` or `--name=value` and takes both out of `args`, so what
+// is left are the positionals and bare switches.
+export function takeFlag(args: string[], name: string): string | undefined {
+  const i = args.findIndex((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+  if (i < 0) return undefined;
+  const a = args[i] as string;
+  if (a.includes('=')) {
+    args.splice(i, 1);
+    return a.slice(a.indexOf('=') + 1);
+  }
+  const v = args[i + 1];
+  args.splice(i, v === undefined ? 1 : 2);
+  return v;
 }
 
 export function have(bin: string): boolean {
@@ -36,37 +48,200 @@ export function have(bin: string): boolean {
   return spawnSync('which', [bin], { stdio: 'ignore' }).status === 0;
 }
 
-// Best-effort — false if the platform opener can't be spawned.
-export function openUrl(url: string): boolean {
+// Runs a command on this terminal and resolves with its exit code. A command
+// that can't be started emits 'error', never 'exit', and an unhandled 'error'
+// ends the process in a stack trace, so it is said in one line and reported as
+// 127, the shell's own "not found".
+export function runInherited(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<number> {
+  return new Promise((resolveP) => {
+    const failed = (e: NodeJS.ErrnoException) => {
+      const why = e.code !== 'ENOENT' ? e.message
+        : opts.cwd && !existsSync(opts.cwd) ? `${opts.cwd} does not exist`
+        : 'not found on PATH';
+      process.stderr.write(`could not run ${cmd}: ${why}\n`);
+      resolveP(127);
+    };
+    try {
+      const child = spawn(cmd, args, { ...opts, stdio: 'inherit' });
+      child.on('error', failed);
+      child.on('exit', (code) => resolveP(code ?? 1));
+    } catch (e) {
+      failed(e as NodeJS.ErrnoException);
+    }
+  });
+}
+
+// Best-effort — false if the platform opener can't be spawned, which only the
+// child's events can say (a server has no xdg-open).
+export function openUrl(url: string): Promise<boolean> {
   const [cmd, args]: [string, string[]] =
     process.platform === 'darwin' ? ['open', [url]]
     : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]]
     : ['xdg-open', [url]];
-  try {
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
+  return new Promise((resolveP) => {
+    try {
+      const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+      child.on('error', () => resolveP(false));
+      child.on('spawn', () => {
+        child.unref();
+        resolveP(true);
+      });
+    } catch {
+      resolveP(false);
+    }
+  });
 }
 
+// Every key of a .env file, as compose resolves it (see envAssignments), so a
+// login with an inline comment, an `export` or CRLF line ends is the login the
+// controller was given.
 export function parseEnvFile(path: string): Record<string, string> {
   if (!existsSync(path)) return {};
-  const out: Record<string, string> = {};
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    const m = line.match(/^([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/);
+  return Object.fromEntries(envAssignments(readFileSync(path, 'utf8')).map((a) => [a.key, a.value]));
+}
+
+// One assignment in a .env file, read the way docker compose reads it (checked
+// against `docker compose config`): an `export ` prefix and CRLF line ends are
+// allowed, and the last assignment of a key wins.
+// - A quoted value ends at its closing quote, which may sit on a later line, so
+//   the lines between belong to the value and are never assignments of their
+//   own. Anything after the closing quote (`"8080"#x`, `"8080" # x`) goes.
+// - In either quote a backslash escapes the next character when finding the
+//   closing quote, so `'abc\'` does not close there and runs on to the next `'`,
+//   on a later line if need be (compose v5). Inside single quotes nothing is
+//   expanded, except that `\'` reads as `'`; every other backslash stays as
+//   written. Inside double quotes `\\`, `\"`, `\$`, `\n`, `\r` and `\t` are
+//   escapes; any other backslash stays as written.
+// - An unquoted value is cut at its first ` #` (a space, not a tab) and trimmed.
+// - Outside single quotes, `$$` is a literal `$`, and `$VAR`, `${VAR}`,
+//   `${VAR:-x}`, `${VAR-x}`, `${VAR:+x}`, `${VAR+x}` expand from the shell
+//   environment first, then from the assignments above it in the file.
+//   (`${VAR:?}` and nested `${A:-${B}}` are not handled; compose refuses an
+//   unset `:?` anyway.)
+// `line` is the index of the assignment's first line and `lines` how many lines
+// it spans; `raw` is its text after `=`, before any of the above.
+interface EnvAssignment {
+  key: string;
+  value: string;
+  raw: string;
+  line: number;
+  lines: number;
+}
+
+const ENV_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
+
+export function envAssignments(
+  text: string,
+  shell: (name: string) => string | undefined = (n) => process.env[n],
+): EnvAssignment[] {
+  const crlf = text.split('\n');
+  const lines = crlf.map((l) => l.replace(/\r$/, ''));
+  const out: EnvAssignment[] = [];
+  const seen = new Map<string, string>();
+  const lookup = (name: string) => shell(name) ?? seen.get(name);
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = (lines[i] as string).match(ENV_LINE);
     if (!m) continue;
-    let v = m[2] ?? '';
-    if (
-      (v.startsWith('"') && v.endsWith('"')) ||
-      (v.startsWith("'") && v.endsWith("'"))
-    ) {
-      v = v.slice(1, -1);
+    const key = m[1] as string;
+    let raw = m[2] ?? '';
+    const start = i;
+    const q = raw.trimStart()[0];
+    let value: string;
+    if (q === '"' || q === "'") {
+      // Pull in following lines until the quote closes. Each added line is
+      // scanned once, from where the last scan stopped, so an unterminated quote
+      // at the top of a long file costs one pass, not one pass per line.
+      const parts = [raw.trimStart()];
+      const scan = { escaped: false };
+      let at = closeIn(parts[0] as string, q, 1, scan);
+      let offset = 0;
+      while (at === -1 && i + 1 < lines.length) {
+        offset += (parts[parts.length - 1] as string).length;
+        // A CR inside a quoted value is part of it, as compose keeps it.
+        const more = `${(crlf[i] as string).endsWith('\r') ? '\r' : ''}\n${lines[i + 1] as string}`;
+        parts.push(more);
+        i++;
+        at = closeIn(more, q, 0, scan);
+      }
+      const body = parts.join('');
+      raw += parts.slice(1).join('');
+      const close = at === -1 ? -1 : offset + at;
+      if (close === -1) {
+        // Unterminated: compose refuses the file. Keep the text as written.
+        value = body.trimEnd();
+      } else {
+        const inner = body.slice(1, close);
+        value = q === "'" ? inner.replaceAll("\\'", "'") : expand(inner, lookup, true);
+      }
+    } else {
+      const v = raw.trim();
+      const cut = v.indexOf(' #');
+      value = expand((cut === -1 ? v : v.slice(0, cut)).trimEnd(), lookup, false);
     }
-    out[m[1] as string] = v;
+    seen.set(key, value);
+    out.push({ key, value, raw, line: start, lines: i - start + 1 });
   }
   return out;
+}
+
+// Index in `chunk`, from `from`, of the quote that closes a quoted value, or -1.
+// In either quote a backslash escapes the next character, as compose scans it,
+// which may be the first of the next chunk, so `scan.escaped` carries it over.
+function closeIn(chunk: string, q: string, from: number, scan: { escaped: boolean }): number {
+  for (let i = from; i < chunk.length; i++) {
+    if (scan.escaped) { scan.escaped = false; continue; }
+    if (chunk[i] === '\\') { scan.escaped = true; continue; }
+    if (chunk[i] === q) return i;
+  }
+  return -1;
+}
+
+const ESCAPES: Record<string, string> = { '\\': '\\', '"': '"', $: '$', n: '\n', r: '\r', t: '\t' };
+
+function expand(v: string, lookup: (name: string) => string | undefined, dq: boolean): string {
+  let out = '';
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i] as string;
+    if (dq && c === '\\' && i + 1 < v.length) {
+      const e = ESCAPES[v[i + 1] as string];
+      if (e !== undefined) { out += e; i++; continue; }
+      out += c;
+      continue;
+    }
+    if (c !== '$') { out += c; continue; }
+    const next = v[i + 1];
+    if (next === '$') { out += '$'; i++; continue; }
+    if (next === '{') {
+      const end = v.indexOf('}', i + 2);
+      if (end === -1) { out += c; continue; }
+      const m = v.slice(i + 2, end).match(/^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])(.*))?$/s);
+      if (!m) { out += v.slice(i, end + 1); i = end; continue; }
+      const val = lookup(m[1] as string);
+      const op = m[2];
+      const arg = m[3] ?? '';
+      if (op === ':-') out += val ? val : arg;
+      else if (op === '-') out += val ?? arg;
+      else if (op === ':+') out += val ? arg : '';
+      else if (op === '+') out += val !== undefined ? arg : '';
+      else out += val ?? '';
+      i = end;
+      continue;
+    }
+    const name = v.slice(i + 1).match(/^[A-Za-z_][A-Za-z0-9_]*/);
+    if (name) { out += lookup(name[0]) ?? ''; i += name[0].length; continue; }
+    out += c;
+  }
+  return out;
+}
+
+// One key from a .env file. undefined when the file or key is missing.
+export function readEnvValue(path: string, key: string): string | undefined {
+  return parseEnvFile(path)[key];
 }
 
 // Quote a .env value so docker compose reads it literally. Compose interpolates
@@ -118,12 +293,22 @@ export function writeEnvFile(
   writeFileSync(path, content);
 }
 
-// Wizard overlay helpers. Mirror controller/src/setup/{config,secrets}.ts so the
-// CLI and web wizards write the same files in the same shape.
+// Deletes every assignment of `keys` from a .env file. Multi-line values are
+// not a concern here: the keys this is for hold single-line tokens and URLs.
+export function removeEnvKeys(path: string, keys: string[]): void {
+  if (!existsSync(path)) return;
+  const drop = new Set(keys);
+  const lines = readFileSync(path, 'utf8').split('\n').filter((line) => {
+    const m = line.match(/^(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=/);
+    return !(m && drop.has(m[1] as string));
+  });
+  writeFileSync(path, lines.join('\n').replace(/\n+$/, '') + '\n');
+}
 
-export interface SetupConfig {
+// Read the wizard overlay to pre-fill setup prompts. The controller owns writes.
+
+interface SetupConfig {
   navidrome?: { url?: string; user?: string; pass?: string };
-  setupCompletedAt?: string;
 }
 
 export function readSetupConfig(): SetupConfig {
@@ -134,112 +319,6 @@ export function readSetupConfig(): SetupConfig {
   } catch {
     return {};
   }
-}
-
-export function writeSetupConfig(patch: Partial<SetupConfig>): SetupConfig {
-  const current = readSetupConfig();
-  const next: SetupConfig = {
-    ...current,
-    ...patch,
-    navidrome: { ...(current.navidrome || {}), ...(patch.navidrome || {}) },
-  };
-  const p = getSetupConfigPath();
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileWithRecover(p, JSON.stringify(next, null, 2));
-  return next;
-}
-
-// A state file a container touched first is uid 0 mode 0644: host-readable but
-// not writable. Chown the tree back via a one-shot container, then retry once.
-function writeFileWithRecover(path: string, contents: string): void {
-  try {
-    writeFileSync(path, contents);
-    return;
-  } catch (e: unknown) {
-    const err = e as NodeJS.ErrnoException;
-    if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
-    if (!chownStateDirToCurrentUser()) {
-      throw new Error(
-        `${path} is owned by another user (likely root from a Docker container) and Docker isn't available to fix it. ` +
-        `Fix manually: docker run --rm -v "$PWD/state:/state" alpine chown -R $(id -u):$(id -g) /state`,
-      );
-    }
-    // Still failing means the chown wasn't the problem (read-only mount, say).
-    writeFileSync(path, contents);
-  }
-}
-
-// Idempotent — chown -R over already-owned files is a no-op.
-function chownStateDirToCurrentUser(): boolean {
-  if (!have('docker')) return false;
-  const uid = process.getuid?.();
-  const gid = process.getgid?.();
-  if (uid === undefined || gid === undefined) return false; // non-POSIX
-  const r = spawnSync(
-    'docker',
-    ['run', '--rm', '-v', `${getStateDir()}:/state`, 'alpine', 'chown', '-R', `${uid}:${gid}`, '/state'],
-    { stdio: 'pipe' },
-  );
-  return r.status === 0;
-}
-
-// Mirrors SECRET_ENV_KEYS in controller/src/setup/secrets.ts. Anything not on
-// this list is silently ignored.
-export const WIZARD_SECRET_KEYS = [
-  'ANTHROPIC_API_KEY',
-  'OPENAI_API_KEY',
-  'GOOGLE_GENERATIVE_AI_API_KEY',
-  'OPENROUTER_API_KEY',
-  'REQUESTY_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'AI_GATEWAY_API_KEY',
-  'ELEVENLABS_API_KEY',
-  'FISH_API_KEY',
-  'SEARCH_API_KEY',
-  'EMBEDDING_API_KEY',
-] as const;
-
-// Merges into state/secrets.env (0600), preserving hand-added keys. Same shape
-// the controller's saveSecrets() writes, so the next boot picks them up.
-export function writeSecretsEnv(patch: Record<string, string>): void {
-  const p = getSecretsEnvPath();
-  const current: Record<string, string> = {};
-  if (existsSync(p)) {
-    for (const rawLine of readFileSync(p, 'utf8').split('\n')) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eq = line.indexOf('=');
-      if (eq < 0) continue;
-      const key = line.slice(0, eq).trim();
-      if ((WIZARD_SECRET_KEYS as readonly string[]).includes(key)) {
-        current[key] = line.slice(eq + 1);
-      }
-    }
-  }
-  for (const [key, value] of Object.entries(patch)) {
-    if (!(WIZARD_SECRET_KEYS as readonly string[]).includes(key)) continue;
-    current[key] = value;
-  }
-  const body = [
-    '# SUB/WAVE secrets — written by the install wizard.',
-    '# Sourced by the controller on boot. Mode 0600 enforced below.',
-    '',
-    ...Object.entries(current).map(([k, v]) => `${k}=${envEscape(v)}`),
-    '',
-  ].join('\n');
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileWithRecover(p, body);
-  try {
-    chmodSync(p, 0o600);
-  } catch {
-    // Non-POSIX filesystem (a Windows host) — non-fatal.
-  }
-}
-
-export function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 }
 
 export function formatRelative(date: Date | number | string): string {

@@ -1,8 +1,5 @@
 'use client';
 
-// The Rundown — /admin/shows/schedule. Renders the controller's 7×24 `schedule`
-// grid from GET /settings; every edit is local until PUT /schedule saves the week.
-// Takeovers (#930) are read-only here; they outrank the grid in resolveActiveShow.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
@@ -26,9 +23,9 @@ import SaveBar from './SaveBar';
 import EditorBand, { LineEditor } from './EditorBand';
 import type { EditorLine, Suggestion } from './EditorBand';
 import { ColorChip, Mu } from './bits';
-import type { Block, Schedule, ScheduleShow } from './lib';
+import type { Block, DragPlan, Schedule, ScheduleShow } from './lib';
 import {
-  DAYS, SHOW_COLORS, blockAhead, blockAt, bookedHours, cloneWeek, dayBlocks,
+  DAYS, SHOW_COLORS, applyRunDrag, blockAhead, blockAt, bookedHours, cloneWeek, dayBlocks,
   dayName, diffCells, diffRanges, emptyWeek, fillDayToggle, fillHourToggle,
   hhmm, resizeBlock, setRange, showHours, weekOrders,
 } from './lib';
@@ -288,6 +285,22 @@ export default function SchedulePanel() {
     );
   };
 
+  const dragRun = (b: Block, plan: DragPlan) => {
+    if (!schedule || !b.showId) return null;
+    const r = applyRunDrag(schedule, b, plan);
+    if (r.week === schedule) return null;
+    setSchedule(r.week);
+    setLine({ day: b.day, start: r.start, end: r.end });
+    setLineDays([b.day]);
+    setLineShowId(b.showId);
+    notify.ok(
+      `“${showById(b.showId)?.name ?? 'show'}” now ${dayName(b.day)} ${hhmm(r.start)} – ${hhmm(r.end)}`
+      + (r.shifted ? ` (${r.shifted} other show${r.shifted === 1 ? '' : 's'} shifted)` : '')
+      + ' — unsaved until you save the week.',
+    );
+    return r;
+  };
+
   // The removed line lands in the order desk preselected, so a mis-click is one undo away.
   const removeRun = (b: Block) => {
     if (!schedule || !b.showId) return;
@@ -503,8 +516,6 @@ export default function SchedulePanel() {
             <span className="font-mono text-[11.5px] font-bold tracking-[0.06em] text-ink">{clockLabel}</span>
             <Mu className="text-[9px]">{zoneLabel}</Mu>
           </div>
-          {/* Phones get the status and Save from the sticky `SaveBar` alone —
-              repeating them here costs a row of a 24-hour screen. */}
           <div className="ml-auto flex flex-none flex-wrap items-center gap-3 sm:flex-nowrap">
             <span className="hidden flex-none items-center gap-2 sm:flex">
               {dirty > 0 && <span aria-hidden="true" className="size-1.5 bg-[var(--accent)]" />}
@@ -535,8 +546,6 @@ export default function SchedulePanel() {
             </Button>
           </div>
         </div>
-        {/* Headline is sr-only: every row of chrome above the 24-hour board costs
-            a row of the week, and the eyebrow already names the page. */}
         <h1 className="sr-only">The Rundown — programme the week, one hour at a time</h1>
         <Mu className="mt-1.5 block text-[9px] tracking-[0.1em]">
           Empty hours run autonomously · every change goes live on save
@@ -623,12 +632,14 @@ export default function SchedulePanel() {
           folded={folded}
           onToggleFold={d => setFolded(f => ({ ...f, [d]: !f[d] }))}
           todayKey={nowDay}
+          nowMinute={nowHour * 60 + stationMinute}
           colorOf={colorOf}
           hoursOf={hoursOf}
           onPick={pick}
           onRemove={removeRun}
           onResize={resizeRun}
           onDropShow={dropShow}
+          onDragRun={dragRun}
           armedShowId={armedId}
           onArmShow={armShow}
           onFillDay={fillDay}

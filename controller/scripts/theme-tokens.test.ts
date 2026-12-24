@@ -4,9 +4,11 @@
 //
 // Pins the invariants that keep the registry safe and the mirror honest: every
 // token has a known type, colour values reject CSS-breakout payloads, the font
-// token only accepts curated ids, grain stays in [0,1], and the swatch keys are
-// a subset of the token keys.
+// token only accepts curated ids, grain stays in [0,1], the texture/finish
+// tokens only accept their closed sets, and the swatch keys are a subset of the
+// token keys.
 
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   THEME_TOKENS,
@@ -14,27 +16,19 @@ import {
   SWATCH_KEYS,
   DISPLAY_FONT_IDS,
   MONO_FONT_IDS,
+  TEXTURE_IDS,
+  FINISH_IDS,
   tokenType,
   isValidTokenValue,
 } from '../src/theme-tokens.js';
-
-let failures = 0;
-function test(name: string, fn: () => void) {
-  try {
-    fn();
-    console.log(`  ✓ ${name}`);
-  } catch (err) {
-    failures++;
-    console.error(`  ✗ ${name}`);
-    console.error(`    ${(err as Error).message}`);
-  }
-}
+import { THEME_COLOR_KEYS } from '../src/llm/internal/prompts/generate.js';
 
 test('every descriptor has a valid type + non-empty label/key', () => {
   for (const t of THEME_TOKENS) {
     assert.ok(t.key.startsWith('--'), `key ${t.key} must start with --`);
     assert.ok(t.label.length > 0, `${t.key} needs a label`);
-    assert.ok(['color', 'font', 'grain'].includes(t.type), `${t.key} bad type`);
+    assert.ok(['color', 'font', 'grain', 'keyword'].includes(t.type), `${t.key} bad type`);
+    if (t.type === 'keyword') assert.ok(t.keywordSet, `${t.key} keyword token needs a keywordSet`);
   }
 });
 
@@ -57,6 +51,8 @@ test('tokenType resolves known keys and rejects unknown', () => {
   assert.equal(tokenType('--bg'), 'color');
   assert.equal(tokenType('--display-font'), 'font');
   assert.equal(tokenType('--grain'), 'grain');
+  assert.equal(tokenType('--texture'), 'keyword');
+  assert.equal(tokenType('--finish'), 'keyword');
   assert.equal(tokenType('--nope'), undefined);
 });
 
@@ -92,12 +88,29 @@ test('grain token accepts [0,1] numbers only', () => {
   for (const v of ['-0.1', '1.1', 'abc', '']) assert.ok(!isValidTokenValue('--grain', v), `grain ${v} rejected`);
 });
 
+test('texture + finish tokens accept only their own closed sets', () => {
+  for (const id of TEXTURE_IDS) assert.ok(isValidTokenValue('--texture', id), `texture ${id}`);
+  for (const id of FINISH_IDS) assert.ok(isValidTokenValue('--finish', id), `finish ${id}`);
+  assert.ok(!isValidTokenValue('--texture', 'bloom'), 'finish id rejected for texture token');
+  assert.ok(!isValidTokenValue('--finish', 'scanline'), 'texture id rejected for finish token');
+  // The web layer copies the value into a data attribute, so nothing outside
+  // the set may pass — not even a near miss.
+  for (const v of ['', 'none', 'Scanline', 'scanline ', 'url(#x)']) {
+    assert.ok(!isValidTokenValue('--texture', v), `texture ${JSON.stringify(v)} rejected`);
+    assert.ok(!isValidTokenValue('--finish', v), `finish ${JSON.stringify(v)} rejected`);
+  }
+});
+
+test('the admin input tokens are optional colours the AI generator is not asked for', () => {
+  assert.deepEqual(THEME_TOKENS.filter((t) => t.optional).map((t) => t.key), ['--field-admin', '--input-admin']);
+  for (const key of ['--field-admin', '--input-admin']) {
+    assert.ok(isValidTokenValue(key, 'rgba(31, 29, 33, 0.6)'));
+    assert.ok(!isValidTokenValue(key, 'red; background:url(x)'));
+    assert.ok(!THEME_COLOR_KEYS.includes(key), `${key} must stay out of the generator prompt`);
+  }
+  assert.ok(THEME_COLOR_KEYS.includes('--field'));
+});
+
 test('unknown keys never validate', () => {
   assert.ok(!isValidTokenValue('--danger', 'anything'));
 });
-
-if (failures > 0) {
-  console.error(`\n${failures} theme-token test(s) failed`);
-  process.exit(1);
-}
-console.log('\nall theme-token tests passed');

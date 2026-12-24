@@ -1,4 +1,4 @@
-// Three SHOW-source invariants in the pool picker's candidate builder
+// Source-wiring invariants in the pool picker's candidate builder
 // (music/picker.ts buildCandidates) and the coast's twin (scheduler.ts):
 //
 //   1. show-genre / show-playlist never-starve on recency; every other source
@@ -12,26 +12,21 @@
 // Navidrome, and nothing observable distinguishes "the show source contributed
 // zero" from "the show has no matching tracks".
 
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-let failures = 0;
-function test(name: string, fn: () => void) {
-  try {
-    fn();
-    console.log(`  ✓ ${name}`);
-  } catch (err) {
-    failures++;
-    console.error(`  ✗ ${name}\n    ${(err as Error).message}`);
-  }
-}
-
 const here = dirname(fileURLToPath(import.meta.url));
 const picker = readFileSync(resolve(here, '../src/music/picker.ts'), 'utf8');
 const scheduler = readFileSync(resolve(here, '../src/broadcast/scheduler.ts'), 'utf8');
 const scope = readFileSync(resolve(here, '../src/llm/internal/tools/picker/scope.ts'), 'utf8');
+
+const currentTrackInitializer = picker.match(/^\s*const currentTrack = (.*);$/m)?.[1];
+assert.ok(currentTrackInitializer, 'no currentTrack initializer found in picker.ts');
+const resolveCurrentTrack = new Function('queue', 'preview', `return (${currentTrackInitializer});`) as
+  (queue: Record<string, unknown>, preview?: { startNow?: boolean }) => unknown;
 
 // The single line that adds a named source to the pool.
 const addLine = (src: string, label: string): string => {
@@ -39,8 +34,6 @@ const addLine = (src: string, label: string): string => {
   assert.ok(m, `no add/take call found for the "${label}" source`);
   return m![0];
 };
-
-console.log('dedicated show sources never-starve:');
 
 for (const label of ['show-genre', 'show-playlist']) {
   test(`picker.ts: "${label}" samples via sampleShowSource, not sampleFresh`, () => {
@@ -71,8 +64,6 @@ test('the DISCOVERY sources keep fresh-only sampling', () => {
   }
 });
 
-console.log('\nexploration slot is skipped for a strict-playlist show:');
-
 test('picker.ts gates the explore slot on !strictPlaylist', () => {
   const at = picker.indexOf(`add('explore'`);
   assert.ok(at > 0, 'no explore source found in picker.ts');
@@ -98,8 +89,6 @@ test('scheduler.ts still gates its twin the same way', () => {
   );
 });
 
-console.log('\nthe artist cap is lifted for a strict-playlist show, in every pick path:');
-
 test('picker.ts uncaps MAX_PER_ARTIST for a strict playlist, after the inPl narrowing', () => {
   const m = picker.match(/^\s*const MAX_PER_ARTIST = .*$/m);
   assert.ok(m, 'no MAX_PER_ARTIST declaration found in picker.ts');
@@ -109,7 +98,7 @@ test('picker.ts uncaps MAX_PER_ARTIST for a strict playlist, after the inPl narr
   );
   // Order is load-bearing: uncapping above the `inPl` narrowing would uncap
   // the raw discovery pool.
-  const narrowAt = picker.indexOf('const inPl = pool.filter(');
+  const narrowAt = picker.indexOf('const inPl = selectionPool.filter(');
   assert.ok(narrowAt > 0, 'no strict-playlist narrowing found in picker.ts');
   assert.ok(
     narrowAt < picker.indexOf(m![0]),
@@ -148,7 +137,7 @@ test('scheduler.ts keeps the cap on every discovery source', () => {
 test('scope.ts uncaps the agent tools under a playlistLock', () => {
   // The agent path is the DEFAULT picker; collect() applies playlistLock as a
   // hard intersection above this filter.
-  const m = scope.match(/^\s*maxPerArtist: opts\.maxPerArtist.*$/m);
+  const m = scope.match(/^\s*maxPerArtist:.*opts\.maxPerArtist.*$/m);
   assert.ok(m, 'no maxPerArtist default found in scope.ts collect()');
   assert.ok(
     /playlistLock\s*\?\s*Infinity/.test(m![0]),
@@ -162,8 +151,55 @@ test('scope.ts uncaps the agent tools under a playlistLock', () => {
   );
 });
 
-if (failures) {
-  console.error(`\n${failures} test(s) failed`);
-  process.exit(1);
+const A = { id: 'a', title: 'On air', artist: 'Artist A' };
+const B = { id: 'b', title: 'Queued one', artist: 'Artist B' };
+const C = { id: 'c', title: 'Queued tail', artist: 'Artist C' };
+const IDLESS = { title: 'Queued without id', artist: 'Artist D' };
+
+for (const [name, queue, expected] of [
+  ['one queued track beats the on-air track', { current: { track: A }, upcoming: [{ track: B }] }, B],
+  ['the last of multiple queued tracks wins', { current: { track: A }, upcoming: [{ track: B }, { track: C }] }, C],
+  ['the on-air track remains the fallback', { current: { track: A }, upcoming: [] }, A],
+  ['a queued-only track is accepted', { current: null, upcoming: [{ track: B }] }, B],
+  ['neither predecessor safely resolves to null', { current: null, upcoming: [] }, null],
+  ['an empty lightweight queue safely resolves to null', {}, null],
+  ['a lightweight queue without upcoming uses current', { current: { track: A } }, A],
+  ['an id-less queue tail does not fall back to current', { current: { track: A }, upcoming: [{ track: IDLESS }] }, IDLESS],
+] as const) {
+  test(name, () => {
+    assert.equal(resolveCurrentTrack(queue), expected);
+  });
 }
-console.log('\nall tests passed');
+
+test('a steer preview follows the tail its Start will queue behind, "start now" included', () => {
+  const asked: boolean[] = [];
+  const queue = { current: { track: A }, upcoming: [{ track: B }], tailTrack: (startNow: boolean) => { asked.push(startNow); return startNow ? A : B; } };
+  assert.equal(resolveCurrentTrack(queue, { startNow: true }), A, 'not the DJ pick Start drops');
+  assert.equal(resolveCurrentTrack(queue, {}), B);
+  assert.deepEqual(asked, [true, false]);
+});
+
+test('the captured predecessor fans out to candidates and the model payload', () => {
+  assert.match(picker, /buildCandidates\([^;]*\bcurrentTrack\s*,\s*rankTarget\s*,\s*audioWaypoint/);
+  assert.match(picker, /current:\s*currentTrack\s*\?/);
+  for (const field of ['title', 'artist', 'paceMean']) {
+    assert.match(picker, new RegExp(`\\bcurrentTrack\\.${field}\\b`));
+  }
+  assert.match(picker, /analysisFor\(currentTrack\)/);
+  assert.match(picker, /library\.get\(currentTrack\.id\)/);
+});
+
+test('candidate discovery and default ranking consume the captured predecessor', () => {
+  assert.match(picker, /getSimilarSongs\(currentTrack\.id/);
+  assert.match(picker, /tracksLikeThis\(currentTrack\.id/);
+  assert.match(picker, /getSonicSimilarTracks\(currentTrack\.id/);
+  assert.match(picker, /tracksLikeThisAudio\(currentTrack\.id/);
+  assert.match(picker, /searchArtists\(currentTrack\.artist/);
+  assert.match(picker, /rankTarget\s*\|\|\s*\(currentTrack\?\.id\s*\?\s*analysisFor\(currentTrack\)/);
+});
+
+test('explicit audio and rank targets still override predecessor-derived defaults', () => {
+  assert.match(picker, /if\s*\(audioWaypoint\s*&&\s*audioWaypoint\.length\)[\s\S]*?tracksByAudioVector\(audioWaypoint/);
+  assert.match(picker, /}\s*else if\s*\(currentTrack\?\.id\)[\s\S]*?tracksLikeThisAudio\(currentTrack\.id/);
+  assert.match(picker, /const curAnalysis = rankTarget\s*\|\|\s*\(currentTrack\?\.id/);
+});

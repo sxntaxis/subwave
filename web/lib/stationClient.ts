@@ -5,7 +5,7 @@
 // StationOrigin, so pointing the player at another station means swapping the
 // origin (stationOrigin.ts) — no call site hardcodes a path.
 //
-// Response handling is deliberately per-endpoint: feed endpoints require fresh,
+// Response handling is deliberately per-endpoint: now-playing and state require fresh,
 // successful, correctly shaped JSON; /schedule and /themes throw on non-OK; /request/:id maps
 // 404 to status 'unknown', the beacon is fire-and-forget. Keep it that way;
 // this module is plumbing, not policy.
@@ -24,6 +24,8 @@ import type {
   SessionPayload,
   StationState,
 } from '@/lib/types';
+import { getStationAuthToken } from '@/lib/stationAuth';
+import { publicLyricsPayloadSchema, type PublicLyricsPayload } from '@/lib/schemas.generated';
 
 export interface ThemesPayload {
   /** The effective theme — what a client should actually paint. */
@@ -63,15 +65,28 @@ export interface LikeStatus {
   count?: number;
 }
 
+/** How `GET /lyrics/current` answered. `unavailable` is the only kind worth
+ *  asking again: the music server (or the network) did not answer. */
+export type LyricsResult =
+  | { kind: 'ok'; payload: PublicLyricsPayload }
+  /** The operator has the Lyrics panel switched off. */
+  | { kind: 'disabled' }
+  /** The track has left the station's recent-play window. */
+  | { kind: 'gone' }
+  /** A private station refused the stored password (or there is none). Not
+   *  retried: every refusal spends the address's station-read attempts. */
+  | { kind: 'locked' }
+  | { kind: 'unavailable'; retryAfterSec: number | null };
+
 export interface StationClient {
   origin: StationOrigin;
   /** Prefix a controller-relative path with the station's API base.
    *  Empty/nullish input stays '' so `<img>` fallbacks keep working. */
   resolve(path: string | null | undefined): string;
   coverUrl(subsonicId: string): string;
-  nowPlaying(): Promise<NowPlayingResponse>;
-  state(): Promise<StationState>;
-  session(): Promise<SessionPayload>;
+  nowPlaying(init?: { signal?: AbortSignal }): Promise<NowPlayingResponse>;
+  state(init?: { signal?: AbortSignal }): Promise<StationState>;
+  session(init?: { signal?: AbortSignal }): Promise<SessionPayload>;
   /** The caller owns timeout/abort. */
   health(init?: { signal?: AbortSignal }): Promise<Response>;
   schedule(init?: { signal?: AbortSignal }): Promise<SchedulePayload>;
@@ -84,7 +99,10 @@ export interface StationClient {
   likeCurrent(songId: string, liked?: boolean): Promise<LikeResult | null>;
   /** null on network error. */
   likeStatus(): Promise<LikeStatus | null>;
-  /** Best-effort: never throws, never blocks. */
+  /** Lyrics for the track this listener is hearing (now-playing's
+   *  `subsonic_id`). Never throws. */
+  currentLyrics(songId: string): Promise<LyricsResult>;
+  /** One-shot audience beacon. Best-effort: never throws, never blocks. */
   beacon(payload: BeaconPayload): void;
   /** null on any failure; callers treat that as "configured" and stay put. */
   onboardingStatus(): Promise<{ needsSetup?: boolean } | null>;
@@ -93,8 +111,9 @@ export interface StationClient {
 export function createStationClient(origin: StationOrigin): StationClient {
   const api = origin.apiUrl;
   const json = <T>(res: Response): Promise<T> => res.json() as Promise<T>;
-  const feedJson = async <T>(path: string): Promise<T> => {
-    const response = await fetch(`${api}${path}`, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+  // The polls bring their own abort + timeout (lib/poll.ts); a bare call gets one.
+  const feedJson = async <T>(path: string, signal?: AbortSignal): Promise<T> => {
+    const response = await fetch(`${api}${path}`, { cache: 'no-store', signal: signal ?? AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`${path} fetch ${response.status}`);
     return json<T>(response);
   };
@@ -102,19 +121,19 @@ export function createStationClient(origin: StationOrigin): StationClient {
     origin,
     resolve: path => (path ? `${api}${path}` : ''),
     coverUrl: subsonicId => `${api}/cover/${encodeURIComponent(subsonicId)}`,
-    nowPlaying: async () => {
-      const result = await feedJson<NowPlayingResponse>('/now-playing');
+    nowPlaying: async init => {
+      const result = await feedJson<NowPlayingResponse>('/now-playing', init?.signal);
       if (!result || !Object.hasOwn(result, 'nowPlaying') || (result.nowPlaying != null && typeof result.nowPlaying.title !== 'string')) {
         throw new Error('Invalid now-playing response');
       }
       return result;
     },
-    state: async () => {
-      const result = await feedJson<StationState>('/state');
+    state: async init => {
+      const result = await feedJson<StationState>('/state', init?.signal);
       if (!result || !Array.isArray(result.history) || !Array.isArray(result.upcoming)) throw new Error('Invalid state response');
       return result;
     },
-    session: () => fetch(`${api}/session`).then(r => json<SessionPayload>(r)),
+    session: init => fetch(`${api}/session`, { signal: init?.signal }).then(r => json<SessionPayload>(r)),
     health: init => fetch(`${api}/health`, { cache: 'no-store', signal: init?.signal }),
     schedule: async init => {
       const r = await fetch(`${api}/schedule`, { cache: 'no-store', signal: init?.signal });
@@ -162,6 +181,28 @@ export function createStationClient(origin: StationOrigin): StationClient {
         return await json<LikeStatus>(r);
       } catch {
         return null;
+      }
+    },
+    currentLyrics: async (songId) => {
+      try {
+        // A private station gates this read on the station password, which the
+        // gate stored when the listener unlocked the player.
+        const token = getStationAuthToken();
+        const r = await fetch(`${api}/lyrics/current?songId=${encodeURIComponent(songId)}`, {
+          cache: 'no-store',
+          headers: token ? { 'x-station-auth': token } : undefined,
+        });
+        if (r.status === 403) return { kind: 'disabled' };
+        if (r.status === 409) return { kind: 'gone' };
+        if (r.status === 401) return { kind: 'locked' };
+        if (!r.ok) {
+          const retryAfter = Number(r.headers.get('Retry-After'));
+          return { kind: 'unavailable', retryAfterSec: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null };
+        }
+        const parsed = publicLyricsPayloadSchema.safeParse(await r.json());
+        return parsed.success ? { kind: 'ok', payload: parsed.data } : { kind: 'unavailable', retryAfterSec: null };
+      } catch {
+        return { kind: 'unavailable', retryAfterSec: null };
       }
     },
     beacon: payload => {

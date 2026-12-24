@@ -5,10 +5,12 @@ import * as sfx from '../broadcast/sfx.js';
 import { isConfigured } from '../audio/sfx-gen.js';
 import { queue } from '../broadcast/queue.js';
 import { requireAdmin } from '../middleware/auth.js';
+import { recordOperatorPress } from '../broadcast/operator-lines.js';
+import { operatorOnAir } from '../middleware/operator-on-air.js';
 import { audioUpload } from '../middleware/upload.js';
 import { validateBody } from '../middleware/validate.js';
 import { imagingImportSchema, sfxCreateSchema } from '../schemas/imaging.js';
-import { audioContentType } from '../audio/audio-import.js';
+import { sendAudioFile } from '../util/audio-response.js';
 
 export const router = express.Router();
 
@@ -64,7 +66,7 @@ router.get('/sfx/:name/audio', requireAdmin, async (req, res) => {
   try {
     const filePath = await sfx.getPath(req.params.name);
     if (!filePath) return res.status(404).json({ error: 'unknown sound effect' });
-    res.type(audioContentType(filePath)).sendFile(filePath);
+    sendAudioFile(res, filePath);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -72,13 +74,14 @@ router.get('/sfx/:name/audio', requireAdmin, async (req, res) => {
 
 // Manual trigger, so it ignores the settings.sfx.enabled autonomy toggle like
 // every explicit operator press.
-router.post('/sfx/:name/play', requireAdmin, async (req, res) => {
+router.post('/sfx/:name/play', requireAdmin, operatorOnAir, async (req, res) => {
   try {
     if (!(await sfx.getPath(req.params.name))) {
       const names = (await sfx.list()).map(e => e.name).join(', ');
       return res.status(404).json({ error: `unknown sound effect: ${req.params.name}${names ? `. Available: ${names}` : ''}` });
     }
     await queue.playSfx(req.params.name);
+    recordOperatorPress({ action: 'sfx', name: req.params.name });
     res.json({ ok: true, name: req.params.name });
   } catch (err) {
     res.status(500).json({ error: err.message });

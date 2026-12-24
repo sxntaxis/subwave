@@ -1,26 +1,11 @@
-// Curiosity fetcher — the data layer behind the `curiosity` capability. The
-// segment-director agent (skills/_agent.ts) calls the `getCuriosityItem` tool
-// (llm/segment-tools.ts) for a single oddly-specific factoid to read on air.
-//
-// Internally rotates across three sources, picked deterministically per call:
-//   1. Wikipedia on-this-day events for today's date (filtered for non-violent
-//      cultural/scientific/sport entries since 1850 to keep the tone right);
-//   2. Opportunistic ISS overhead pass — only when the station knows an event
-//      is imminent in the operator's location (not implemented yet — returns
-//      `available: false` until a structured source is wired in);
-//   3. LLM-only "did you know" line — same prompt path the legacy random-facts
-//      capability used; the agent generates from `cap.desc` + persona on its
-//      own when the data sources return nothing.
-//
-// Source (3) is the implicit fallback: the tool returns `{ available: false }`
-// when no external item is available, which prompts the agent to fall through
-// to pure generation under `cap.desc`. So this file is "what extra context can
-// we put under the DJ's nose this minute?" — never "must we be silent?".
+// Rotate external sources; available:false permits generation from the skill
+// brief rather than requiring silence. ISS data remains unavailable until implemented.
 
 import { existsSync, readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { config } from '../config.js';
+import { createSerialFileWriter, writeFileAtomicSync } from '../util/atomic-file.js';
 import { zonedParts, zonedISODate } from '../time.js';
+import { fetchWithTimeout } from '../util/fetch-timeout.js';
 
 const ON_THIS_DAY_TTL_MS = 12 * 60 * 60 * 1000; // 12h — events for a date are stable
 
@@ -33,18 +18,10 @@ type CuriosityItem = {
   source: 'on-this-day';
   year: number;
   text: string;
-  category?: string;
 };
 
 let onThisDayCache: { date: string; items: CuriosityItem[]; fetchedAt: number } | null = null;
 
-// Categories Wikipedia tags on-this-day events with that we keep. Wikipedia's
-// own categories include "wars", "deaths", and "politics" which we explicitly
-// drop — the tone there is wrong for a music station.
-const ALLOWED_CATEGORY_HINTS = [
-  'music', 'science', 'sport', 'culture', 'art', 'film', 'literature',
-  'invention', 'discovery', 'space', 'aviation', 'technology', 'mathematics',
-];
 const BANNED_TOKENS = [
   // Drop war/violence/death-heavy entries — even older events read wrong on
   // a music station between tracks.
@@ -53,14 +30,10 @@ const BANNED_TOKENS = [
   'died', 'dies ', 'death of', 'crash', 'disaster', 'tragedy',
 ];
 
-function looksAllowed(text: string, category?: string) {
+function looksAllowed(text: string) {
   const t = text.toLowerCase();
   for (const ban of BANNED_TOKENS) if (t.includes(ban)) return false;
-  if (category) {
-    const c = category.toLowerCase();
-    if (ALLOWED_CATEGORY_HINTS.some(h => c.includes(h))) return true;
-  }
-  // No category — keep if it looks cultural/scientific by surface form
+  // Keep if it looks cultural/scientific by surface form
   // (mentions of "released", "founded", "debut", "first" tend to be safe).
   return /\b(released|published|founded|debut|first|opened|broadcast|premiered|launched|recorded)\b/.test(t);
 }
@@ -82,7 +55,7 @@ export async function fetchOnThisDay(date = new Date()): Promise<CuriosityItem[]
     return onThisDayCache.items;
   }
   const url = `https://api.wikimedia.org/feed/v1/wikipedia/en/onthisday/events/${mm}/${dd}`;
-  const res = await fetch(url, { headers: { 'user-agent': USER_AGENT } });
+  const res = await fetchWithTimeout(url, { headers: { 'user-agent': USER_AGENT }, timeoutMs: 8000, bodyDeadline: true });
   if (!res.ok) throw new Error(`Wikipedia on-this-day HTTP ${res.status}`);
   const data = await res.json() as any;
   const events = Array.isArray(data?.events) ? data.events : [];
@@ -102,8 +75,8 @@ export async function fetchOnThisDay(date = new Date()): Promise<CuriosityItem[]
   return items;
 }
 
-// Stable hash for the dedup ledger. Same shape as hashHeadline() in news.ts.
-export function hashCuriosity(text: string) {
+// Stable hash for the dedup ledger. Same shape as hashHeadline() in feed.ts.
+function hashCuriosity(text: string) {
   let h = 0;
   for (let i = 0; i < text.length; i++) h = ((h << 5) - h + text.charCodeAt(i)) | 0;
   return h.toString(36);
@@ -132,10 +105,11 @@ type CuriosityLedgerEntry = { hash: string; text: string; at: string; aired: boo
 let ledger: CuriosityLedgerEntry[] = [];
 let seenHashes = new Set<string>();
 let persistTimer: NodeJS.Timeout | null = null;
+const writeLedger = createSerialFileWriter(config.curiosity.seenFile);
 
 // Pure: drop entries older than `maxAgeMs` and keep at most `maxEntries`
 // (newest first). Side-effect-free so it can be reasoned about / unit-pinned.
-export function pruneCuriosityLedger(
+function pruneCuriosityLedger(
   entries: CuriosityLedgerEntry[],
   now: number,
   maxAgeMs: number,
@@ -181,11 +155,19 @@ function schedulePersist() {
   persistTimer = setTimeout(async () => {
     persistTimer = null;
     try {
-      await writeFile(config.curiosity.seenFile, JSON.stringify(ledger, null, 2));
+      await writeLedger(JSON.stringify(ledger, null, 2));
     } catch (err: any) {
       console.error('[curiosity] ledger persist failed:', err.message);
     }
   }, 500);
+}
+
+/** Write a save still waiting on its debounce, at exit (state-flush.ts). */
+export function flushCuriosityOnExit(): void {
+  if (!persistTimer) return;
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  writeFileAtomicSync(config.curiosity.seenFile, JSON.stringify(ledger, null, 2));
 }
 
 // Has this exact curiosity text already been surfaced or aired? Used by the

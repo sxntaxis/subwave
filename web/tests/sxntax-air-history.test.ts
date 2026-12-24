@@ -9,7 +9,7 @@ const speech = (seconds: number, text: string): SessionTurn => ({
   role: 'segment', kind: 'link', text, t: iso(seconds),
   meta: { airedAt: iso(seconds), personaName: 'Previous DJ' },
 });
-const base: StationState = { upcoming: [], history: [], djLog: [] };
+const base: StationState = { upcoming: [], history: [] };
 
 test('AIR includes NEXT, NOW and all 100 prior songs without speech consuming song slots', () => {
   const state: StationState = {

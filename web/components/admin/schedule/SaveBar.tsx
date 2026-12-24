@@ -1,10 +1,5 @@
 'use client';
 
-// The unsaved-edits bar. Every edit on the Rundown is a LOCAL write, and the
-// header's "Save the week" scrolls out of view the moment the operator drops into
-// the board, so this strip is `sticky bottom-0` for as long as the week differs
-// from the server. It is the last child of the panel's flex column, so it also
-// occupies real layout space and never permanently covers content.
 
 import { AnimatePresence, m } from 'motion/react';
 import { useEffect, useState } from 'react';
@@ -41,7 +36,7 @@ export default function SaveBar({ dirty, busy, onReview, onDiscard, onSave }: Sa
           transition={{ type: 'spring', stiffness: 420, damping: 34 }}
           // z-30 clears the board's sticky hour rail (z-10) and stays under
           // the Review / leave-guard modals (z-40+).
-          className="sticky bottom-0 z-30 border-t border-ink bg-[var(--card-bg)] shadow-[0_-6px_18px_-12px_rgba(0,0,0,0.45)]"
+          className="sticky bottom-0 z-30 border-t border-ink bg-bar shadow-[0_-6px_18px_-12px_rgba(0,0,0,0.45)]"
           role="status"
           aria-live="polite"
         >
@@ -57,8 +52,6 @@ export default function SaveBar({ dirty, busy, onReview, onDiscard, onSave }: Sa
                 </Mu>
               </span>
             </span>
-            {/* Full-width on a phone so the three actions get real tap targets
-                instead of being squeezed onto the end of the message line. */}
             <span className="ml-auto flex w-full flex-none items-center gap-2 sm:w-auto">
               <Button
                 variant="ghost"

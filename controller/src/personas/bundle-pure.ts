@@ -20,7 +20,7 @@
 //
 //   `JINGLE_FILENAME_RE` pins what an adopted filename may CONTAIN, not just
 //   what it ends in. A jingle filename is emitted as a line of `jingles.m3u`,
-//   which Liquidsoap watches, so a newline inside one is an extra rotation
+//   which Liquidsoap reloads after every write, so a newline inside one is an extra rotation
 //   entry the operator never added. The bundle is a file from another operator;
 //   an extension test is not a filename check.
 
@@ -59,6 +59,18 @@ export const JINGLE_NAME_MAX = 120;
 export const JINGLE_FILENAME_RE = /^[A-Za-z0-9_.-]{1,116}$/;
 
 /**
+ * Cap on the uncompressed size of `manifest.json` and `persona.json`.
+ *
+ * Both are inflated into memory and parsed. The audio members are checked
+ * against their DECLARED size before getData() for the same reason this exists:
+ * a zip may pair a tiny compressed member with a declared size of gigabytes,
+ * and inflation runs synchronously on the event loop. A persona plus a manifest
+ * listing 24 jingle texts is a few kilobytes; this is two orders of magnitude
+ * of headroom.
+ */
+export const MAX_BUNDLE_JSON_BYTES = 1024 * 1024;
+
+/**
  * How many jingles one bundle may carry.
  *
  * Each member becomes a file, a sidecar row AND a line in the watched playlist,
@@ -80,7 +92,7 @@ export const MAX_BUNDLE_JINGLES = 24;
 export const JINGLE_TEXT_MAX = 300;
 
 /** The engines that read `tts.voice` as a reference-WAV basename (#213). */
-export const CLONE_VOICE_ENGINES = ['chatterbox', 'pocket-tts'] as const;
+const CLONE_VOICE_ENGINES = ['chatterbox', 'pocket-tts'] as const;
 
 /**
  * Does this persona's voice slot name a reference WAV we should carry?
@@ -181,7 +193,7 @@ export function jinglesNamingPersona<T extends { text?: unknown; builtin?: unkno
   return jingles.filter(j => !j.builtin && textNamesPersona(String(j.text ?? ''), personaName));
 }
 
-/** Reject absolute paths and `..` traversal — same guard as routes/backup.ts's isSafeEntry. */
+/** Reject absolute paths and `..` traversal — same guard as util/zip-entry.ts's isSafeZipEntry. */
 export function isSafeBundleEntry(entryName: string): boolean {
   const n = String(entryName).replace(/\\/g, '/');
   if (!n || n.startsWith('/') || /^[a-zA-Z]:/.test(n)) return false;

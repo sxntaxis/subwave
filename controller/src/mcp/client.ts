@@ -14,7 +14,8 @@
  *   - station-password gated:   GET /similar-tracks — open on a public station,
  *                               closed on a private one (a DIFFERENT secret
  *                               from the admin one; see stationHeader)
- *   - admin, Basic-auth gated:  the /dj/* command surface and /sfx
+ *   - admin, Basic-auth gated:  the /dj/* command surface, /sfx and
+ *                               /debug/dj-log (the booth log)
  *
  * Every failure is turned into a SubwaveError carrying a message written for
  * the agent — it says what went wrong AND what to do about it, so the model
@@ -98,12 +99,22 @@ export interface DjSayResult {
   spoken: string;
   /** Sound effect aired under the announcement, when one was requested. */
   sfx?: string | null;
+  /** With `before`: where the line waits (it airs at the change into it). */
+  placed?: PlacedPress;
+}
+
+/** A press placed before a queued track (`before`, placed-line.ts). */
+export interface PlacedPress {
+  id: string;
+  before: string;
+  durationSec: number;
 }
 
 export interface DjSegmentResult {
   ok: boolean;
   type: string;
   spoken: string;
+  placed?: PlacedPress;
 }
 
 export interface DjSkillResult {
@@ -111,6 +122,8 @@ export interface DjSkillResult {
   name: string;
   /** What went to air — null when the skill chose to stay silent. */
   spoken: string | null;
+  /** With `before`: where the line waits, or null when nothing was written. */
+  placed?: PlacedPress | null;
 }
 
 export interface QueueTrackResult {
@@ -132,6 +145,18 @@ export interface QueueBlockResult {
   skipped: { title: string | null; artist: string | null; reason: string; blockedBy: unknown | null }[];
   /** A warning only; nothing is cut at the boundary. */
   runsPastShowChange: { at: string; show: string | null; bySec: number } | null;
+}
+
+/** POST /dj/skip. `reason`/`error` are set only when the skip was refused (HTTP 409). */
+export interface SkipResult {
+  ok: boolean;
+  /** The queued pick had to be committed first, and whether it confirmed in time. */
+  pending?: boolean;
+  committed?: boolean;
+  reason?: string;
+  error?: string;
+  /** What now-playing names, on a refusal. */
+  onAirId?: string | null;
 }
 
 export interface SfxPlayResult {
@@ -187,6 +212,7 @@ export class SubwaveClient {
       res = await fetchWithTimeout(url, {
         method: init.method ?? "GET",
         timeoutMs: 15_000,
+        bodyDeadline: true,
         headers: {
           ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
           ...(this.config.forwardIp ? { "x-forwarded-for": this.config.forwardIp } : {}),
@@ -206,7 +232,11 @@ export class SubwaveClient {
     let body: unknown;
     try {
       body = await res.json();
-    } catch {
+    } catch (err) {
+      // Not JSON is an answer the status still describes; no body in time is not.
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new SubwaveError(`The SUB/WAVE controller at ${url} stopped answering part-way through its reply.`);
+      }
       body = undefined;
     }
     const field = (key: string): string | undefined => {
@@ -256,8 +286,9 @@ export class SubwaveClient {
     }
 
     // 503 carries its own explanation — requests closed by the operator
-    // (REQUESTS_DISABLED) or the zero-listener autopilot pause. Pass the
-    // controller's message through rather than guessing which.
+    // (REQUESTS_DISABLED, the station switch, or a show on air that closes
+    // them) or the zero-listener autopilot pause. Pass the controller's
+    // message through rather than guessing which.
     if (res.status === 503) {
       throw new SubwaveError(
         field("message") ??
@@ -286,9 +317,24 @@ export class SubwaveClient {
     return this.call<Record<string, unknown>>("/now-playing");
   }
 
-  /** GET /state — upcoming queue, recent history, and the DJ booth log. */
+  /** GET /state — upcoming queue and recent history (public; no booth log). */
   async state(): Promise<Record<string, unknown>> {
     return this.call<Record<string, unknown>>("/state");
+  }
+
+  /**
+   * GET /debug/dj-log — the newest booth-log lines, admin-gated. Null without
+   * admin credentials, when they are refused or locked out, or against a
+   * controller that predates the route, so the state tool degrades to the
+   * public view instead of failing.
+   */
+  async boothLog(): Promise<unknown[] | null> {
+    if (!this.hasAdminCreds) return null;
+    const body = await this.call<{ djLog?: unknown }>("/debug/dj-log", {
+      admin: true,
+      allowStatuses: [401, 403, 404, 429],
+    });
+    return Array.isArray(body?.djLog) ? body.djLog : null;
   }
 
   /** GET /schedule — shows, personas, and the weekly schedule grid. */
@@ -325,20 +371,22 @@ export class SubwaveClient {
     mode: "raw" | "styled",
     kind: "dj-speak" | "link",
     sfx?: string,
+    before?: string,
   ): Promise<DjSayResult> {
     return this.call<DjSayResult>("/dj/say", {
       method: "POST",
       admin: true,
-      body: { text, mode, kind, ...(sfx ? { sfx } : {}) },
+      body: { text, mode, kind, ...(sfx ? { sfx } : {}), ...(before ? { before } : {}) },
     });
   }
 
-  /** POST /dj/segment — fire a scripted voice segment on demand. */
-  async djSegment(type: string): Promise<DjSegmentResult> {
+  /** POST /dj/segment — fire a scripted voice segment on demand, or place it
+   *  before a queued track (`before`, a row's qid). */
+  async djSegment(type: string, before?: string): Promise<DjSegmentResult> {
     return this.call<DjSegmentResult>("/dj/segment", {
       method: "POST",
       admin: true,
-      body: { type },
+      body: { type, ...(before ? { before } : {}) },
     });
   }
 
@@ -348,11 +396,11 @@ export class SubwaveClient {
   }
 
   /** POST /dj/skill — run a named skill segment now (operator override). */
-  async runSkill(name: string): Promise<DjSkillResult> {
+  async runSkill(name: string, before?: string): Promise<DjSkillResult> {
     return this.call<DjSkillResult>("/dj/skill", {
       method: "POST",
       admin: true,
-      body: { name },
+      body: { name, ...(before ? { before } : {}) },
     });
   }
 
@@ -400,9 +448,21 @@ export class SubwaveClient {
     });
   }
 
-  /** POST /dj/skip — force-end the current track (operator override). */
-  async skipTrack(): Promise<{ ok: boolean }> {
-    return this.call<{ ok: boolean }>("/dj/skip", { method: "POST", admin: true });
+  /**
+   * POST /dj/skip — force-end the current track (operator override). With
+   * `expectId` the skip is targeted: the controller answers 409 rather than
+   * skip when that track is no longer what is on air, returned as `ok: false`
+   * with its reason. Without it, the bare skip, with no body. Either kind is
+   * refused the same way while the programme is paused.
+   */
+  async skipTrack(expectId?: string | null): Promise<SkipResult> {
+    const body = await this.call<SkipResult>("/dj/skip", {
+      method: "POST",
+      admin: true,
+      ...(expectId ? { body: { expectId } } : {}),
+      allowStatuses: [409],
+    });
+    return body.reason ? { ...body, ok: false } : body;
   }
 
   /** POST /dj/refresh-playlist — rebuild the fallback auto-playlist now. */

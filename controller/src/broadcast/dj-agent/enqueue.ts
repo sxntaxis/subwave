@@ -3,19 +3,50 @@
 
 import * as settings from '../../settings.js';
 import * as session from '../session.js';
+import type { HostSpeechStamp } from '../session.js';
+import type { Persona, PickTarget } from '../queue/types.js';
+import type { PickWhy } from '../../music/pick-why.js';
 import * as subsonic from '../../music/subsonic.js';
 import * as dj from '../../llm/dj.js';
 import { stripThinking } from '../../llm/sdk.js';
 import { recordPick } from '../../llm/log.js';
-import * as requestLog from '../request-log.js';
 import { echoesRecentRequest } from '../../util/request-guard.js';
 import { speechPaceScale } from '../../audio/tts.js';
-import { normalizeForDisplay, normalizeForSpeech, spokenWordScale } from '../../audio/speech-text.js';
+import { normalizeForDisplay, normalizeForSpeech, spokenWordScale, stripSpeakerLabel } from '../../audio/speech-text.js';
+import { logEvent } from '../../observability/events.js';
+import { writerSources } from '../../util/script-leak-sources.js';
+import { standInToken } from '../stand-in-policy.js';
 import { introMsOf } from './runs.js';
-import type { PickWhy } from '../../music/pick-why.js';
-import type { PickTarget } from '../queue/types.js';
+import { previewedShowHandover } from '../../context.js';
+import type { PromptHandover } from '../host-name-guard.js';
 
-export type EnqueuePickOutcome = 'queued' | 'duplicate' | 'blocked' | 'stale';
+// enqueuePick's answer when the slot the pick was made for is gone: something
+// else took it, or its predecessor already ended (queue.pushAiPick). Distinct
+// from -1 because the caller must not go and find another pick for that slot.
+export const STALE_PICK = -3;
+
+export interface GeneratedHostLink {
+  link: string | null;
+  introPersona: Persona | null;
+  hostSpeech: HostSpeechStamp | null;
+}
+
+// The shared production seam for both picker paths: capture the author at the
+// actual listener-facing model call, then invalidate its result if the active
+// same-show host epoch changed while that call was in flight.
+export async function generatePickLink(
+  args: Record<string, unknown>,
+  generate: (input: Record<string, unknown>) => Promise<string> = dj.generateLink,
+): Promise<GeneratedHostLink> {
+  const hostSpeech = session.captureHostSpeech();
+  const introPersona = session.onAirPersona();
+  const generated = await generate({ ...args, persona: introPersona });
+  return {
+    link: hostSpeech && !session.isHostSpeechCurrent(hostSpeech) ? null : generated,
+    introPersona,
+    hostSpeech,
+  };
+}
 
 export function trackFields(song) {
   return {
@@ -45,7 +76,7 @@ export function trackFields(song) {
 // drop short-circuits, and a trim only ever shortens to a prefix, which cannot
 // turn a no-hit into a hit.
 export function dropEchoedLink(link: string | null, queue: any): string | null {
-  if (!link || !echoesRecentRequest(link, requestLog.recentRequests)) return link;
+  if (!link || !echoesRecentRequest(link, session.windowRequestTexts())) return link;
   queue.log('request-guard', `pick link echoed recent listener request text — link dropped`);
   return null;
 }
@@ -58,20 +89,56 @@ export function dropEchoedLink(link: string | null, queue: any): string | null {
 // Returns the DISPLAY form (#1186): it becomes introScript, which is
 // booth-logged, remembered in the session and shown in the player's feed. The
 // pronunciation layer is applied separately by speak() at render time.
-export function trimLinkToIntro(text: string | null | undefined, song: any): string | null {
+export function trimLinkToIntro(
+  text: string | null | undefined,
+  song: any,
+  persona: Persona | null = null,
+  queue: {
+    log?: (kind: string, message: string) => void;
+    withoutScriptLeak?: (text: string, kind: string, opts: { persona?: Persona | null; names?: readonly unknown[] }) => string;
+    withoutWrongHost?: (text: string, kind: string, opts: { persona?: Persona | null; names?: readonly unknown[]; handover?: PromptHandover }) => string;
+  } | null = null,
+  // The nod the link's prompt carried (host-name-guard.ts); undefined reads the live one.
+  handover: PromptHandover | undefined = undefined,
+): string | null {
   const raw = (text || '').trim();
   if (!raw) return null;
-  const clean = stripThinking(raw);
-  const display = normalizeForDisplay(clean);
+  const speaker = persona ?? settings.getEffectivePersona();
+  // Budget the words that will air, using the author captured at generation.
+  const clean = stripSpeakerLabel(stripThinking(raw), speaker?.name ? [speaker.name] : []);
+  // The stand-in test wants the words as written (stand-in-policy), and the
+  // line below is where a pick link stops being that: by push() a long
+  // template has lost its brackets and reads as prose.
+  const token = standInToken(clean);
+  if (token) {
+    queue?.log?.('scheduler', `link: dropped a stand-in line ("${token}") instead of airing it`);
+    logEvent('speech.standInDropped', { kind: 'link', token });
+    return null;
+  }
+  let display = normalizeForDisplay(clean);
+  // A word from another writing system goes here too, before the budget and
+  // before the caller records the line as the pick's `say` (queue.speakable
+  // is the rule's gate; the free-text writer has had its one retry).
+  // A line carrying only look-alike letters comes back mended.
+  if (display && queue?.withoutScriptLeak) {
+    display = queue.withoutScriptLeak(display, 'link', { persona: speaker, names: [song?.title, song?.artist, song?.album, ...writerSources(raw)] });
+    if (!display) return null;
+  }
+  // So does a line naming another station presenter who is not on the air
+  // (queue.withoutWrongHost, util/host-name-policy.ts).
+  if (display && queue?.withoutWrongHost) {
+    display = queue.withoutWrongHost(display, 'link', { persona: speaker, names: [song?.title, song?.artist, song?.album], handover });
+    if (!display) return null;
+  }
   // Non-DJ personas skip the budget but not the cleanup.
-  if (!settings.getEffectivePersona()?.djMode) return display || null;
+  if (!speaker?.djMode) return display || null;
   // A DURATION budget, so it is counted on the words the engine will read.
   // spokenWordScale folds the display/spoken difference into the pace scale, so
   // the ceiling stays a spoken-word ceiling while the trim lands on the display
   // text's sentence boundaries. firstVocalMsFor arms the drop when a measured
   // vocal entry leaves no runway.
-  const spoken = normalizeForSpeech(clean, settings.get().tts?.corrections);
-  const pace = speechPaceScale('link') * spokenWordScale(display, spoken);
+  const spoken = normalizeForSpeech(clean, settings.get().tts?.corrections, String(speaker.language || ''));
+  const pace = speechPaceScale('link', speaker) * spokenWordScale(display, spoken);
   return dj.enforceIntroBudget(display, introMsOf(song), pace, dj.firstVocalMsFor(song)) || null;
 }
 
@@ -82,28 +149,34 @@ export function trimLinkToIntro(text: string | null | undefined, song: any): str
 // was written to speak, present only when a clock was offered; the queue drops
 // the line if the real seam drifts too far from it (#1314).
 //
-// Returns the queue position, or -1 when push() dropped the pick (dedup or
-// blocklist). On -1 neither the ai-pick log nor the durable picks-log record is
-// written, and callers fall through (agent → pool → auto.m3u).
+// A pick the AI chose by itself is withdrawn here if the station left Auto
+// while it was being chosen (queue.stationHoldsPicks): this is the last moment
+// before the queue, and every pick path funnels through it. `byOperator` marks
+// a pick an operator asked for (a steer's opening tracks), which no mode holds.
+//
+// Returns the queue position, or -1 when the pick was withdrawn or push()
+// dropped it (dedup or blocklist). On -1 neither the ai-pick log nor the durable picks-log record is
+// written, and callers fall through (agent → pool → auto.m3u). STALE_PICK is
+// possible only when `target` names the slot the pick was made for.
 export async function enqueuePick(
   queue, song, reason, source,
   link: string | null = null,
   linkPrev: any = null,
   { sweep = false, washout = false, blend = false, dissolve = false, chop = false, loop = false }: { sweep?: boolean; washout?: boolean; blend?: boolean; dissolve?: boolean; chop?: boolean; loop?: boolean } = {},
-  { linkClockAt = null, why = null }: { linkClockAt?: Date | null; why?: PickWhy | null } = {},
-  target: PickTarget,
-): Promise<EnqueuePickOutcome> {
-  // Single chokepoint for the intro budget: every pick path (agent, pool, any
-  // future producer) funnels its link through here, so enforcement can't be
-  // skipped by a new caller. For callers that already trimmed (the agent path
-  // does, to record the text in its session turn) this is a pass-through in
-  // the common case, but not strictly idempotent: spokenWordScale is
-  // recomputed here on the kept text, where it's EXACT for the line that
-  // airs — when corrections cluster unevenly in a long line, the first pass's
-  // whole-line ratio was an over-estimate and this pass trims a little
-  // further. Air always honours the duration budget; the session turn can
-  // occasionally carry the slightly longer reading.
-  const introLink = dropEchoedLink(trimLinkToIntro(link, song), queue);
+  { linkClockAt = null, introPersona = null, hostSpeech = null, showAt = null, steerKey = null, introByOperator = false, byOperator = false, why = null, target = null }: { linkClockAt?: Date | null; introPersona?: Persona | null; hostSpeech?: HostSpeechStamp | null; showAt?: Date | null; steerKey?: string | null; introByOperator?: boolean; byOperator?: boolean; why?: PickWhy | null; target?: PickTarget | null } = {},
+): Promise<number> {
+  if (!byOperator && queue.stationHoldsPicks?.()) {
+    queue.log('picker', `${song.title} — ${song.artist} not queued: the station left Auto while it was being picked`);
+    return -1;
+  }
+  // Single chokepoint for the intro budget: every pick path funnels its link
+  // through here, so a new caller can't skip it. Near-idempotent for callers
+  // that already budgeted — the agent passes the original output after its
+  // preview so we strip only one label. This pass recomputes spokenWordScale,
+  // and the queued text always honours the budget.
+  const introLink = hostSpeech && !session.isHostSpeechCurrent(hostSpeech)
+    ? null
+    : dropEchoedLink(trimLinkToIntro(link, song, introPersona, queue, showAt ? previewedShowHandover(showAt) : undefined), queue);
   const track: any = trackFields(song);
   // Transition effects (DJ mode only); getAnnotatedUri stamps the liq_* flags
   // and radio.liq ramps them. sweep muffles the crossfade INTO this pick;
@@ -115,30 +188,40 @@ export async function enqueuePick(
   if (dissolve) track.dissolve = true;
   if (chop) track.chop = true;
   if (loop) track.loop = true;
-  const pos = await queue.pushAiPick({
+  const args = {
     track,
     requestedBy: null,
     intent: reason || 'ai pick',
-    // Structured facts for the pick's machine line (a fallback pick carries
-    // these instead of prose); absent on a pick with a reason of its own.
-    why,
+    // Structured facts for a pick with no prose of its own (the pool fallback).
+    ...(why ? { why } : {}),
     introScript: introLink,
+    // Already stripped before budgeting; push/render/recovery must not strip
+    // a second leading name that was kept as part of the spoken line.
+    introLabelChecked: true,
     introKind: 'link',
-    // Pin the voice to whoever wrote the line: render and air both happen later.
-    introPersona: session.onAirPersona(),
+    // Pin the author captured at generation. Never relabel an old script with
+    // whoever happens to be live when the queue write finally runs.
+    introPersona: introLink ? introPersona : null,
+    introHostSpeech: introLink ? hostSpeech : null,
     aiPicked: true,
     linkPrev,
     linkClockAt,
-  }, target);
-  if (pos === 'stale') return 'stale';
+    selectionShowAt: showAt,
+    // Marks one of a steer's opening tracks (queue/types.ts); private.
+    steer: steerKey,
+    // The operator asked for this line by hand (a steer's introduction).
+    introByOperator: !!introLink && introByOperator,
+  };
+  const pos = target ? await queue.pushAiPick(args, target) : await queue.push(args);
+  if (pos === 'stale') return STALE_PICK;
   if (pos === -2) {
     // Never-play blocklist refused the pick (library-db candidates can slip
     // past the subsonic filter). Same "didn't queue" signal as dedup.
     queue.log('ai-pick', `${song.title} — ${song.artist} refused (never-play blocklist)`, { reason, source });
-    return 'blocked';
+    return -1;
   }
-  if (pos === -1) return 'duplicate';
+  if (pos === -1) return -1;
   queue.log('ai-pick', `${song.title} — ${song.artist}`, { reason, source });
   recordPick({ song, reason, source });
-  return 'queued';
+  return pos;
 }

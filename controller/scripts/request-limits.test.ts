@@ -1,11 +1,11 @@
 // Pins settings.requests (raid hardening, 2026-07-28): defaults when absent,
 // clamped when patched, byte-tolerant of pre-upgrade settings.json files.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { createTempDir } from './test-utils/temp-dir.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-process.env.STATE_DIR = mkdtempSync(join(tmpdir(), 'subwave-reqlimits-'));
+process.env.STATE_DIR = createTempDir(join(tmpdir(), 'subwave-reqlimits-'));
 const settings = await import('../src/settings.js');
 await settings.load();
 
@@ -79,6 +79,22 @@ await settings.update({ requests: { enabled: true, cooldownSec: 5, perIpHourlyCa
 assert.equal(checkRateLimit('10.0.0.1').ok, true);
 assert.equal(checkRateLimit('10.0.0.1').ok, false); // inside 5s cooldown
 
+// A replacement may reuse only the cooldown slot belonging to the request it
+// just cancelled. It stamps a fresh cooldown, so a later ordinary request is
+// still held back.
+const replacementIp = '10.0.0.77';
+assert.equal(checkRateLimit(replacementIp).ok, true);
+assert.equal(checkRateLimit(replacementIp).ok, false);
+assert.equal(checkRateLimit(replacementIp, { allowReplacement: true }).ok, true);
+assert.equal(checkRateLimit(replacementIp).ok, false);
+
+// The hourly budget remains hard when the cooldown is bypassed.
+const cappedReplacementIp = '10.0.0.78';
+await settings.update({ requests: { cooldownSec: 5, perIpHourlyCap: 1 } });
+assert.equal(checkRateLimit(cappedReplacementIp).ok, true);
+commitRateLimit(cappedReplacementIp);
+assert.equal(checkRateLimit(cappedReplacementIp, { allowReplacement: true }).ok, false);
+
 // Global bucket: 5 allowed across ANY ips, 6th refused with a retryAfter.
 for (let i = 0; i < 5; i++) {
   assert.equal(checkGlobalRateLimit().ok, true);
@@ -86,7 +102,8 @@ for (let i = 0; i < 5; i++) {
 }
 const g = checkGlobalRateLimit();
 assert.equal(g.ok, false);
-assert.ok(g.retryAfter > 0);
+assert.equal(typeof g.retryAfter, 'number');
+assert.ok(g.retryAfter !== undefined && g.retryAfter > 0);
 
 // --- check/commit are SEPARATE: a rejected request must not spend the hourly
 // budgets. POST /request has gates after these two (the one-pending hold, the
@@ -112,7 +129,8 @@ commitRateLimit('10.0.0.99');
 commitRateLimit('10.0.0.99');
 const capped = checkRateLimit('10.0.0.99');
 assert.equal(capped.ok, false);
-assert.ok(capped.retryAfter > 3000, `hourly refusal, not the 5s cooldown (got ${capped.retryAfter})`);
+assert.equal(typeof capped.retryAfter, 'number');
+assert.ok(capped.retryAfter !== undefined && capped.retryAfter > 3000, `hourly refusal, not the 5s cooldown (got ${capped.retryAfter})`);
 
 // --- schema shape: chat escapes exist on both request paths -----------------
 const { requestSchema } = await import('../src/broadcast/dj-agent/schemas.js');

@@ -1,28 +1,19 @@
-// AI SDK tool library — wraps each on-offer skill's data tool (its tool.mjs)
-// for the segment-director agent (skills/_agent.js) to call before deciding
-// whether to air a between-track segment. The counterpart of the picker/ tool set
-// (music discovery): that set lets the DJ agent explore the library, these let
-// it look at the world.
+// Wrap each loaded skill tool as toolFn(ctx, state, services, config, input).
+// All skills run with a hard timeout and error recovery; failed tools return no data.
+// Built-ins and custom skills use the same state/skills loader path.
 //
-// Built-in and custom skills run on identical footing: every cap that ships a
-// `toolFn` (loaded from its directory's tool.mjs by skills/loader.js) gets one
-// tool here, invoked as `toolFn(ctx, state, services, config, input)`:
-//   ctx      — the moment ({ time, weather, festival, dominantMood, clock })
-//   state    — dedup memory carried across ticks (seen headlines, last artist…)
-//   services — the curated station facade (search, library, play log, feeds…)
-//   config   — the skill's own frontmatter (e.g. news' feed / feedMaxItems)
-//   input    — the agent's arguments for the skill's declared `inputs` params
-//              (nullable strings; {} for the historical zero-arg tools)
-//
-// Every skill tool now lives in state/skills (built-ins seeded there on first
-// boot), so all of them run behind a hard timeout + try/catch — a slow or
-// throwing skill degrades to "no data" rather than hanging the tick. The
-// network-heavy built-ins (web-search, news RSS, on-this-day) must finish within
-// the timeout or that tick simply yields no segment.
+// Every tool gets settings.spokenContext(ctx), never the raw context: a
+// tool.mjs is self-contained and seeded into state/skills once, so the weather
+// tool a station booted with keeps returning `location: ctx.weather.location`.
+// Withholding the place here (#2099) reaches that copy, an edited one and a
+// custom skill alike, without replacing an operator-owned file.
 
 import { tool } from 'ai';
 import { z } from 'zod';
 import { buildStationServices } from './station-services.js';
+import { spokenContext } from '../../../settings.js';
+import { repairLegacySkillData } from '../../../skills/abstain-policy.js';
+import { fullDateText, skillWantsFullDate, stationYear, withPublishedAgo, withYearsAgo } from '../../../broadcast/date-policy.js';
 
 // `onResult(kind, data)` reports what each tool handed back, including the
 // `{ error }` degradation. The forced segment path needs it because the AGENT
@@ -37,6 +28,7 @@ export function buildSegmentTools(
   { onResult }: { onResult?: (kind: string, data: any) => void } = {},
 ) {
   const services = buildStationServices();
+  const toolCtx = spokenContext(ctx);
   const tools: any = {};
 
   for (const cap of caps as any[]) {
@@ -57,7 +49,7 @@ export function buildSegmentTools(
       execute: async (input: any) => {
         let data: any;
         try {
-          const p = Promise.resolve(cap.toolFn(ctx, state, services, cap.config, input || {}));
+          const p = Promise.resolve(cap.toolFn(toolCtx, state, services, cap.config, input || {}));
           data = await withTimeout(p, 8000);
         } catch (err: any) {
           data = { error: err?.message || String(err) };
@@ -66,6 +58,8 @@ export function buildSegmentTools(
         // degraded shape too — a tool that threw is exactly the case the
         // grounding check exists for. A throwing observer must not turn a
         // usable tool result into a tool error.
+        data = repairLegacySkillData(cap, data, input || {});
+        data = withSkillDate(cap, ctx, data);
         try { onResult?.(cap.kind, data); } catch { /* observation is never fatal */ }
         return data;
       },
@@ -73,6 +67,30 @@ export function buildSegmentTools(
   }
 
   return tools;
+}
+
+// The date for a skill whose subject it is (broadcast/date-policy.ts). The
+// director's situation names only the weekday, since it offers every eligible
+// skill at once and anything it writes would otherwise be handed the date; so
+// the date rides on the date-subject skill's own result, and reaches the
+// model only when that skill's tool is called. `today` names the year, and
+// each dated item gains `yearsAgo` (withYearsAgo): an "on this day" item from
+// 2025 read against a model's own training year was a fact "from the future"
+// to it, and the segment stood down (#2503). Both tool paths apply it (the
+// agent's tool call above, fetchSegmentData below). A result that is not a
+// plain object, or an error, is left as it is; a `today` the tool wrote
+// itself is kept.
+//
+// Every other skill gets no `today` and no year, but its dated items (a feed's
+// `published` day) gain a relative `publishedAgo` from the station's day
+// (withPublishedAgo, #2513), so a news item from yesterday never reads as
+// "from the future" against a guessed year either.
+export function withSkillDate(cap: any, ctx: any, data: any): any {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.error) return data;
+  const dated = withPublishedAgo(data, ctx?.date?.iso);
+  if (!skillWantsFullDate(cap)) return dated;
+  const today = 'today' in dated ? null : fullDateText(ctx?.date);
+  return withYearsAgo(cap, today ? { ...dated, today } : dated, stationYear(ctx?.date));
 }
 
 // Direct-call variant for the non-agentic segment path (pool mode, where the
@@ -86,8 +104,8 @@ export async function fetchSegmentData(cap: any, ctx: any, state: any): Promise<
   if (typeof cap?.toolFn !== 'function') return null;
   const services = buildStationServices();
   try {
-    const p = Promise.resolve(cap.toolFn(ctx, state, services, cap.config, {}));
-    return await withTimeout(p, 8000);
+    const p = Promise.resolve(cap.toolFn(spokenContext(ctx), state, services, cap.config, {}));
+    return withSkillDate(cap, ctx, repairLegacySkillData(cap, await withTimeout(p, 8000)));
   } catch (err: any) {
     return { error: err?.message || String(err) };
   }

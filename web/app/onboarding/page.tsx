@@ -12,16 +12,14 @@ import WizardShell from '@/components/onboarding/WizardShell';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || '/api';
 
-type Status = { needsSetup: boolean; setupCompletedAt: string | null };
+type Status = { needsSetup: boolean; setupCompletedAt: string | null; hosted?: boolean };
 
-// `?rerun=1` re-opens the wizard on a station that is already set up — the
-// "already set up" card below links to it. Nothing is bypassed by the flag:
-// WizardShell still gates on ADMIN_USER/ADMIN_PASS exactly as it does on a
-// first run, and POST /onboarding/save is admin-gated on the controller. It
-// only decides which of the two views this page renders, so a re-run is worth
-// no more than reloading the page.
+// rerun=1 reopens the wizard; WizardShell and the save endpoint still require admin authentication.
 function SetupPageInner() {
-  const rerun = useSearchParams().get('rerun') === '1';
+  const params = useSearchParams();
+  const rerun = params.get('rerun') === '1';
+  // A stage to open on (useWizard.ts openingStep); an unknown one is the first.
+  const startAt = params.get('step');
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,7 +41,10 @@ function SetupPageInner() {
     );
   }
   if (!status) return <div role="status" className="p-8 text-sm text-ink/60">Loading…</div>;
-  if (status.needsSetup || rerun) return <WizardShell />;
+  if (status.needsSetup || rerun) {
+    // Never finished before: the wizard may offer guesses over its defaults.
+    return <WizardShell hosted={status.hosted === true} fresh={!status.setupCompletedAt} startAt={startAt} />;
+  }
 
   // Setup already complete.
   return (

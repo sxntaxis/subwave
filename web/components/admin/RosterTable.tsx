@@ -1,9 +1,5 @@
 'use client';
 
-// The "list" half of the cards/list toggle on /admin/skills, /admin/shows and
-// /admin/personas. Hand-rolled in the house table style (StatsPanel, DashPanel)
-// rather than pulling in a table dependency. The whole row is the edit target,
-// and any control inside it still acts in place.
 
 import type { ReactNode } from 'react';
 import { useRef } from 'react';
@@ -115,8 +111,8 @@ export function RosterTable<R>({
                   className={cn(
                     'caption border-b border-ink px-2 py-1.5 whitespace-nowrap',
                     // Sticky so the header survives a long roster scrolling
-                    // under it; the card background masks the rows.
-                    'sticky top-0 z-[1] bg-[var(--card-bg)]',
+                    // under it; the bar's opaque fill masks the rows.
+                    'sticky top-0 z-[1] bg-bar',
                     c.align === 'right' && 'text-right',
                     c.align === 'center' && 'text-center',
                     c.className,

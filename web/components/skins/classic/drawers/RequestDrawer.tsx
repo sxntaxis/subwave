@@ -5,11 +5,12 @@ import { AnimatePresence, m } from 'motion/react';
 import { ArrowUpRight, Radio } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import type { NowPlayingTrack, RequestResult, StationContext } from '@/lib/types';
+import { isRefusedOutcome, requestResultLabel } from '@/lib/request-outcome';
 import { REQUEST_NAME_MAX } from '@/lib/schemas.generated';
 
 const SUCCESS_HOLD_MS = 2800;
 const POLL_INTERVAL_MS = 1500;
-const POLL_DEADLINE_MS = 60000;
+const POLL_DEADLINE_MS = 60_000;
 
 // Rules every 30px, as an arbitrary Tailwind `bg-[…]` utility because inline
 // styles are banned project-wide. The textarea's `leading-[30px]` must match
@@ -97,13 +98,16 @@ export interface RequestDrawerProps {
   onClose?: () => void;
   nowPlaying: NowPlayingTrack | null;
   context: StationContext | null;
+  /** Requests are closed right now (lib/requestsOpen.ts): the line shown in
+   *  place of the slip, so a listener learns it before writing one. */
+  closedMessage?: string | null;
 }
 
 export default function RequestDrawer({
   requestText, setRequestText,
   requesterName, setRequesterName,
   isSubmitting, onSubmit, onPoll, onClose,
-  nowPlaying, context,
+  nowPlaying, context, closedMessage = null,
 }: RequestDrawerProps) {
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   // Null while idle. On accept it holds a `pending` success card with the
@@ -145,12 +149,13 @@ export default function RequestDrawer({
           ack: data.ack || prev?.ack,
           track: data.track,
           queuePosition: data.queuePosition,
+          outcome: data.outcome,
         }));
         scheduleClose();
         return;
       }
       if (data?.status === 'failed') {
-        setResult({ success: false, message: data.message || 'No match — try different words.' });
+        setResult({ success: false, outcome: data.outcome, message: data.message || 'No match — try different words.' });
         return;
       }
       if (data?.status === 'unknown') { scheduleClose(); return; }
@@ -206,6 +211,33 @@ export default function RequestDrawer({
           >
             <SuccessCard result={result} />
           </m.div>
+        ) : closedMessage ? (
+          <m.div
+            key="closed"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.12 }}
+          >
+            <div className="border border-ink bg-field/40 shadow-[3px_3px_0_var(--separator-strong)]">
+              <div className="flex items-center justify-between border-b border-ink px-3.5 py-2">
+                <span className="inline-flex items-center gap-2">
+                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-muted" />
+                  <span className="v3-tab-num text-[9px] tracking-[0.34em] text-ink uppercase">Line closed</span>
+                </span>
+                <span className="v3-tab-num inline-flex items-center gap-1.5 text-[9px] tracking-[0.34em] text-muted uppercase">
+                  <Radio size={11} strokeWidth={1.75} />
+                  Request slip
+                </span>
+              </div>
+              <p
+                role="status"
+                className="px-3.5 py-4 [font-family:var(--font-display),Georgia,serif] text-[16px] leading-snug text-ink italic"
+              >
+                {closedMessage}
+              </p>
+            </div>
+          </m.div>
         ) : (
           <m.div
             key="form"
@@ -235,8 +267,6 @@ export default function RequestDrawer({
                 <label className="mb-2 block text-[9px] tracking-[0.3em] text-muted uppercase">
                   Dear DJ —
                 </label>
-                {/* The textarea is borderless and transparent so only the
-                    ruled paper below shows through. */}
                 <div className={cn('relative border-l-2 border-l-vermilion pl-3', RULED_PAPER)}>
                   <textarea
                     ref={taRef}
@@ -318,7 +348,8 @@ interface SuccessCardProps {
 }
 
 function SuccessCard({ result }: SuccessCardProps) {
-  const { ack, track, queuePosition, pending, requestText } = result;
+  const { ack, track, queuePosition, pending, requestText, outcome } = result;
+  const refused = isRefusedOutcome(outcome);
   return (
     <div className="py-2">
       <div className="mb-[14px] flex items-center gap-2 text-[9px] tracking-[0.4em] text-vermilion uppercase">
@@ -328,7 +359,7 @@ function SuccessCard({ result }: SuccessCardProps) {
           )}
           <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-vermilion" />
         </span>
-        {pending ? 'On the wire' : track ? 'Queued' : 'Answered'}
+        {requestResultLabel(result)}
       </div>
 
       {ack && (
@@ -337,13 +368,10 @@ function SuccessCard({ result }: SuccessCardProps) {
         </div>
       )}
 
-      {/* Skipped entirely on a resolved-but-no-track outcome (a conversational
-          reply, not a music request): the ack quote above carries the whole
-          answer, and an empty title/artist pair would read as a broken card. */}
       {(pending || track) && (
         <m.div layout className="border-y border-soft-border py-4">
           <div className="mb-1.5 text-[9px] tracking-[0.3em] text-muted uppercase">
-            {pending ? 'The DJ is digging' : 'Now in the booth'}
+            {pending ? 'The DJ is digging' : refused ? 'Your requested track' : 'Now in the booth'}
           </div>
           <AnimatePresence mode="wait" initial={false}>
             <m.div

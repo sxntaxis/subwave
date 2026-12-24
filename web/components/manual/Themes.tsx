@@ -19,7 +19,7 @@ const EXAMPLE_THEME = `{
   }
 }`;
 
-// The six faces the controller ships. Kept here so the copy below and the list
+// The eight faces the controller ships. Kept here so the copy below and the list
 // stay in lockstep with components/skins/index.ts.
 const SKINS = [
   {
@@ -32,19 +32,27 @@ const SKINS = [
   },
   {
     name: 'Drift',
-    blurb: 'Ninety percent weather, ten percent type — the cover art blooms out to fill the room.',
+    blurb: 'Ninety percent weather, ten percent type — the cover art blooms out to fill the room. Press F to unfocus: the page gives way to a kaleidoscope of the cover\u2019s colours that moves with the music.',
   },
   {
-    name: 'Subamp',
-    blurb: "A compact modular player — deck, booth and log stacked like it's 1998, with a live spectrum analyzer.",
+    name: 'Glass',
+    blurb: 'The title and artist drift across the room as a wall of very large type, fogged over the cover. One big glass lens in the middle clears the fog and bends the type passing behind it, and pressing it tunes you in. The lens kicks with the track, and a song\u2019s lyrics are pulled through it a word at a time. Press F to dive: the type fills the room, the sleeves just played and coming up hang in the fog, and the lens follows your pointer, or reads the lyrics by itself. Lite mode swaps the glass for a plain ring and stills the type.',
   },
   {
     name: 'TTY',
-    blurb: 'The station as a live process — panes and a status line, everything tailing like a terminal.',
+    blurb: 'The station as a live process — panes, an ASCII cover and a scope, everything tailing like a terminal. Press F and the window becomes an ANSI landscape for the hour and the weather, playing along with the music.',
   },
   {
     name: 'Platter',
     blurb: 'The flagship vinyl face — a reference turntable is the interface, needle tracking and all.',
+  },
+  {
+    name: 'AXO-1',
+    blurb: 'A hi-fi stack drawn at 30° isometric — the power switch, volume knob and keys in the drawing are the controls, and the lines ink in when you tune in.',
+  },
+  {
+    name: 'Cipher-3',
+    blurb: 'A rotor cipher machine — the lampboard spells the song one letter per beat, rotor I is the volume, and a request is typed on its keys, enciphered as you go.',
   },
 ];
 
@@ -79,7 +87,7 @@ export default function Themes() {
 
       <section className="bs-section">
         <p className="bs-eyebrow">THE SKINS</p>
-        <h2>Six faces ship in the box.</h2>
+        <h2>Eight faces ship in the box.</h2>
         <p>
           Each skin is a completely different full-screen layout built on the
           same core. The station-wide pick is a contact sheet in admin
@@ -132,9 +140,12 @@ export default function Themes() {
           lets a listener choose a different theme <em>and</em> a different skin
           for their own browser. The choice is saved locally and beats the
           station-wide pick until they clear it; a{' '}
-          <em>Use station default</em> / <em>Use station skin</em> row drops them
-          back to whatever the operator is running. The same menu carries the
-          per-browser lite-mode toggle.
+          <em>Use station default</em> / <em>Use station skin</em> button on each
+          section&rsquo;s heading drops them back to whatever the operator is
+          running. The same menu carries the per-browser <em>Lite mode</em>{' '}
+          toggle; a kiosk can pin it from its start URL with{' '}
+          <code>?lite=1</code>, which that browser keeps until{' '}
+          <code>?lite=0</code>.
         </p>
         <p className="text-muted">
           The skin picker only appears when the build ships more than one skin
@@ -158,9 +169,9 @@ export default function Themes() {
           <li><strong>Vinyl</strong> &mdash; warm record sleeve: sepia paper, deep brown ink, mustard accent.</li>
           <li><strong>Cyberpunk</strong> &mdash; near-black neon: graphite base, cyan ink, hot pink accent.</li>
           <li><strong>Blueprint</strong> &mdash; drafting-table cobalt: chalk-white linework, a bright azure accent.</li>
-          <li><strong>Flare</strong> &mdash; hazard-orange flood: a full high-vis field, near-black ink, ultra-bold grotesque.</li>
+          <li><strong>Phosphor</strong> &mdash; a lab oscilloscope at night: green phosphor ink on black glass, amber for anything live, scanlines and a glow on every bright stroke.</li>
           <li><strong>Recon</strong> &mdash; field-ops poster: warm khaki stock, a hot-orange grid and accent.</li>
-          <li><strong>Signal</strong> &mdash; concrete monochrome: mid-gray press field, near-black ink. No colour, all signal.</li>
+          <li><strong>Riso</strong> &mdash; a two-drum duplicator print: blue and fluorescent pink on uncoated stock, a halftone screen, and the pink drum printing a couple of pixels off.</li>
         </ul>
         <p className="text-muted">
           The palette recolours both the player <em>and</em> the admin console,
@@ -213,7 +224,7 @@ export default function Themes() {
 
       <section className="bs-section">
         <p className="bs-eyebrow">THE TOKEN MAP</p>
-        <h2>Sixteen knobs, no surprises.</h2>
+        <h2>Twenty knobs, no surprises.</h2>
         <p>
           A theme writes a fixed set of CSS variables onto <code className="bs-code-inline">&lt;html&gt;</code>.
           Any other key in your JSON is silently dropped, so a malformed theme can&rsquo;t
@@ -223,12 +234,12 @@ export default function Themes() {
           <code className="bs-code-inline">--accent</code> when omitted.
         </p>
         <ul className="bs-list">
-          <li><strong>Surface</strong> &mdash; <code className="bs-code-inline">--bg</code> page background (&ldquo;paper&rdquo;), <code className="bs-code-inline">--surface</code> raised card fill, <code className="bs-code-inline">--surface-border</code> its border, <code className="bs-code-inline">--field</code> input/textarea fill.</li>
+          <li><strong>Surface</strong> &mdash; <code className="bs-code-inline">--bg</code> page background (&ldquo;paper&rdquo;), <code className="bs-code-inline">--surface</code> raised card fill, <code className="bs-code-inline">--surface-border</code> its border, <code className="bs-code-inline">--field</code> the player&rsquo;s input fill and the troughs behind meters. The admin console&rsquo;s inputs pick their own fill and outline to stay readable on a card; <code className="bs-code-inline">--field-admin</code> and <code className="bs-code-inline">--input-admin</code> override them, and most themes leave both out.</li>
           <li><strong>Text</strong> &mdash; <code className="bs-code-inline">--ink</code> main text, <code className="bs-code-inline">--muted</code> secondary text, <code className="bs-code-inline">--ink-faint</code> the third, faintest rung.</li>
           <li><strong>Accent</strong> &mdash; <code className="bs-code-inline">--accent</code> the station&rsquo;s accent (active states, on-air pill, focus rings), <code className="bs-code-inline">--accent-2</code> a genuinely different second ink (charts, secondary marks), <code className="bs-code-inline">--accent-soft</code> the accent tinted well into the paper.</li>
           <li><strong>Structure</strong> &mdash; <code className="bs-code-inline">--line</code> crisp hairline, <code className="bs-code-inline">--soft-border</code> the softer hairline between sections, <code className="bs-code-inline">--overlay</code> translucent wash for hover and modal scrims.</li>
           <li><strong>Type</strong> &mdash; <code className="bs-code-inline">--display-font</code> / <code className="bs-code-inline">--mono-font</code>, each a curated id (not a free font string).</li>
-          <li><strong>Texture</strong> &mdash; <code className="bs-code-inline">--grain</code>, the paper-grain strength, 0&ndash;1.</li>
+          <li><strong>Texture</strong> &mdash; <code className="bs-code-inline">--grain</code>, the paper-grain strength, 0&ndash;1. <code className="bs-code-inline">--texture</code> lays a pattern over the player (<code className="bs-code-inline">scanline</code> or <code className="bs-code-inline">halftone</code>), and <code className="bs-code-inline">--finish</code> runs a filter over everything the skin draws: <code className="bs-code-inline">bloom</code> glows light ink into a dark ground, <code className="bs-code-inline">misregister</code> prints an accent-coloured ghost under dark ink on light paper. Both are off when omitted, both touch the player only, never the admin console, and lite mode drops the finish. Safari and every iOS browser skip it too: WebKit runs that filter on the CPU over the whole player on every frame, so they keep the texture alone.</li>
         </ul>
         <p>
           Any CSS colour value works: hex, <code className="bs-code-inline">rgb()</code>,{' '}

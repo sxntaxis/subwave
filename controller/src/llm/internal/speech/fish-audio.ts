@@ -1,18 +1,15 @@
-// Fish Audio managed cloud TTS provider.
-//
-// Fish is a peer of OpenAI and ElevenLabs under SUB/WAVE's existing `cloud`
-// engine, but its wire protocol is provider-specific: model selection is a
-// required header, voices are `reference_id` values, and successful responses
-// stream raw audio bytes. Keep those details here so cloud-speech.ts remains the
-// provider dispatcher rather than growing Fish request logic inline.
+// Fish requires a model header and reference_id voices, and streams raw audio bytes.
+// Keep its protocol here; cloud-speech.ts dispatches providers.
 
 import { open, rename, unlink } from 'node:fs/promises';
+import { mpegLayer3FrameLength, mp3FrameOffset } from '../../../audio/mp3-frames.js';
 import { resolveTtsOutPath } from '../../../audio/tts-out.js';
 import { fetchWithTimeout } from '../../../util/fetch-timeout.js';
+import { FISH_AUDIO_ID_MAX } from '../../../schemas/onboarding.js';
 
-export const FISH_API_ORIGIN = 'https://api.fish.audio';
+const FISH_API_ORIGIN = 'https://api.fish.audio';
 export const FISH_DEFAULT_MODEL = 's2.1-pro';
-export const FISH_LATENCIES = ['low', 'normal', 'balanced'] as const;
+const FISH_LATENCIES = ['low', 'normal', 'balanced'] as const;
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_RETRY_DELAYS_MS = [250, 750] as const; // three total attempts
@@ -80,15 +77,15 @@ function finiteInRange(value: unknown, fallback: number, min: number, max: numbe
 
 function cleanHeaderValue(value: unknown, field: string): string {
   const v = String(value || '').trim();
-  if (!v || v.length > 100 || /[\r\n]/.test(v)) {
-    throw new Error(`Fish Audio ${field} must be 1-100 characters`);
+  if (!v || v.length > FISH_AUDIO_ID_MAX || /[\r\n]/.test(v)) {
+    throw new Error(`Fish Audio ${field} must be 1-${FISH_AUDIO_ID_MAX} characters`);
   }
   return v;
 }
 
 function cleanReferenceId(value: unknown): string {
   const v = String(value || '').trim();
-  if (!v || v.length > 100) throw new Error('Fish Audio reference_id must be 1-100 characters');
+  if (!v || v.length > FISH_AUDIO_ID_MAX) throw new Error(`Fish Audio reference_id must be 1-${FISH_AUDIO_ID_MAX} characters`);
   return v;
 }
 
@@ -177,47 +174,6 @@ function assertMp3Response(res: Response): void {
   if (!accepted) {
     throw new Error(`Fish Audio returned non-MP3 content (${contentType || 'missing content-type'})`);
   }
-}
-
-function mpegLayer3FrameLength(header: Buffer, offset: number): number | null {
-  if (offset + 4 > header.length) return null;
-  const b0 = header[offset];
-  const b1 = header[offset + 1];
-  const b2 = header[offset + 2];
-  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return null;
-  const versionBits = (b1 >> 3) & 0x03;
-  const layerBits = (b1 >> 1) & 0x03;
-  const bitrateIndex = (b2 >> 4) & 0x0f;
-  const sampleRateIndex = (b2 >> 2) & 0x03;
-  const padding = (b2 >> 1) & 0x01;
-  // Reserved MPEG version/layer/sample-rate values and free/bad bitrates are
-  // not sufficient evidence of playable MP3 data.
-  if (versionBits === 1 || layerBits !== 1 || bitrateIndex === 0 || bitrateIndex === 15 || sampleRateIndex === 3) {
-    return null;
-  }
-  const mpeg1 = versionBits === 3;
-  const bitrateKbps = (mpeg1
-    ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
-    : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160])[bitrateIndex];
-  const sampleRates = versionBits === 3
-    ? [44100, 48000, 32000]
-    : versionBits === 2
-      ? [22050, 24000, 16000]
-      : [11025, 12000, 8000];
-  const sampleRate = sampleRates[sampleRateIndex];
-  return Math.floor(((mpeg1 ? 144 : 72) * bitrateKbps * 1000) / sampleRate) + padding;
-}
-
-function mp3FrameOffset(probe: Buffer): number | null {
-  if (probe.length >= 3 && probe.subarray(0, 3).toString('ascii') === 'ID3') {
-    if (probe.length < 10) return null;
-    const sizeBytes = probe.subarray(6, 10);
-    if ([...sizeBytes].some(v => (v & 0x80) !== 0)) return null;
-    const tagSize = ((sizeBytes[0] << 21) | (sizeBytes[1] << 14) | (sizeBytes[2] << 7) | sizeBytes[3]) >>> 0;
-    const footerSize = probe[3] === 4 && (probe[5] & 0x10) !== 0 ? 10 : 0;
-    return 10 + tagSize + footerSize;
-  }
-  return 0;
 }
 
 function assertPlayableMp3Prefix(probe: Buffer, totalBytes: number): void {
@@ -318,7 +274,7 @@ export function normalizeFishVoices(payload: unknown): FishVoice[] {
     const row = item as Record<string, unknown>;
     if (row.type !== 'tts' || row.state !== 'trained') continue;
     const id = typeof row._id === 'string' ? row._id.trim() : '';
-    if (!id || id.length > 100 || seen.has(id)) continue;
+    if (!id || id.length > FISH_AUDIO_ID_MAX || seen.has(id)) continue;
     seen.add(id);
     const label = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : id;
     const description = typeof row.description === 'string' ? row.description.trim() : '';

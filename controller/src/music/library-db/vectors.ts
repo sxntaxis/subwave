@@ -3,7 +3,7 @@
 
 import { requireDb } from './handle.js';
 import { queryKnn } from './knn-query.mjs';
-export { queryKnn } from './knn-query.mjs';
+export { queryKnn, VEC_KNN_MAX_K } from './knn-query.mjs';
 
 export interface KnnHit {
   id: string;
@@ -128,12 +128,6 @@ export function setMapCoordsBulk(coords: { id: string; x: number; y: number }[])
     for (const c of list) stmt.run(c.x, c.y, c.id);
   });
   tx(coords);
-}
-
-export function mapCoordsCount(): number {
-  return (requireDb().prepare('SELECT COUNT(*) AS n FROM tracks WHERE map_x IS NOT NULL').get() as {
-    n: number;
-  }).n;
 }
 
 export function getMapProjectionMeta(): { algo: string; space: string; count: number; setAt: string } | null {

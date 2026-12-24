@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useMemo, useState } from 'react';
 import { cn } from '@/lib/cn';
+import { showBlurb } from '@/lib/showBlurb';
 import { fmtClockMinute, normalizeStationLocale, zonedDayHour } from '@/lib/format';
 import type {
   ActiveShow,
@@ -13,6 +14,8 @@ import type {
   StationContext,
 } from '@/lib/types';
 import { useStationClient } from '@/lib/stationClient';
+import { shownHour } from '@/lib/scheduleClock';
+import { usePlayerFeed } from '@/components/player/PlayerCore';
 
 const DAY_LABELS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 
@@ -37,9 +40,8 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-function fmtHourRange(start: number, end: number, locale: StationLocale): string {
-  return `${fmtHour(start, locale)} – ${fmtHour((end + 1) % 24, locale)}`;
-}
+/** Formats a station hour of station day `day` (24 = that day's end). */
+type HourLabel = (day: number, hour: number, edge?: 'start' | 'end') => string;
 
 function fmtHour(start: number, locale: StationLocale): string {
   if (locale === 'en-US') {
@@ -86,6 +88,11 @@ export default function ScheduleDrawer({ activeShow, context }: ScheduleDrawerPr
   const [viewDay, setViewDay] = useState<number>(() => new Date().getDay());
   // Stops the auto-sync below so a manual day pick sticks across ticks.
   const [userPickedDay, setUserPickedDay] = useState(false);
+  // The listener's Appearance-menu clock (lib/clockZone.ts). In local mode the
+  // feed's `timezone` is their own zone; rows, days and the "now" highlight
+  // stay station hours either way, and only the labels convert.
+  const { clockZone, timezone: listenerTz } = usePlayerFeed();
+  const localTime = clockZone === 'local' && listenerTz != null;
 
   useEffect(() => {
     let cancelled = false;
@@ -160,12 +167,18 @@ export default function ScheduleDrawer({ activeShow, context }: ScheduleDrawerPr
 
   const hasAnyShow = data.shows.length > 0;
   const locale = normalizeStationLocale(data.locale);
+  const stationTz = data.timezone ?? null;
+  const shownTz = localTime ? listenerTz : stationTz;
+  const hourLabel: HourLabel = localTime
+    ? (day, hour, edge = 'start') => shownHour(now, stationTz, listenerTz, day, today, hour, locale, edge)
+    : (_day, hour) => fmtHour(hour % 24, locale);
   if (!hasAnyShow) {
     return (
       <div className="grid gap-6">
         <StationHeader
           now={now}
-          timezone={data.timezone ?? null}
+          timezone={shownTz}
+          localTime={localTime}
           locale={locale}
           location={context?.weather?.location ?? null}
         />
@@ -182,11 +195,12 @@ export default function ScheduleDrawer({ activeShow, context }: ScheduleDrawerPr
     <div className="grid gap-6">
       <StationHeader
         now={now}
-        timezone={data.timezone ?? null}
+        timezone={shownTz}
+        localTime={localTime}
         locale={locale}
         location={context?.weather?.location ?? null}
       />
-      <OnNowCard onNow={onNow} activeShow={activeShow} locale={locale} />
+      <OnNowCard onNow={onNow} activeShow={activeShow} until={onNow ? hourLabel(today, onNow.endHour + 1, 'end') : ''} />
 
       <section>
         <SectionLabel>
@@ -203,7 +217,11 @@ export default function ScheduleDrawer({ activeShow, context }: ScheduleDrawerPr
                 key={`${viewDay}-${slot.hour}`}
                 slot={slot}
                 isNow={viewDay === today && slot.hour <= currentHour && currentHour <= slot.endHour}
-                locale={locale}
+                time={
+                  slot.hour === slot.endHour
+                    ? hourLabel(viewDay, slot.hour)
+                    : `${hourLabel(viewDay, slot.hour)} – ${hourLabel(viewDay, slot.endHour + 1, 'end')}`
+                }
               />
             ))}
           </ul>
@@ -225,11 +243,14 @@ export default function ScheduleDrawer({ activeShow, context }: ScheduleDrawerPr
 function StationHeader({
   now,
   timezone,
+  localTime,
   locale,
   location,
 }: {
   now: Date;
   timezone: string | null;
+  /** The listener chose their own clock: label it theirs, not the station's. */
+  localTime: boolean;
   locale: StationLocale;
   location: string | null;
 }) {
@@ -238,7 +259,7 @@ function StationHeader({
   return (
     <section className="flex items-end justify-between gap-4 border-b border-separator-soft pb-3">
       <div>
-        <div className="text-[9px] tracking-[0.3em] text-muted uppercase">Station time</div>
+        <div className="text-[9px] tracking-[0.3em] text-muted uppercase">{localTime ? 'Your time' : 'Station time'}</div>
         <div className="v3-tab-num mt-1 text-2xl leading-none font-semibold text-ink">
           {time}
         </div>
@@ -253,26 +274,9 @@ function StationHeader({
   );
 }
 
-/**
- * Whether a clamped block is actually cut off.
- *
- * The affordance only earns its place when the text overflows, so this
- * measures rather than guesses: a two-word topic must not grow a "more"
- * button. Measurement happens only while COLLAPSED — expanding removes the
- * clamp, so `scrollHeight === clientHeight` there and a live measurement
- * would immediately report "fits" and pull the control out from under the
- * finger that just used it. The last collapsed reading therefore stands for
- * the whole expanded pass. Re-measures on resize (the drawer is a sheet that
- * changes width) and whenever the text itself changes.
- *
- * The handle is a CALLBACK ref held in state, not a `useRef`, and that is
- * load-bearing: finding overflow swaps `ExpandableText`'s root from a `<div>`
- * to a `<button>`, so React unmounts the measured span and mounts a fresh
- * one. With an object ref the effect's deps would not have changed, so it
- * would never re-run — leaving the ResizeObserver attached to a node that had
- * left the DOM, and every later width change unmeasured. The node itself is
- * therefore a dependency, and the observer follows the live span.
- */
+/** Measure overflow only while collapsed; expansion removes the clamp, so retain the last reading. A
+ * callback ref tracks the span when its parent switches between div and button, keeping the
+ * ResizeObserver on the live node. */
 function useClampOverflow(text: string, expanded: boolean) {
   const [node, setNode] = useState<HTMLSpanElement | null>(null);
   const [overflows, setOverflows] = useState(false);
@@ -283,11 +287,8 @@ function useClampOverflow(text: string, expanded: boolean) {
     const measure = () => setOverflows(node.scrollHeight - node.clientHeight > 1);
     measure();
     let cancelled = false;
-    // A web font landing late re-flows the text without resizing the box, so
-    // the observer below cannot see it: at `line-clamp-3` the height is
-    // already pinned to three lines, and a 3→4 line growth changes nothing it
-    // watches. That is exactly the case where the affordance is needed and
-    // would silently never appear, so measure once more when the faces are in.
+    // Font loading can change overflow without resizing the clamped box. Measure again when fonts
+    // are ready.
     const fonts: FontFaceSet | undefined = document.fonts;
     if (fonts) {
       fonts.ready.then(
@@ -312,16 +313,8 @@ function useClampOverflow(text: string, expanded: boolean) {
   return { ref: setNode, overflows };
 }
 
-/**
- * A show topic, clamped until tapped.
- *
- * The whole paragraph is the control (that is the gesture #1621 asks for), so
- * it is a real `<button>` with `aria-expanded` — keyboard reachable, and
- * announced as a collapsed/expanded disclosure rather than as decorative
- * text. When the text fits it renders as a plain block with no control at
- * all. Clamping is visual only: the full topic is in the DOM either way, so a
- * screen reader never loses the tail.
- */
+/** Clamping is visual only; screen readers retain the full topic. Render a disclosure button only
+ * when the text overflows. */
 function ExpandableText({
   text,
   clampClass,
@@ -520,9 +513,10 @@ function AvatarThumb({ avatar, name, tier }: { avatar: string; name: string; tie
 function OnNowCard(props: {
   onNow: { show: ScheduleShow; persona: SchedulePersona | null; endHour: number } | null;
   activeShow: ActiveShow | null;
-  locale: StationLocale;
+  /** When the block ends, already in the listener's chosen clock. */
+  until: string;
 }) {
-  const { onNow, activeShow, locale } = props;
+  const { onNow, activeShow, until } = props;
   const client = useStationClient();
   if (!onNow) {
     return (
@@ -548,14 +542,11 @@ function OnNowCard(props: {
   const guestNames = (activeShow?.guests || []).map(g => g?.name).filter(Boolean);
   return (
     <section>
-      <SectionLabel>On now · until {fmtHour((onNow.endHour + 1) % 24, locale)}</SectionLabel>
+      <SectionLabel>On now · until {until}</SectionLabel>
       <div className="flex gap-4 border border-separator-strong p-4">
         <AvatarThumb avatar={avatar} name={personaName} tier="lg" />
         <div className="min-w-0 flex-1">
-          {/* Keyed on the show so the hour rolling over resets both
-              disclosures. Without it the card keeps its identity across the
-              change and the incoming show arrives with its topic already
-              expanded, under the outgoing DJ's opened panel. */}
+          {/* Reset disclosures when the on-air show changes. */}
           <PersonaName
             key={`persona-${onNow.show.id}`}
             persona={onNow.persona}
@@ -570,10 +561,10 @@ function OnNowCard(props: {
           <div className="mt-0.5 text-lg leading-tight font-semibold">
             {onNow.show.name}
           </div>
-          {onNow.show.topic && (
+          {showBlurb(onNow.show) && (
             <ExpandableText
               key={`topic-${onNow.show.id}`}
-              text={onNow.show.topic}
+              text={showBlurb(onNow.show)}
               clampClass="line-clamp-3"
               className="mt-1.5 text-xs leading-relaxed text-muted"
             />
@@ -584,11 +575,10 @@ function OnNowCard(props: {
   );
 }
 
-function ScheduleRow({ slot, isNow, locale }: { slot: Slot; isNow: boolean; locale: StationLocale }) {
+function ScheduleRow({ slot, isNow, time }: { slot: Slot; isNow: boolean; time: string }) {
   const client = useStationClient();
   const personaName = slot.persona?.name || (slot.show ? 'Host' : null);
   const avatar = client.resolve(slot.persona?.avatar || '');
-  const time = slot.hour === slot.endHour ? fmtHour(slot.hour, locale) : fmtHourRange(slot.hour, slot.endHour, locale);
   return (
     <li
       className={cn(
@@ -615,9 +605,9 @@ function ScheduleRow({ slot, isNow, locale }: { slot: Slot; isNow: boolean; loca
                 truncateName
               />
             )}
-            {slot.show.topic && (
+            {showBlurb(slot.show) && (
               <ExpandableText
-                text={slot.show.topic}
+                text={showBlurb(slot.show)}
                 clampClass="line-clamp-2"
                 className="mt-1 text-[11px] leading-relaxed text-muted"
               />

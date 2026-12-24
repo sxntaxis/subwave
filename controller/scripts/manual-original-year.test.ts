@@ -4,9 +4,10 @@
 
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTempDir } from './test-utils/temp-dir.js';
 
 const stateDir = mkdtempSync(join(tmpdir(), 'subwave-manual-era-'));
 process.env.STATE_DIR = stateDir;
@@ -18,9 +19,9 @@ const { resolveEraYear } = await import('../src/music/show-filter.js');
 await db.open({ embeddingDim: 768, adoptStoredDim: true });
 await library.load();
 
-after(() => {
+after(async () => {
   db.close?.();
-  rmSync(stateDir, { recursive: true, force: true });
+  await removeTempDir(stateDir);
 });
 
 // One reissue-anthology track, shaped like the report: a 1964 Stax single on a
@@ -383,11 +384,16 @@ test('migration 22 backfills the refresh marker ONLY where the era text changed'
   // v23 — the indexes reference the columns, so they go first.
   d.prepare(`DROP INDEX IF EXISTS idx_tracks_album_id`).run();
   d.prepare(`DROP INDEX IF EXISTS idx_tracks_artist_id`).run();
+  // The counts line's covering index (an open-time accelerator) names both too.
+  d.prepare(`DROP INDEX IF EXISTS idx_tracks_overview`).run();
   d.prepare(`ALTER TABLE tracks DROP COLUMN album_id`).run();
   d.prepare(`ALTER TABLE tracks DROP COLUMN artist_id`).run();
   d.prepare(`ALTER TABLE tracks DROP COLUMN tail_start_ms`).run();       // v25
   d.prepare(`ALTER TABLE tracks DROP COLUMN lead_silence_ms`).run();     // v24
   d.prepare(`ALTER TABLE tracks DROP COLUMN tail_silence_ms`).run();
+  // v27 — derived indexes/triggers must also be absent in a genuine v21 DB.
+  db.runDdl(d, `DROP TRIGGER tracks_moods_insert; DROP TRIGGER tracks_moods_update;
+    DROP TRIGGER tracks_moods_delete; DROP TABLE track_moods; DROP INDEX idx_tracks_energy;`);
   d.pragma('user_version = 21');
   db.close();
   await db.open({ embeddingDim: 768, adoptStoredDim: true });

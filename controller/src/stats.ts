@@ -8,8 +8,14 @@
 // helpers below roll those rings (plus the DJ-log ring) into the shape the
 // /stats route returns.
 
+import { LLM_PROVIDER_CATALOG, llmProviderEntry } from './schemas/providers.js';
+import { lookupPrice, pricingIndex, scheduleStalePriceRefresh, type ModelPrice, type PriceIndex } from './llm-pricing.js';
+import { sentAwayFromVendor } from './llm/provider.js';
+
 const MAX_TTS_CALLS = 120;
 export const ttsCalls: any[] = [];
+const MAX_SHORTLIST_PICKS = 40;
+export const shortlistPicks: any[] = [];
 
 // Recorded by audio/tts.js on every speak(): one entry per spoken segment,
 // success or failure, including whether the engine fell back to a local one.
@@ -20,6 +26,11 @@ export const ttsCalls: any[] = [];
 export function recordTts(call: any) {
   ttsCalls.unshift(call);
   if (ttsCalls.length > MAX_TTS_CALLS) ttsCalls.length = MAX_TTS_CALLS;
+}
+
+export function recordShortlistPick(call: any) {
+  shortlistPicks.unshift(call);
+  if (shortlistPicks.length > MAX_SHORTLIST_PICKS) shortlistPicks.length = MAX_SHORTLIST_PICKS;
 }
 
 // --- generic helpers ----------------------------------------------------
@@ -49,6 +60,17 @@ function latencyStats(values) {
   };
 }
 
+export function summarizeShortlistPicks(calls: any[]) {
+  const primary = calls.filter(call => call.primary && typeof call.ms === 'number');
+  const latency = latencyStats(primary.map(call => call.ms));
+  // Five completed primary picks avoids treating a cold-start outlier as a
+  // station characteristic. 30s is deliberately conservative until then.
+  const warningMs = primary.length >= 5
+    ? Math.max(30_000, Math.ceil((latency.p95 * 1.5) / 1000) * 1000)
+    : 30_000;
+  return { count: primary.length, latency, warningMs, warmingUp: primary.length < 5 };
+}
+
 // --- cost estimation ----------------------------------------------------
 
 // Rough per-1M-token USD pricing for the cloud providers SUB/WAVE can be
@@ -56,43 +78,130 @@ function latencyStats(values) {
 // estimate, not a bill). Local Ollama is free; anything unmatched is reported
 // `priced: false` so the UI can flag the total as partial rather than imply $0.
 const PRICING = [
-  { provider: 'anthropic', match: 'opus',        in: 15,    out: 75 },
-  { provider: 'anthropic', match: 'sonnet',      in: 3,     out: 15 },
-  { provider: 'anthropic', match: 'haiku',       in: 1,     out: 5 },
-  { provider: 'openai',    match: 'gpt-4o-mini', in: 0.15,  out: 0.6 },
-  { provider: 'openai',    match: 'gpt-4o',      in: 2.5,   out: 10 },
-  { provider: 'openai',    match: 'o3',          in: 2,     out: 8 },
-  { provider: 'openai',    match: 'o1',          in: 15,    out: 60 },
-  { provider: 'google',    match: 'flash',       in: 0.075, out: 0.3 },
-  { provider: 'google',    match: 'pro',         in: 1.25,  out: 5 },
+  { provider: 'anthropic', match: 'opus',        input: 15,    output: 75 },
+  { provider: 'anthropic', match: 'sonnet',      input: 3,     output: 15 },
+  { provider: 'anthropic', match: 'haiku',       input: 1,     output: 5 },
+  { provider: 'openai',    match: 'gpt-4o-mini', input: 0.15,  output: 0.6 },
+  { provider: 'openai',    match: 'gpt-4o',      input: 2.5,   output: 10 },
+  { provider: 'openai',    match: 'o3',          input: 2,     output: 8 },
+  { provider: 'openai',    match: 'o1',          input: 15,    output: 60 },
+  { provider: 'google',    match: 'flash',       input: 0.075, output: 0.3 },
+  { provider: 'google',    match: 'pro',         input: 1.25,  output: 5 },
 ];
 
+// A gateway serves someone else's model, so it is priced as the family its
+// model id names. Only the model part is read: "openai-compatible" itself
+// names no family. Every catalogue gateway counts, so a new one is priced
+// without an edit here.
+const GATEWAYS = new Set([
+  'openai-compatible',
+  ...LLM_PROVIDER_CATALOG.filter(p => p.group === 'gateway').map(p => p.id),
+]);
+
+function gatewayFamily(model: string): string | null {
+  if (model.includes('claude')) return 'anthropic';
+  if (model.includes('gemini')) return 'google';
+  if (/gpt-|(^|[/:])o[13]($|-)/.test(model)) return 'openai';
+  return null;
+}
+
+// A gateway's own entry may key a model as SUB/WAVE writes it
+// (anthropic/claude-sonnet-4.5) or bare (Requesty's claude-sonnet-4-5), and
+// may list a routing suffix (Requesty's @eu) at its own price. An id the
+// gateway lacks is priced at its maker's, without the suffix.
+//
+// A self-hosted server (openai-compatible) has no catalogue entry of its own,
+// and its maker is only ever the family gatewayFamily names, as in the
+// built-in table: an id's org prefix (moonshotai/kimi-k2) can name a
+// models.dev provider whose list price a model run on the operator's own box
+// does not cost.
+function withoutRoute(id: string): string {
+  return id.replace(/@[^/@]*$/, '');
+}
+
+function cataloguePrice(index: PriceIndex, provider: string, model: string): ModelPrice | null {
+  const entry = llmProviderEntry(provider);
+  const own = entry?.modelsDevId ?? provider;
+  if (!GATEWAYS.has(provider)) return lookupPrice(index, own, model);
+  const cloud = entry?.kind === 'cloud';
+  const slash = model.indexOf('/');
+  const bare = model.slice(slash + 1);
+  if (cloud) {
+    for (const id of [model, bare, withoutRoute(model), withoutRoute(bare)]) {
+      const price = lookupPrice(index, own, id);
+      if (price) return price;
+    }
+  }
+  const vendor = slash < 0 || !cloud ? gatewayFamily(model) : model.slice(0, slash);
+  return vendor ? lookupPrice(index, vendor, withoutRoute(bare)) : null;
+}
+
+const CLOUD = new Set(LLM_PROVIDER_CATALOG.filter(p => p.kind === 'cloud').map(p => p.id));
+
+function isCloud(modelLabel): boolean {
+  const provider = (modelLabel || '').toLowerCase().split(':')[0];
+  return CLOUD.has(provider) && !sentAwayFromVendor(provider);
+}
+
+function tablePrice(provider: string, model: string): ModelPrice | null {
+  const family = GATEWAYS.has(provider) ? gatewayFamily(model) : provider;
+  return (family && PRICING.find(p => p.provider === family && model.includes(p.match))) || null;
+}
+
 // modelLabel is "<provider>:<model>[:…]" as built by llm/provider.js.
-export function estimateCost(modelLabel, usage) {
+export function estimateCost(modelLabel, usage, index: PriceIndex | null = pricingIndex()) {
   const label = (modelLabel || '').toLowerCase();
-  const provider = label.split(':')[0];
+  const [provider, ...rest] = label.split(':');
+  const model = rest.join(':');
   if (provider === 'ollama') return { usd: 0, priced: true };
-  const row = PRICING.find(p => p.provider === provider && label.includes(p.match));
-  if (!row) return { usd: 0, priced: false };
-  const usd = (usage.input / 1e6) * row.in + (usage.output / 1e6) * row.out;
+  const price = (index && cataloguePrice(index, provider, model)) || tablePrice(provider, model);
+  if (!price) return { usd: 0, priced: false };
+  const usd = (usage.input / 1e6) * price.input + (usage.output / 1e6) * price.output;
   return { usd, priced: true };
 }
 
 // --- LLM summary --------------------------------------------------------
 
+// A failed call that ran for the whole agent deadline: what the Dash redline
+// means by "hitting fallbacks" (#392). djAgent's own deadline is recorded at or
+// past it. A cancellation is a failure record too, carrying
+// GenerationCancelledError's message, and it counts only when its cause names
+// a deadline: the simple-segment and co-hosted pool paths cancel their djObject
+// call AT the agent deadline (it has none of its own), and their timer starts
+// before withFailover's clock, so the record can land a few ms short of it.
+// Any other cancellation is the caller walking away, not the model running slow.
+// The Leanings review has the same skew without the cancellation: it wraps its
+// djObject in withDeadline at the agent deadline, whose AgentDeadlineError is
+// recorded as-is and names the budget it enforced ("… exceeded 45000ms
+// deadline"), so a named budget at least the agent's counts as well.
+const CANCELLED_RE = /cancelled by caller/i;
+const DEADLINE_CAUSE_RE = /deadline/i;
+const NAMED_BUDGET_RE = /exceeded (\d+)ms deadline/;
+
+export function isDeadlineHit(c, agentTimeoutMs: number): boolean {
+  if (!c || c.ok !== false || typeof c.ms !== 'number') return false;
+  if (CANCELLED_RE.test(String(c.error ?? ''))) return DEADLINE_CAUSE_RE.test(String(c.causeMessage ?? ''));
+  if (c.ms >= agentTimeoutMs) return true;
+  const budget = NAMED_BUDGET_RE.exec(String(c.error ?? ''));
+  return budget != null && Number(budget[1]) >= agentTimeoutMs;
+}
+
 // Roll the LLM call ring (llm/log.js recentCalls) into success/latency/token
 // /cost totals plus per-kind and per-model breakdowns. `calls` is newest-first.
-export function summarizeLlm(calls) {
+// `agentTimeoutMs` is the live agent deadline; without it `deadlineHits` is null.
+export function summarizeLlm(calls, { agentTimeoutMs }: { agentTimeoutMs?: number } = {}) {
   const ok = calls.filter(c => c.ok);
   const tokens = { input: 0, output: 0, total: 0 };
   let cost = 0;
   let allPriced = true;
   let anyTokens = false;
+  let anyCloud = false;
 
   for (const c of ok) {
     const u = c.usage;
     if (u && u.total) {
       anyTokens = true;
+      anyCloud ||= isCloud(c.model);
       tokens.input += u.input || 0;
       tokens.output += u.output || 0;
       tokens.total += u.total || 0;
@@ -101,6 +210,7 @@ export function summarizeLlm(calls) {
       if (!e.priced) allPriced = false;
     }
   }
+  if (anyCloud) scheduleStalePriceRefresh();
 
   const kinds = new Map();
   for (const c of calls) {
@@ -147,6 +257,18 @@ export function summarizeLlm(calls) {
     failed: calls.length - ok.length,
     successRate: calls.length ? ok.length / calls.length : null,
     latency: latencyStats(calls.map(c => c.ms).filter(n => typeof n === 'number')),
+    // Successful calls only, for the Dash DJ Latency needle: a failed call's
+    // duration is how long it took to give up (a timeout, a retry budget), not
+    // how long the DJ takes to answer. On a ring of 20 calls or fewer (just
+    // after a restart) one such failure IS the all-calls p95; on a full ring it
+    // takes 5% of calls. `latency` above stays all-calls for Stats.
+    okLatency: latencyStats(ok.map(c => c.ms).filter(n => typeof n === 'number')),
+    // The needle above can no longer reach the deadline on the agent path (a
+    // successful agent run finishes under it by construction), so the Dash
+    // redlines on this count instead.
+    deadlineHits: typeof agentTimeoutMs === 'number' && agentTimeoutMs > 0
+      ? calls.filter(c => isDeadlineHit(c, agentTimeoutMs)).length
+      : null,
     tokens: anyTokens ? tokens : null,
     cost: anyTokens ? { usd: cost, complete: allPriced } : null,
     byKind,
@@ -178,6 +300,11 @@ function groupCalls(calls, keyFn, keyName) {
 export function summarizeTts(calls) {
   const ok = calls.filter(c => c.ok);
   const fellBack = calls.filter(c => c.fellBack);
+  // The one slowest render and what it was, so the page can name it.
+  let slowest: { ms: number; kind: string | null } | null = null;
+  for (const c of calls) {
+    if (typeof c.ms === 'number' && (!slowest || c.ms > slowest.ms)) slowest = { ms: c.ms, kind: c.kind || null };
+  }
   return {
     window: 120,
     count: calls.length,
@@ -187,6 +314,7 @@ export function summarizeTts(calls) {
     fallbackRate: calls.length ? fellBack.length / calls.length : null,
     latency: latencyStats(calls.map(c => c.ms).filter(n => typeof n === 'number')),
     chars: calls.reduce((a, c) => a + (c.chars || 0), 0),
+    slowest,
     byEngine: groupCalls(calls, c => c.engine, 'engine'),
     byKind: groupCalls(calls, c => c.kind, 'kind'),
   };

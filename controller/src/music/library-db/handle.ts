@@ -32,6 +32,13 @@ export const AUDIO_EMBEDDING_DIM = 512;
 export const SQL_HAS_MOODS = `moods IS NOT NULL AND json_array_length(moods) > 0`;
 export const SQL_NO_MOODS = `(moods IS NULL OR json_array_length(moods) = 0)`;
 
+// The tail window's vocal spans and nothing else of outro_json, whose beat grids
+// must stay out of bulk reads. The json_valid guard is load-bearing: `->` throws on
+// a malformed row, and one bad outro would take the whole read with it. `->`, not
+// json_extract: it keeps a JSON string quoted, so only a real array reads as spans.
+export const SQL_TAIL_VOCAL_RANGES =
+  `CASE WHEN json_valid(outro_json) THEN outro_json -> '$.vocalRanges' END`;
+
 let db: Database.Database | null = null;
 let currentEmbeddingDim: number | null = null;
 // Minted per open(), so change tokens from different handles are never
@@ -69,3 +76,20 @@ export function setHandle(next: {
 }
 
 
+
+// Columns no wide row read carries: up to a megabyte on a DJ set, and read by
+// one route, by id (tracks.ts getFineLevels).
+const NOT_IN_WIDE_ROWS = new Set(['fine_levels']);
+const wideColumns = new WeakMap<Database.Database, string>();
+
+// What a read of whole `tracks` rows selects, in place of `*`: every column but
+// those. `table_xinfo`, not `table_info`, which leaves out the generated `genre`.
+export function wideTrackColumns(d: Database.Database): string {
+  let sql = wideColumns.get(d);
+  if (sql === undefined) {
+    sql = (d.pragma('table_xinfo(tracks)') as Array<{ name: string }>)
+      .filter(c => !NOT_IN_WIDE_ROWS.has(c.name)).map(c => `"${c.name}"`).join(', ');
+    wideColumns.set(d, sql);
+  }
+  return sql;
+}

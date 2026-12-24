@@ -15,6 +15,7 @@ import styles from './Unit.module.css';
 import { usePlayerFeed } from '@/components/player/PlayerCore';
 import { useStationClient } from '@/lib/stationClient';
 import { cn } from '@/lib/cn';
+import { showBlurb } from '@/lib/showBlurb';
 import { REQUEST_NAME_MAX } from '@/lib/schemas.generated';
 import { normalizeStationLocale, zonedDayHour } from '@/lib/format';
 import type { SchedulePayload, ScheduleShow, StationLocale } from '@/lib/types';
@@ -129,7 +130,9 @@ function fmtHour(h: number, locale: StationLocale): string {
 
 export function TimelineWindow({ onClose }: { onClose: () => void }) {
   const client = useStationClient();
-  const { activeShow, timezone, locale } = usePlayerFeed();
+  // Station zone, never the listener's clock choice: the grid's cells are
+  // station hours (lib/clockZone.ts).
+  const { activeShow, stationTimezone, locale } = usePlayerFeed();
   const [data, setData] = useState<SchedulePayload | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [sel, setSel] = useState<number | null>(null);
@@ -151,7 +154,7 @@ export function TimelineWindow({ onClose }: { onClose: () => void }) {
     };
   }, [client]);
 
-  const tz = data?.timezone ?? timezone;
+  const tz = data?.timezone ?? stationTimezone;
   const stationLocale = normalizeStationLocale(data?.locale ?? locale);
   const { dow: today, hour: nowHour } = zonedDayHour(now, tz ?? null);
 
@@ -289,7 +292,7 @@ export function TimelineWindow({ onClose }: { onClose: () => void }) {
           </div>
           <div className="font-display text-[17px] leading-[1.45] text-[#b8b1a4] italic">
             {selected?.show
-              ? selected.show.topic ||
+              ? showBlurb(selected.show) ||
                 'No episode notes — the booth plays it by ear.'
               : 'No host this block — the station picks on its own from the time of day, the weather, and whatever the calendar suggests.'}
           </div>
@@ -435,10 +438,22 @@ export function BoothWindow({ onClose }: { onClose: () => void }) {
               {tail.length === 0 && (
                 <div className={CAPTION}>the log fills as the session runs</div>
               )}
-              {tail.map((line, i) => (
+              {/* Newest first: the previous show's dimmed tail sits below the
+                  boundary rule after a hard roll (#1690). */}
+              {tail.map((line, i) => line.boundary ? (
                 <div
                   key={`${line.t ?? i}-${i}`}
-                  className="grid grid-cols-[58px_72px_minmax(0,1fr)] items-baseline gap-3.5"
+                  role="separator"
+                  className="flex items-center gap-3 font-mono text-[10px] tracking-[0.16em] text-[#7c7669]"
+                >
+                  <span className="h-px flex-1 bg-white/12" aria-hidden="true" />
+                  <span className="truncate">{line.text}</span>
+                  <span className="h-px flex-1 bg-white/12" aria-hidden="true" />
+                </div>
+              ) : (
+                <div
+                  key={`${line.t ?? i}-${i}`}
+                  className={cn('grid grid-cols-[58px_72px_minmax(0,1fr)] items-baseline gap-3.5', line.carried && 'opacity-60')}
                 >
                   <span className={cn(styles.doto, 'text-[13px] text-[#7c7669]')}>
                     {turnClock(line.t, timezone, stationLocale)}
@@ -447,6 +462,9 @@ export function BoothWindow({ onClose }: { onClose: () => void }) {
                     {line.label}
                   </span>
                   <span className="line-clamp-3 font-mono text-[12px] leading-[1.45] text-[#e6e0d4]">
+                    {line.carried && line.kind === 'voice' && line.speaker ? (
+                      <span className="font-bold text-[var(--accent)]">{line.speaker}: </span>
+                    ) : null}
                     {line.text}
                   </span>
                 </div>
@@ -520,13 +538,15 @@ export function RequestWindow({
               <div className="font-display text-[20px] leading-[1.45] text-[#e6e0d4] italic">
                 {slip.ack}
               </div>
-              <button
-                type="button"
-                onClick={slip.reset}
-                className="v3-focus cursor-pointer self-start border-0 bg-transparent p-0 font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--accent)] uppercase hover:opacity-80"
-              >
-                new request
-              </button>
+              {!slip.closed && (
+                <button
+                  type="button"
+                  onClick={slip.reset}
+                  className="v3-focus cursor-pointer self-start border-0 bg-transparent p-0 font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--accent)] uppercase hover:opacity-80"
+                >
+                  new request
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -562,9 +582,6 @@ export function RequestWindow({
                     {slip.sending ? '…' : 'send'}
                   </button>
                 </div>
-                {/* A second, quieter row inside the same chassis — signing is
-                    optional, and a signed request gets the name read on air
-                    (#1347). Inside the form, so Enter still sends from here. */}
                 <div className="flex items-center gap-3 border-t border-white/18 px-5 py-3">
                   <span className={cn(CAPTION, 'flex-none select-none')}>from</span>
                   <input

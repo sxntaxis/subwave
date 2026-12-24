@@ -1,11 +1,5 @@
-// PocketTTS client, two modes. Sidecar (config.ttsHeavy.url set): speak() POSTs
-// to the subwave-tts-heavy container and isAvailable() reads a cached /health
-// probe. Local spawn (--build-arg WITH_POCKETTTS=1): pocket_tts_worker.py stays
-// resident, one JSON request per line over stdio.
-//
-// Voice selection: a built-in id (alba, anna, …) plays the curated voice; a
-// `.wav` filename triggers zero-shot cloning against config.voices.dir, with a
-// fallback read of the legacy chatterbox-voices/ (#213).
+// TTS_HEAVY_URL selects the sidecar; otherwise keep a local JSON-lines worker resident.
+// A .wav voice clones from config.voices.dir, with legacy chatterbox-voices fallback (#213).
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -17,6 +11,7 @@ import {
   startProbeLoop,
 } from './ttsHeavyClient.js';
 import { resolveTtsOutPath } from './tts-out.js';
+import { stopWorkerOnStdinError } from '../util/worker-stdin.js';
 
 // The first call still imports torch and warms the Hugging Face cache.
 const READY_TIMEOUT_MS = 60_000;
@@ -80,6 +75,7 @@ class PocketTtsWorker {
       this.failReady(err);
     });
 
+    stopWorkerOnStdinError(this.proc, 'pocket-tts');
     this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
     this.proc.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8').trimEnd();
@@ -216,7 +212,11 @@ function resolveVoice(value?: string): { voice: string; referenceWav: string } {
 
 export async function speak(
   text: string,
-  { outPath: customPath, voice }: { outPath?: string; voice?: string } = {},
+  { outPath: customPath, voice, modelLanguage }: {
+    outPath?: string;
+    voice?: string;
+    modelLanguage?: string;
+  } = {},
 ): Promise<string> {
   const { id, outPath } = await resolveTtsOutPath(text, customPath);
 
@@ -229,6 +229,7 @@ export async function speak(
       out: outPath,
       voice: resolvedVoice,
       referenceWav,
+      modelLanguage,
     });
   }
 
@@ -236,6 +237,7 @@ export async function speak(
   const msg = await w.send(id, {
     text: text.trim(),
     voice: resolvedVoice,
+    model_language: modelLanguage || 'english',
     reference_wav: referenceWav,
     out: outPath,
   });

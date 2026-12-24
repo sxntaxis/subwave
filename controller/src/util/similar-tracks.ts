@@ -1,17 +1,8 @@
-// Pure decisions behind GET /similar-tracks (#1575), the listener-facing
-// "sounds like this" lookup over the CLAP index. Two contracts:
-//
-//   1. Empty-with-a-reason: the route always answers 200, and the reason
-//      distinguishes "no CLAP index" / "unknown seed" / "seed not analysed".
-//   2. The PUBLIC track shape carries only fields some existing unauthenticated
-//      or admin read already publishes. Nothing tagger-internal — no provenance,
-//      era-trust flags or `audioMoods`. Adding a field here publishes it to the
-//      internet.
-//
-// The blocklist is NOT applied here: `library.tracksLikeThisAudio` already runs
-// every row through `blocklist.rejectBlocked`.
+// Return 200 with a reason for empty results (#1575). Publish only public track
+// fields; exclude tagger provenance, era trust and audioMoods.
+// library.tracksLikeThisAudio already applies the blocklist.
 import { resolveEraYear } from '../music/era-year.js';
-import { isInstrumental } from '../music/lyric-vocal.js';
+import { isInstrumental, type VocalEvidence } from '../music/lyric-vocal.js';
 
 // The default matches subwave_search_library's 12-result page.
 export const SIMILAR_LIMIT_DEFAULT = 12;
@@ -19,7 +10,7 @@ export const SIMILAR_LIMIT_MAX = 50;
 
 // Pull a wide KNN and cap AFTER the archive/blocklist filters, so junk rows
 // don't eat result slots.
-export const SOUND_KNN_FLOOR = 60;
+const SOUND_KNN_FLOOR = 60;
 
 export function parseSimilarLimit(raw: unknown): number {
   const n = parseInt(String(raw ?? ''), 10);
@@ -94,7 +85,7 @@ export function similarTracksOutcome(i: SimilarOutcomeInputs): SimilarOutcome {
 }
 
 /** The narrow row shape the KNN hands back (library slimTrack + `_similarity`). */
-export interface SimilarSourceRow {
+export interface SimilarSourceRow extends VocalEvidence {
   id?: string;
   title?: string | null;
   artist?: string | null;
@@ -109,7 +100,6 @@ export interface SimilarSourceRow {
   durationSec?: number | null;
   bpm?: number | null;
   musicalKey?: string | null;
-  vocalRanges?: unknown[] | null;
   _similarity?: number | null;
 }
 
@@ -146,8 +136,8 @@ export function publicSimilarTrack(t: SimilarSourceRow): PublicSimilarTrack {
     energy: t.energy ?? null,
     bpm: t.bpm ?? null,
     musicalKey: t.musicalKey ?? null,
-    // [] = analysed, no vocals detected; null = never analysed.
-    instrumental: isInstrumental(t.vocalRanges),
+    // Shared measured-duration classification; null = unknown.
+    instrumental: isInstrumental(t),
     similarity: typeof t._similarity === 'number' ? t._similarity : null,
   };
 }

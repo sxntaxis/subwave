@@ -3,7 +3,6 @@
 import { memo, useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useAnalyser } from '@/lib/hooks';
 import { pollWhileVisible } from '@/lib/poll';
-import { playbackElapsedSeconds } from '@/lib/playbackTime';
 
 const BARS = 120;
 
@@ -23,8 +22,14 @@ const FRAME_MS = 30;
 // dead and walks synthetic bars instead.
 const DEAD_MS = 2000;
 
+// Cadence of the synthetic walk: stepWalk's 0.45 lerp is tuned for ~60 ms
+// steps and flickers at 30 ms. Both walks run on rAF and step on the first
+// frame past it, so every step lands on a frame (four at 60 Hz); a 60 ms
+// interval drifted against vsync and showed steps 50 and 67 ms apart.
+const WALK_MS = 60;
+
 // One step of the synthetic fallback: heavier motion on the left, easing off
-// toward the right edge. Shared by the fallback interval and the watchdog.
+// toward the right edge. Shared by the fallback loop and the watchdog.
 function stepWalk(levels: Float32Array): void {
   for (let i = 0; i < BARS; i++) {
     const target = Math.pow(Math.random(), 1.4) * (1 - i / (BARS * 2.2));
@@ -35,6 +40,55 @@ function stepWalk(levels: Float32Array): void {
 // Backing-store resolution cap. The band sits at ~0.34 opacity, so 3x phone DPR
 // buys nothing visible and triples the pixels painted.
 const MAX_DPR = 2;
+
+// A bar's height as a fraction of its box, from its 0-1 level.
+function barHeight(level: number): number {
+  return Math.min(1, REST + Math.pow(level, 0.7) * (1 - REST));
+}
+
+// The glow inside the deck (TransportBar): the same bars on a canvas so small
+// that the browser's own smoothing blurs it as CSS stretches it. A
+// backdrop-filter would re-blur the whole strip on every frame. One empty
+// column each side lets the ends fade out too, so TransportBar lays the canvas
+// one column wider than the band at both ends.
+const GLOW_COLS = 40;
+const GLOW_BARS = BARS / GLOW_COLS;
+export const UNDERGLOW_W = GLOW_COLS + 2;
+export const UNDERGLOW_H = 6;
+
+// Ink moves the deck's lightness more than the accent does, and the labels'
+// contrast with it, so the unplayed part glows fainter.
+const GLOW_INK_ALPHA = 0.45;
+
+const glowHeights = new Float32Array(GLOW_COLS);
+
+function paintUnderglow(canvas: HTMLCanvasElement, levels: Float32Array, past: number, palette: Palette): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  for (let c = 0; c < GLOW_COLS; c++) {
+    let sum = 0;
+    for (let i = 0; i < GLOW_BARS; i++) sum += barHeight(levels[c * GLOW_BARS + i] ?? 0);
+    glowHeights[c] = sum / GLOW_BARS;
+  }
+  // Hung from the deck's top edge, as the band's light carrying on down, each
+  // column eased into its neighbours. A part-covered pixel is a softer one.
+  const hang = (from: number, to: number) => {
+    for (let c = Math.floor(from); c < to; c++) {
+      const h = glowHeights[c] ?? 0;
+      const eased = ((glowHeights[c - 1] ?? h) + 2 * h + (glowHeights[c + 1] ?? h)) / 4;
+      const x = Math.max(c, from);
+      ctx.fillRect(x + 1, 0, Math.min(c + 1, to) - x, eased * UNDERGLOW_H);
+    }
+  };
+  const split = past / GLOW_BARS;
+  ctx.clearRect(0, 0, UNDERGLOW_W, UNDERGLOW_H);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = palette.past;
+  hang(0, split);
+  ctx.globalAlpha = GLOW_INK_ALPHA;
+  ctx.fillStyle = palette.bar;
+  hang(split, GLOW_COLS);
+}
 
 interface Palette {
   bar: string;
@@ -73,14 +127,15 @@ export interface WaveformProps {
   tunedIn: boolean;
   /** Epoch ms when the current track started (from useStationFeed). */
   trackStartedAt: number | null;
-  trackPausedAt: number | null;
   /** Track length in seconds — 0/undefined parks the progress split at 0. */
   duration: number;
+  /** The small canvas inside the deck, painted with the same bars. */
+  underglowRef?: RefObject<HTMLCanvasElement | null>;
 }
 
 // One canvas paint per frame rather than 120 styled spans: ~0.25 ms/frame
 // against ~2.8 ms, which is what lets the strip run on Pi-class devices.
-export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, trackPausedAt, duration }: WaveformProps) {
+export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, duration, underglowRef }: WaveformProps) {
   const { ready, read, sampleRate } = useAnalyser(audioRef, tunedIn);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const levelsRef = useRef<Float32Array>(new Float32Array(BARS));
@@ -116,10 +171,10 @@ export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, track
     return pollWhileVisible(() => {
       // Clamped at both ends: trackStartedAt is listener-time and can sit a few
       // seconds in the future on a cold load.
-      const progress = Math.min(1, playbackElapsedSeconds(trackStartedAt, trackPausedAt, Date.now()) / duration);
+      const progress = Math.max(0, Math.min(1, (Date.now() - trackStartedAt) / 1000 / duration));
       setPastBars(Math.floor(progress * BARS));
     }, 1000);
-  }, [trackStartedAt, trackPausedAt, duration]);
+  }, [trackStartedAt, duration]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -141,11 +196,12 @@ export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, track
     ctx.fillStyle = past > 0 ? paletteRef.current.past : paletteRef.current.bar;
     for (let i = 0; i < BARS; i++) {
       if (i === past) ctx.fillStyle = paletteRef.current.bar;
-      const v = Math.min(1, REST + Math.pow(levels[i] ?? 0, 0.7) * (1 - REST));
-      const bh = Math.max(1, v * H);
+      const bh = Math.max(1, barHeight(levels[i] ?? 0) * H);
       ctx.fillRect(i * slot, (H - bh) / 2, barW, bh);
     }
-  }, []);
+    const under = underglowRef?.current;
+    if (under) paintUnderglow(under, levels, past, paletteRef.current);
+  }, [underglowRef]);
 
   // Repaint on progress flips; the live loops also read the ref every frame.
   useEffect(() => {
@@ -182,19 +238,27 @@ export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, track
   }, [draw]);
 
   // Three modes: calm / not tuned in paints the resting strip once; a real
-  // analyser drives rAF; and where the analyser can't attach, a 60 ms interval
-  // walks synthetic bars -- iOS and some desktop-Safari builds return only zeros
-  // from createMediaElementSource on a live MP3 stream (#298/#302).
+  // analyser drives rAF; and where the analyser can't attach, a rAF loop walks
+  // synthetic bars every WALK_MS -- iOS and some desktop-Safari builds return
+  // only zeros from createMediaElementSource on a live MP3 stream (#298/#302).
   useEffect(() => {
     const levels = levelsRef.current;
     if (calm || !tunedIn || !ready) {
       levels.fill(0);
       draw();
       if (calm || !tunedIn) return;
-      return pollWhileVisible(() => {
+      // rAF also pauses in a hidden tab, as the interval it replaced did.
+      let walkRaf = 0;
+      let lastStep = 0;
+      const walk = (now: number) => {
+        walkRaf = requestAnimationFrame(walk);
+        if (now - lastStep < WALK_MS) return;
+        lastStep = now;
         stepWalk(levels);
         draw();
-      }, 60);
+      };
+      walkRaf = requestAnimationFrame(walk);
+      return () => cancelAnimationFrame(walkRaf);
     }
     let raf = 0;
     let last = 0;
@@ -223,9 +287,8 @@ export default memo(function Waveform({ audioRef, tunedIn, trackStartedAt, track
       } else {
         if (deadSince == null) deadSince = now;
         if (now - deadSince >= DEAD_MS) {
-          // Walk at the fallback interval's cadence: the 0.45 lerp is tuned for
-          // ~60 ms steps and flickers at 30 ms.
-          if (now - lastWalk >= 60) {
+          // Walk at the fallback loop's cadence (WALK_MS).
+          if (now - lastWalk >= WALK_MS) {
             lastWalk = now;
             stepWalk(levels);
             draw();

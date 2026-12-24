@@ -1,18 +1,14 @@
 'use client';
 
-// Everything that moves is a co-located keyframe (Unit.module.css); the one
-// exception is the display's level meter, which follows the real stream spectrum
-// and writes each bar's scaleY straight to the DOM. Playback churn never
-// re-renders React.
 
 import {
+  memo,
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react';
+import { Heart, Play } from 'lucide-react';
 import styles from './Unit.module.css';
 import {
   usePlayerActions,
@@ -26,7 +22,6 @@ import { useDynamicStyle } from '@/hooks/useDynamicStyle';
 import { useCoverColors } from '@/hooks/useCoverColors';
 import ThemeSwitcher from '@/components/ThemeSwitcher';
 import { cn } from '@/lib/cn';
-import { useStationClient } from '@/lib/stationClient';
 import { fmtClockMinute, fmtTime, normalizeStationLocale } from '@/lib/format';
 import {
   contextLine,
@@ -37,11 +32,14 @@ import {
   trackMeta,
   turnClock,
 } from '../shared';
+import { CAP_CENTRE, CAP_CENTRE_16 } from '../capCentre';
 import { useAnalyser } from '@/lib/hooks';
 import { useLiteMode } from '@/hooks/useLiteMode';
 import { useRequestSlip, useTrackLike, useVolumeNudge } from '../sharedHooks';
+import { useDial, useVolumeDial, type Dial } from '../useDial';
 import type { SkinProps } from '../types';
 import { BoothWindow, RequestWindow, TimelineWindow, type UnitModal } from './UnitWindows';
+import { useCoverSrc } from '@/hooks/useCoverSrc';
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
@@ -228,70 +226,40 @@ function Bars({
   );
 }
 
-/** The pointer indicator rides a root-level CSS var so the desktop and mobile
- *  instances always agree. */
+/** The pointer's angle is set on the knob's own face. On the skin's root, as
+ *  it was, every pointermove of a drag restyled the whole receiver. */
 function Knob({
   outerClass,
   innerClass,
   markClass,
   caption,
-  label,
-  valueNow,
-  valueMax,
-  onDrag,
-  onStep,
+  angle,
+  dial,
+  readout,
 }: {
   outerClass: string;
   innerClass: string;
   markClass: string;
   caption: string;
-  label: string;
-  valueNow: number;
-  valueMax: number;
-  /** Fraction of a full sweep dragged since pointer-down (up = positive). */
-  onDrag: (startValue: number, sweptFrac: number) => void;
-  onStep: (dir: 1 | -1) => void;
+  /** Where the pointer sits, as a CSS angle. */
+  angle: string;
+  dial: Dial<HTMLDivElement>;
+  /** Takes the caption's place while the knob is turned. */
+  readout: string;
 }) {
-  const startRef = useRef<{ y: number; value: number } | null>(null);
-  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    startRef.current = { y: e.clientY, value: valueNow };
-  };
-  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const start = startRef.current;
-    if (!start || !e.buttons) return;
-    onDrag(start.value, (start.y - e.clientY) / 160);
-  };
-  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      onStep(1);
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
-      e.preventDefault();
-      onStep(-1);
-    }
-  };
+  const faceRef = useRef<HTMLDivElement | null>(null);
+  useDynamicStyle(faceRef, { '--rot': angle });
   return (
     <div className="flex min-w-0 flex-col items-center gap-3">
       <div
-        role="slider"
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={valueMax}
-        aria-valuenow={Math.round(valueNow)}
-        tabIndex={0}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={() => { startRef.current = null; }}
-        onPointerCancel={() => { startRef.current = null; }}
-        onKeyDown={onKeyDown}
+        {...dial.props}
         className={cn(
           styles.knobOuter,
-          'v3-focus flex cursor-ns-resize touch-none items-center justify-center',
+          'v3-focus flex cursor-grab touch-none items-center justify-center select-none active:cursor-grabbing',
           outerClass,
         )}
       >
-        <div className={cn(styles.knobInner, 'flex items-center justify-center', innerClass)}>
+        <div ref={faceRef} className={cn(styles.knobInner, 'flex items-center justify-center', innerClass)}>
           <span className={markClass} />
         </div>
       </div>
@@ -301,7 +269,7 @@ function Knob({
           'font-mono text-[9px] font-bold tracking-[0.16em] whitespace-nowrap uppercase',
         )}
       >
-        {caption}
+        {dial.turning ? readout : caption}
       </span>
     </div>
   );
@@ -334,6 +302,54 @@ function Fader({ slotClass, capClass }: { slotClass: string; capClass: string })
   );
 }
 
+/** "track 04 · 1:23 / 4:56". The time ticks every second, so this leaf owns
+ *  the tick (useElapsed says why) and the receiver round it stays still. */
+const TrackLine = memo(function TrackLine({
+  startedAt,
+  duration,
+  trackNo,
+  offline,
+}: {
+  startedAt: number | null;
+  duration: number | undefined;
+  trackNo: string;
+  offline: boolean;
+}) {
+  const elapsed = useElapsed(offline ? null : startedAt);
+  if (offline) return <>signal lost</>;
+  return (
+    <>
+      {duration
+        ? `track ${trackNo} · ${fmtTime(elapsed)} / ${fmtTime(duration)}`
+        : `track ${trackNo} · ${fmtTime(elapsed)} · live`}
+    </>
+  );
+});
+
+/** The progress bar, which carries --pf on itself: on the skin's root, the
+ *  once-a-second change restyled every node of the receiver. */
+const TrackProgress = memo(function TrackProgress({
+  startedAt,
+  duration,
+}: {
+  startedAt: number | null;
+  duration: number | undefined;
+}) {
+  const ratio = progressRatio(useElapsed(startedAt), duration);
+  const ref = useRef<HTMLDivElement | null>(null);
+  useDynamicStyle(ref, { '--pf': ratio ?? 0 });
+  return (
+    <div ref={ref} className={cn(styles.progTrack, 'relative h-1.5 flex-none')}>
+      <div
+        className={cn(
+          'absolute inset-y-0 left-0',
+          ratio == null ? 'w-full bg-[var(--accent)] opacity-40' : styles.progFill,
+        )}
+      />
+    </div>
+  );
+});
+
 const FADER_LABELS = (
   <div
     className={cn(
@@ -350,19 +366,16 @@ const FADER_LABELS = (
 export default function UnitSkin(_props: SkinProps) {
   const {
     nowPlaying, context, dj, activeShow, listeners, state,
-    trackStartedAt, trackPausedAt, timezone, locale,
+    trackStartedAt, timezone, locale,
   } = usePlayerFeed();
   const { audioRef, tunedIn, status, volume, muted, offline, signal } = usePlayerAudio();
   const { toggleMute, setVolume } = usePlayerActions();
   const { showOverlay, showTuneIn, tuneInFromOverlay, handleTune } = useTuneInGate();
-  const client = useStationClient();
 
-  const elapsed = useElapsed(trackStartedAt, trackPausedAt);
   const stationLocale = normalizeStationLocale(locale);
   const listenerCount = listenerCountOf(listeners);
   const { stationName, djName, showName } = stationIdentity(dj, activeShow, context);
   const meta = trackMeta(nowPlaying);
-  const ratio = progressRatio(elapsed, nowPlaying?.duration);
   const history = (state.history ?? []).slice(0, 60);
   const upNext = (state.upcoming ?? [])[0];
   const playing = tunedIn && status === 'playing' && !offline;
@@ -370,11 +383,9 @@ export default function UnitSkin(_props: SkinProps) {
   const title = offline ? 'off air' : (nowPlaying?.title ?? 'scanning the dial…');
   const artist = offline ? '' : (nowPlaying?.artist ?? '');
   const trackNo = String((history.length % 99) + 1).padStart(2, '0');
-  const trackLine = offline
-    ? 'signal lost'
-    : nowPlaying?.duration
-      ? `track ${trackNo} · ${fmtTime(elapsed)} / ${fmtTime(nowPlaying.duration)}`
-      : `track ${trackNo} · ${fmtTime(elapsed)} · live`;
+  const trackLine = (
+    <TrackLine startedAt={trackStartedAt} duration={nowPlaying?.duration} trackNo={trackNo} offline={offline} />
+  );
   const nextLine = upNext?.title ? `next: ${upNext.title}` : "next: the dj's call";
   const footerRight = `${showName || 'freeform'} · ${djName}`;
   const showLine = [
@@ -402,6 +413,21 @@ export default function UnitSkin(_props: SkinProps) {
   const [logOffset, setLogOffset] = useState(0);
   const maxLogOffset = Math.max(0, history.length + 1 - 4);
   const logAt = Math.min(logOffset, maxLogOffset);
+  const logDial = useDial<HTMLDivElement>({
+    label: 'Play log — turn to scroll history',
+    value: logAt,
+    onChange: setLogOffset,
+    valueText: logAt ? `${logAt} back` : 'now',
+    min: 0,
+    max: maxLogOffset,
+    step: 1,
+    pageStep: 4,
+    dragPx: 24,
+    wheelPx: 40,
+  });
+  // The desk and the phone each draw the volume knob, both always mounted.
+  const deskVolume = useVolumeDial<HTMLDivElement>(volume, setVolume);
+  const phoneVolume = useVolumeDial<HTMLDivElement>(volume, setVolume);
 
   const like = useTrackLike();
   const adjustVolume = useVolumeNudge();
@@ -428,20 +454,18 @@ export default function UnitSkin(_props: SkinProps) {
     escape: () => setModal(null),
   });
 
-  const coverUrl =
-    !offline && nowPlaying?.subsonic_id ? client.coverUrl(nowPlaying.subsonic_id) : null;
+  const coverUrl = useCoverSrc(offline ? null : nowPlaying?.subsonic_id);
   const coverColors = useCoverColors(coverUrl);
 
-  // Progress fill, both knob pointers and the grille artwork ride root CSS vars,
-  // never inline styles.
+  // The grille artwork rides root CSS vars, never inline styles. They change
+  // once a track; anything that changes faster (the progress fill, the knob
+  // pointers) sets its var on itself, as a root var restyles every node.
   const rootRef = useRef<HTMLDivElement | null>(null);
   useDynamicStyle(rootRef, {
-    '--pf': ratio ?? 0,
-    '--vol-rot': `${(-135 + clamp01(volume) * 270).toFixed(1)}deg`,
-    '--log-rot': `${24 + logAt * 18}deg`,
     '--u-cover': coverUrl ? `url("${coverUrl}")` : null,
     '--u-tint': coverUrl ? coverColors.vibrant : null,
   });
+  const volAngle = `${(-135 + clamp01(volume) * 270).toFixed(1)}deg`;
 
   const keyLabel = 'font-mono font-bold tracking-[0.16em] uppercase';
   const hardKey = (
@@ -488,17 +512,15 @@ export default function UnitSkin(_props: SkinProps) {
     </button>
   );
 
-  const volumeKnob = (outer: string, inner: string, mark: string) => (
+  const volumeKnob = (dial: Dial<HTMLDivElement>, outer: string, inner: string, mark: string) => (
     <Knob
       outerClass={outer}
       innerClass={cn(styles.volInner, inner)}
       markClass={cn(styles.knobMarkAccent, mark)}
       caption="volume"
-      label="Volume"
-      valueNow={Math.round(volume * 100)}
-      valueMax={100}
-      onDrag={(start, frac) => setVolume(clamp01(start / 100 + frac))}
-      onStep={dir => adjustVolume(dir * 0.05)}
+      angle={volAngle}
+      dial={dial}
+      readout={`${Math.round(volume * 100)}%`}
     />
   );
 
@@ -514,10 +536,12 @@ export default function UnitSkin(_props: SkinProps) {
     </span>
   );
 
+  // Lamps sit on the type's cap centre (see CAP_CENTRE): centred on the line
+  // box instead, they hung a pixel or so below the capitals.
   const onAirLamp = (dot: string, textClass?: string) => (
-    <span className={cn('flex items-center gap-2', textClass)}>
+    <span className={cn('flex items-baseline gap-2', textClass)}>
       <span
-        className={cn(styles.lamp, offline ? styles.lampIdle : styles.lampLive, dot)}
+        className={cn(styles.lamp, offline ? styles.lampIdle : styles.lampLive, CAP_CENTRE, dot)}
         aria-hidden="true"
       />
       {offline ? 'off air' : 'on air'}
@@ -557,26 +581,27 @@ export default function UnitSkin(_props: SkinProps) {
           <div
             className={cn(
               styles.engravedSoft,
-              'flex flex-none items-center gap-[22px] font-mono text-[9px] font-bold tracking-[0.2em] uppercase',
+              'flex flex-none items-baseline gap-[22px] font-mono text-[9px] font-bold tracking-[0.2em] uppercase',
             )}
           >
             {onAirLamp('size-[9px]')}
-            <span className="flex items-center gap-2">
+            <span className="flex items-baseline gap-2">
               <span
                 className={cn(
                   styles.lamp,
                   tunedIn && signal.latencyMs != null ? styles.lampNet : styles.lampIdle,
+                  CAP_CENTRE,
                   'size-[9px]',
                 )}
                 aria-hidden="true"
               />
               {tunedIn && signal.latencyMs != null ? `net ${signal.latencyMs} ms` : 'net standby'}
             </span>
-            <span className="flex items-center gap-2">
-              <span className={cn(styles.lamp, styles.lampIdle, 'size-[9px]')} aria-hidden="true" />
+            <span className="flex items-baseline gap-2">
+              <span className={cn(styles.lamp, styles.lampIdle, CAP_CENTRE, 'size-[9px]')} aria-hidden="true" />
               {listenerCount ?? '—'} listening
             </span>
-            <ThemeSwitcher />
+            <ThemeSwitcher className={CAP_CENTRE_16} />
           </div>
         </div>
 
@@ -629,7 +654,7 @@ export default function UnitSkin(_props: SkinProps) {
                 'grid flex-none grid-cols-[108px_minmax(0,1fr)_108px] items-end gap-[22px] px-[22px] py-[18px]',
               )}
             >
-              {volumeKnob('size-[108px]', 'size-[78px]', 'h-2 w-[54px]')}
+              {volumeKnob(deskVolume, 'size-[108px]', 'size-[78px]', 'h-2 w-[54px]')}
               <div className="flex min-w-0 flex-col items-center gap-3 pb-0.5">
                 <Fader slotClass="h-2" capClass="size-8" />
                 {FADER_LABELS}
@@ -639,17 +664,9 @@ export default function UnitSkin(_props: SkinProps) {
                 innerClass={cn(styles.logInner, 'size-[78px]')}
                 markClass={cn(styles.knobMark, 'h-2 w-[54px]')}
                 caption="log"
-                label="Play log — turn to scroll history"
-                valueNow={logAt}
-                valueMax={maxLogOffset}
-                onDrag={(start, frac) =>
-                  setLogOffset(
-                    Math.min(maxLogOffset, Math.max(0, Math.round(start + frac * 4.5))),
-                  )
-                }
-                onStep={dir =>
-                  setLogOffset(cur => Math.min(maxLogOffset, Math.max(0, cur + dir)))
-                }
+                angle={`${24 + logAt * 18}deg`}
+                dial={logDial}
+                readout={logAt ? `${logAt} back` : 'now'}
               />
             </div>
 
@@ -658,17 +675,18 @@ export default function UnitSkin(_props: SkinProps) {
                 <button
                   type="button"
                   onClick={() => { if (like.available) void like.like(); }}
-                  disabled={!like.available || like.pending}
+                  disabled={!like.available || like.pending || like.liked}
                   aria-pressed={like.liked}
-                  aria-label={like.liked ? 'Unlike this track' : 'Save this track'}
+                  aria-label={like.liked ? 'Saved to the log' : 'Save this track'}
                   className={cn(
                     styles.key,
                     'v3-focus relative flex flex-col gap-2 border-0 p-3.5 px-4 text-left',
-                    like.available ? 'cursor-pointer' : 'cursor-default',
+                    like.available && !like.liked ? 'cursor-pointer' : 'cursor-default',
                   )}
                 >
-                  <span className="font-mono text-[9px] font-bold tracking-[0.16em] text-[var(--accent)] uppercase">
-                    now{like.count > 0 ? ` · ${like.count} ♥` : ''}
+                  <span className="flex items-center gap-1 font-mono text-[9px] font-bold tracking-[0.16em] text-[var(--accent)] uppercase">
+                    now
+                    {like.count > 0 && <> · {like.count} <Heart className="size-2.5 fill-current" /></>}
                   </span>
                   <span className="line-clamp-2 h-[2.2em] font-display text-[clamp(15px,1.4vw,20px)] leading-[1.05] font-extrabold text-[var(--u-keytext)]">
                     {title}
@@ -739,14 +757,7 @@ export default function UnitSkin(_props: SkinProps) {
                 {trackLine}
               </span>
             </div>
-            <div className={cn(styles.progTrack, 'relative h-1.5 flex-none')}>
-              <div
-                className={cn(
-                  'absolute inset-y-0 left-0',
-                  ratio == null ? 'w-full bg-[var(--accent)] opacity-40' : styles.progFill,
-                )}
-              />
-            </div>
+            <TrackProgress startedAt={trackStartedAt} duration={nowPlaying?.duration} />
             <div className="mt-auto flex min-h-[96px] flex-1 items-end">
               <Bars
                 count={7}
@@ -776,10 +787,10 @@ export default function UnitSkin(_props: SkinProps) {
           )}
         >
           <span className="tabular-nums">{clock}</span>
-          <span className="flex items-center gap-2.5">
+          <span className="flex items-baseline gap-2.5">
             {onAirLamp('size-[7px]')}
             <span>{listenerCount ?? '—'} listening</span>
-            <ThemeSwitcher />
+            <ThemeSwitcher className={CAP_CENTRE_16} />
           </span>
         </div>
 
@@ -834,16 +845,16 @@ export default function UnitSkin(_props: SkinProps) {
               <button
                 type="button"
                 onClick={() => void like.like()}
-                disabled={like.pending}
+                disabled={like.pending || like.liked}
                 aria-pressed={like.liked}
-                aria-label={like.liked ? 'Unlike this track' : 'Save this track'}
+                aria-label={like.liked ? 'Saved' : 'Save this track'}
                 className={cn(
                   'v3-focus flex flex-none items-center gap-1 border-0 bg-transparent p-0 font-mono text-[12px] font-bold',
                   like.liked ? 'text-[var(--accent)]' : 'cursor-pointer text-[#8a8478]',
                   like.pending && 'opacity-60',
                 )}
               >
-                {like.liked ? '♥' : '♡'}
+                <Heart className={cn('size-3.5', like.liked && 'fill-current')} />
                 {like.count > 0 && <span className="text-[10px] tabular-nums">{like.count}</span>}
               </button>
             )}
@@ -856,7 +867,7 @@ export default function UnitSkin(_props: SkinProps) {
             'mx-4 mt-3.5 grid flex-none grid-cols-[96px_minmax(0,1fr)] items-center gap-[18px] px-[18px] py-4',
           )}
         >
-          {volumeKnob('size-24', 'size-[70px]', 'h-[7px] w-12')}
+          {volumeKnob(phoneVolume, 'size-24', 'size-[70px]', 'h-[7px] w-12')}
           <div className="flex min-w-0 flex-col gap-3.5">
             <Fader slotClass="h-[7px]" capClass="size-[30px]" />
             {FADER_LABELS}
@@ -947,10 +958,11 @@ export default function UnitSkin(_props: SkinProps) {
             <span
               className={cn(
                 styles.engraved,
-                'text-center font-mono text-[11px] font-bold tracking-[0.22em] uppercase',
+                'flex items-center justify-center gap-2 font-mono text-[11px] font-bold tracking-[0.22em] uppercase',
               )}
             >
-              ▶ power on · tune in
+              <Play className="size-2.5 fill-current" strokeWidth={0} />
+              power on · tune in
             </span>
           </span>
         </button>

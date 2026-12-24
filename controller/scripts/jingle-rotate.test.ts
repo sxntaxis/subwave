@@ -21,15 +21,16 @@
 //      jingle takes, the jingle stands down for a scheduled segment, and a
 //      clip already rendered and waiting for a boundary holds it.
 //
-// Run: npx tsx scripts/jingle-rotate.test.ts (auto-discovered by npm test).
+// Run: `npm test -- jingle-rotate`.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { createTempDir } from './test-utils/temp-dir.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TalkKind, TalkPlan } from '../src/broadcast/talk-scheduler.js';
 
-process.env.STATE_DIR = mkdtempSync(join(tmpdir(), 'subwave-jingle-rotate-'));
+process.env.STATE_DIR = createTempDir(join(tmpdir(), 'subwave-jingle-rotate-'));
 
 const {
   jingleRotateOwner,
@@ -168,6 +169,7 @@ test('the draw is random but never the same stinger twice running', () => {
 test('the debug row reports the mixer ratio it intended AND the one on disk', () => {
   assert.deepEqual(jingleRotateStatus({ jingleRatio: 30, jingleRotate: 'mixer' }, 7, '30'), {
     owner: 'mixer',
+    placement: 'between',
     ratio: 30,
     mixerRatioIntended: '30',
     mixerRatioOnDisk: '30',
@@ -176,6 +178,7 @@ test('the debug row reports the mixer ratio it intended AND the one on disk', ()
   });
   assert.deepEqual(jingleRotateStatus({ jingleRatio: 30, jingleRotate: 'controller' }, 7, '0'), {
     owner: 'controller',
+    placement: 'between',
     ratio: 30,
     mixerRatioIntended: '0',
     mixerRatioOnDisk: '0',

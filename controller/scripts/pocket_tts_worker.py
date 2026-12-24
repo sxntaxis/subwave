@@ -9,6 +9,7 @@ per line. Protocol mirrors kokoro_worker.py and chatterbox_worker.py — one
 JSON object per line over stdin/stdout.
 
 Request:  {"id": "...", "text": "...", "voice": "alba",
+           "model_language": "english",  # optional, defaults to English
            "reference_wav": "/path/to/ref.wav",  # optional, empty = built-in
            "out": "/path/to.wav"}
 Response: {"id": "...", "ok": true,  "path": "/path/to.wav", "duration_s": 3.4}
@@ -31,6 +32,8 @@ import os
 import sys
 import traceback
 
+from pocket_tts_runtime import LanguageModelCache, SUPPORTED_LANGUAGES
+
 DEFAULT_VOICE = os.environ.get("POCKET_TTS_VOICE", "alba")
 
 
@@ -49,13 +52,26 @@ def main():
     try:
         from pocket_tts import TTSModel
         import scipy.io.wavfile as wavfile
+        from voice_level import level, target_from_env
     except Exception as e:
         emit({"id": None, "ok": False, "fatal": True, "error": f"import failed: {e}"})
         sys.exit(1)
 
-    log("loading TTSModel")
+    voice_states = {}
+
+    def clear_voice_states(language):
+        stale = [key for key in voice_states if key[0] == language]
+        for key in stale:
+            del voice_states[key]
+
+    def load_model(language):
+        log(f"loading TTSModel language={language}")
+        return TTSModel.load_model(language=language)
+
+    model_cache = LanguageModelCache(load_model, on_evict=clear_voice_states)
+
     try:
-        model = TTSModel.load_model()
+        default_model = model_cache.get("english")
     except Exception as e:
         emit({"id": None, "ok": False, "fatal": True, "error": f"model load failed: {e}"})
         sys.exit(1)
@@ -69,8 +85,9 @@ def main():
     # silently reverts to a built-in voice. Detect the capability once up front
     # so we can (a) advertise it in the ready message and (b) short-circuit
     # clone requests with a precise reason instead of a generic stack trace.
-    has_voice_cloning = bool(getattr(model, "has_voice_cloning", True))
-    if has_voice_cloning:
+    default_voice_cloning = bool(getattr(default_model, "has_voice_cloning", True))
+    del default_model  # the cache owns it, so an eviction really frees it
+    if default_voice_cloning:
         log("voice cloning available")
     else:
         log(
@@ -80,21 +97,20 @@ def main():
             "Face) to enable cloning."
         )
 
-    # get_state_for_audio_prompt() does meaningful work (loads the speaker
-    # embedding) — cache per voice id so repeat lines don't pay it again.
-    # Reference-WAV clones cache under their absolute path; built-in ids
-    # cache under their id, so the two namespaces never collide.
-    voice_states = {}
-
-    def voice_state(key):
-        st = voice_states.get(key)
+    # get_state_for_audio_prompt() loads the speaker embedding. Cache it by
+    # both model language and voice so a state created for one model is never
+    # reused with another. Reference paths and built-in ids are separate keys.
+    def voice_state(language, key):
+        state_key = (language, key)
+        st = voice_states.get(state_key)
         if st is None:
+            model = model_cache.get(language)
             st = model.get_state_for_audio_prompt(key)
-            voice_states[key] = st
+            voice_states[state_key] = st
         return st
 
     log("ready")
-    emit({"id": None, "ready": True, "voice_cloning": has_voice_cloning})
+    emit({"id": None, "ready": True, "voice_cloning": default_voice_cloning})
 
     for line in sys.stdin:
         line = line.strip()
@@ -108,6 +124,16 @@ def main():
             if not text:
                 raise ValueError("empty text")
             voice = req.get("voice") or DEFAULT_VOICE
+            model_language = (req.get("model_language") or "english").strip().lower()
+            if model_language not in SUPPORTED_LANGUAGES:
+                raise ValueError(
+                    f"unsupported PocketTTS model language {model_language!r}; "
+                    f"choose one of: {', '.join(SUPPORTED_LANGUAGES)}"
+                )
+            # Released first: the previous request's model may be the one evicted.
+            model = state = None
+            model = model_cache.get(model_language)
+            has_voice_cloning = bool(getattr(model, "has_voice_cloning", True))
             ref = (req.get("reference_wav") or "").strip()
             out = req.get("out")
             if not out:
@@ -140,7 +166,7 @@ def main():
                     log(f"{fell_back_reason}; falling back to {voice!r}")
                 else:
                     try:
-                        state = voice_state(ref)
+                        state = voice_state(model_language, ref)
                         voice_used = ref
                     except Exception as e:
                         fell_back = True
@@ -148,7 +174,7 @@ def main():
                         log(f"reference_wav {ref!r} failed ({e}); falling back to {voice!r}")
             if state is None:
                 try:
-                    state = voice_state(voice)
+                    state = voice_state(model_language, voice)
                     voice_used = voice
                 except Exception as e:
                     # Unknown / unfetchable voice id — fall back to the default
@@ -160,7 +186,7 @@ def main():
                         fell_back_reason = f"voice {voice!r} failed: {e}"
                     log(f"voice {voice!r} failed ({e}); using default {DEFAULT_VOICE!r}")
                     voice = DEFAULT_VOICE
-                    state = voice_state(voice)
+                    state = voice_state(model_language, voice)
                     voice_used = voice
 
             audio = model.generate_audio(state, text)
@@ -172,23 +198,13 @@ def main():
             audio = np.asarray(audio, dtype=np.float32)
             # Loudness. PocketTTS is the operator's chosen on-air voice and was
             # perceived quiet on the (ducked) music bed, so we drive it
-            # deliberately hot: RMS-normalize to a high target, then soft-limit
-            # peaks instead of hard-clipping — so the louder level never chops
-            # into harsh clipping. POCKET_TTS_TARGET_RMS tunes it without a code
-            # change (0.245 linear ≈ -12.2 dBFS RMS, ~+2 dB over the old -14.3).
-            target_rms = float(os.environ.get("POCKET_TTS_TARGET_RMS", "0.245"))
-            rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
-            if rms > 0:
-                audio = audio * (target_rms / rms)
-            # Soft-knee limiter: transparent below `knee`, then tanh-shaped up to
-            # `ceiling` (~-0.26 dBFS). Tames the hotter signal's peaks smoothly
-            # and adds a touch of presence, where a hard clip would distort.
-            knee, ceiling = 0.70, 0.97
-            mag = np.abs(audio)
-            over = mag > knee
-            audio[over] = np.sign(audio[over]) * (
-                knee + (ceiling - knee) * np.tanh((mag[over] - knee) / (ceiling - knee))
-            )
+            # deliberately hot: voice_level.level() RMS-normalizes to a high
+            # target and soft-limits the peaks that pushes up, adding a touch of
+            # presence where a hard clip would distort. POCKET_TTS_TARGET_RMS
+            # tunes it without a code change (0.245 linear ≈ -12.2 dBFS RMS,
+            # ~+2 dB over the old -14.3).
+            target_rms = target_from_env("POCKET_TTS_TARGET_RMS", 0.245, log)
+            audio = level(audio, target_rms)
             # Save as 16-bit PCM (matches the other engines' output format).
             audio_i16 = (audio * 32767.0).astype(np.int16)
             sample_rate = int(getattr(model, "sample_rate", 24000))

@@ -58,20 +58,68 @@ export interface TaggerEvent {
   // Operator-facing sentence, composed at the call site.
   text: string;
   at: string;
+  // The run held something back for the operator (a mass removal, a mass
+  // replaced-file clear). Kept once the run ends (broadcast/tagger.ts `holds`),
+  // because such a run still exits 0 and nothing else would say so.
+  hold?: boolean;
+  // A replaced-file hold's candidates by signal (#2549), so a client can
+  // recommend an answer without parsing `text` (broadcast/tagger.ts `replacedHold`).
+  replaced?: { bySize: number; byChangeTime: number };
 }
 
-export function reportEvent(e: Omit<TaggerEvent, 'at'>): void {
+function reportEvent(e: Omit<TaggerEvent, 'at'>): void {
   console.log(EVENT_PREFIX + JSON.stringify({ ...e, at: new Date().toISOString() }));
 }
 
-// Emits both the terse `[tag] …` line (greppable in docker logs) and the event
-// sentinel, back-to-back, so the capture side can drop the plain echo.
+// Adoption is phase 0 of a potentially long run. Tell the controller as soon
+// as the recovery map is durable so track blocks/likes/pins follow the new IDs.
+// The exit and boot hooks also replay it if this notification is lost.
+export const ROTATION_PREFIX = '[rotation] ';
+
+export interface TaggerRotation {
+  adopted: number;
+  at: string;
+}
+
+export function reportRotation(r: Omit<TaggerRotation, 'at'>): void {
+  console.log(ROTATION_PREFIX + JSON.stringify({ ...r, at: new Date().toISOString() }));
+}
+
+// The first walk after a music-source switch found track blocks it could not
+// place on the new library (music/source-switch.ts strandedTrackBlocks). The
+// controller puts them in the booth log, where an operator will see them.
+export const SWITCH_BLOCKS_PREFIX = '[switch-blocks] ';
+
+export interface SwitchBlocksReport {
+  count: number;
+  /** The first few, for the log line. */
+  tracks: Array<{ name: string | null; artist: string | null }>;
+}
+
+export function reportSwitchBlocks(r: SwitchBlocksReport): void {
+  console.log(SWITCH_BLOCKS_PREFIX + JSON.stringify(r));
+}
+
+// A nonempty authoritative walk has finished adoption AND pruning. Consumers
+// may now rebuild without waiting for enrichment/tagging/analysis to finish.
+// Separate from [rotation], which can arrive before pruning and is only a
+// notification that the journal is durable.
+export const CATALOGUE_PREFIX = '[catalogue] ';
+
+export function reportCatalogueReady(walked: number): void {
+  console.log(CATALOGUE_PREFIX + JSON.stringify({ walked }));
+}
+
+// Bind an event logger to a module's console tag ('tag' / 'analyze'). Each call
+// emits BOTH the terse `[tag] …` line (docker logs stay greppable) AND the event
+// sentinel, so call sites stay one line. Both go to stdout back-to-back so the
+// capture side can drop the plain echo and keep only the structured entry.
 export function makeEventLogger(prefix: string) {
-  return (kind: TaggerEventKind, text: string): void => {
+  return (kind: TaggerEventKind, text: string, opts: Pick<TaggerEvent, 'hold' | 'replaced'> = {}): void => {
     // Collapse newlines: a multi-line echo defeats the controller's de-dup.
     const line = text.replace(/\s*\n\s*/g, ' ');
     console.log(`[${prefix}] ${line}`);
-    reportEvent({ kind, text: line });
+    reportEvent({ kind, text: line, ...opts });
   };
 }
 

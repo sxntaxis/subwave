@@ -5,10 +5,14 @@
 // token-budget gated.
 
 import { z } from 'zod';
+import { isInstrumental } from './lyric-vocal.js';
+import type { PlaylistGenerationResult } from '../schemas/playlist.js';
 import * as subsonic from './subsonic.js';
 import * as library from './library.js';
 import * as embeddings from './embeddings.js';
 import * as analyzer from './analyzer.js';
+import * as likes from '../broadcast/likes.js';
+import * as settings from '../settings.js';
 import { djObject } from '../llm/sdk.js';
 import {
   mergePools,
@@ -25,8 +29,6 @@ import {
   type PoolTrack,
   type DraftTrack,
 } from './playlist-gen-pure.js';
-
-export type { DraftTrack } from './playlist-gen-pure.js';
 
 export interface EraWindow {
   fromYear?: number | null;
@@ -65,15 +67,7 @@ export interface GenerateInput {
   recentPlayIds?: string[];
 }
 
-export interface GenerateResult {
-  tracks: DraftTrack[];
-  name?: string;
-  description?: string;
-  degraded: boolean;
-  reasons: string[];
-  poolSize: number;
-  usedFallback: boolean;
-}
+export type GenerateResult = PlaylistGenerationResult;
 
 const POOL_CAP = 120;              // candidates kept after merge/filter
 const LLM_CANDIDATE_CAP = 90;      // candidates shown to the model (token budget)
@@ -91,9 +85,7 @@ function clampCount(n: number): number {
 function norm(r: any, source: string, baseScore: number): PoolTrack {
   const instrumental =
     typeof r.instrumental === 'boolean' ? r.instrumental
-      : Array.isArray(r.vocalRanges) ? r.vocalRanges.length === 0
-        : r.vocalRanges === null ? null
-          : null;
+      : isInstrumental(r);
   const yearNum = typeof r.year === 'number' ? r.year : parseInt(String(r.year ?? ''), 10);
   return {
     id: String(r.id),
@@ -236,7 +228,11 @@ export async function buildCandidatePool(
   // Fillers when the pool is thin, so a small library stays usable.
   let pool = mergePools(pools);
   if (pool.length < 30) {
-    pools.push(normMany(await subsonic.getStarred().catch(() => []), 'starred', 0.4));
+    // Operator curation only (likes.operatorStarred, gated on likes.influenceDj):
+    // a star a listener like left behind is not the operator's pick. The random
+    // filler beside it is what keeps a small library usable either way.
+    await likes.load();
+    pools.push(normMany(likes.operatorStarred(await subsonic.getStarred().catch((): any[] => []), settings.get()?.likes), 'starred', 0.4));
     const era = eraSpan(knobs.eras);
     pools.push(normMany(
       await subsonic.getRandomSongs({
@@ -260,6 +256,11 @@ export async function buildCandidatePool(
       if (t.durationSec == null && typeof tag.durationSec === 'number' && tag.durationSec > 0) t.durationSec = tag.durationSec;
       if (t.energy == null && tag.energy) t.energy = tag.energy;
       if (!t.moods?.length && Array.isArray(tag.moods) && tag.moods.length) t.moods = tag.moods;
+      // Tail evidence only: it can only say vocal, so a Subsonic or mood row can't
+      // slip tail-sung singing past instrumentalOnly as unknown. Filling these rows
+      // from the head too would change a station that has no tail measurements.
+      const { tailVocalRanges, tailVocalRangesInvalid } = tag;
+      if (t.instrumental == null) t.instrumental = isInstrumental({ tailVocalRanges, tailVocalRangesInvalid });
     }
   }
 
@@ -402,7 +403,7 @@ function projectForLlm(pool: PoolTrack[]): any[] {
   }));
 }
 
-export async function curatePlaylist(
+async function curatePlaylist(
   pool: PoolTrack[],
   input: GenerateInput,
 ): Promise<{ tracks: PoolTrack[]; name?: string; description?: string; usedFallback: boolean }> {
@@ -451,6 +452,8 @@ function toDraft(t: PoolTrack): DraftTrack {
     energy: t.energy ?? null,
     moods: t.moods || [],
     instrumental: t.instrumental ?? null,
+    bpm: typeof t.bpm === 'number' && t.bpm > 0 ? t.bpm : null,
+    key: library.get(t.id)?.musicalKey ?? null,
   };
 }
 

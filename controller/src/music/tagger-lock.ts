@@ -1,9 +1,5 @@
-// Cross-restart lock for the background tagger + analyzer runs. The tagger child
-// is detached, so a controller restart orphans a live worker while in-memory state
-// resets to idle; the pidfile on the shared state dir is the only handle that
-// survives, and so is the source of truth for both the controller spawn path and
-// the standalone CLIs. Two writers on the library DB is the failure it prevents.
-// Imports config only, so the CLI entry points don't pull in the broadcast layer.
+// The detached maintenance worker outlives controller restarts. Share its durable pidfile
+// between controller and CLI entry points to prevent concurrent library writers.
 
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { config } from '../config.js';
@@ -56,6 +52,26 @@ export function isPidAlive(pid: number): boolean {
     return true;
   } catch (err: any) {
     return err?.code === 'EPERM';
+  }
+}
+
+// A bulk pass (the tagger child or a CLI run) holds the single-flight analyzer
+// worker for minutes, so a stem-blend render or a pick-time separation would
+// only queue behind it. The pidfile is that pass's own lock. The daily
+// original-year run ('years') holds the lock too, but never the analyzer.
+export function bulkPassRunning(): boolean {
+  const mode = libraryRunMode();
+  return mode != null && mode !== 'years';
+}
+
+// The mode of the live run holding the pidfile, whoever started it (the
+// controller, or `npm run tag` by hand, which tagger.running can't see).
+export function libraryRunMode(): string | null {
+  try {
+    const info = readPidfile();
+    return info && isPidAlive(info.pid) ? info.mode : null;
+  } catch {
+    return null;
   }
 }
 

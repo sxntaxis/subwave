@@ -1,10 +1,10 @@
 import type { DjPromptPreset, FormState, Persona, SettingsResponse } from './types';
 import {
-  AVATAR_TARGET_PX, DICEBEAR_STYLES, DIAL_NEUTRAL,
+  AVATAR_TARGET_PX, DIAL_NEUTRAL, type WinkfoldPack,
   CHATTERBOX_VOICE_RE, POCKET_TTS_VOICE_RE,
 } from './constants';
 import { CLOUD_PROVIDER_ENV_KEY, cloudProviderLabel } from '../tts/cloudProviderMeta';
-import { PERSONA_TTS_INHERIT, resolvePersonaVoiceSlot } from '../../../lib/schemas.generated';
+import { PERSONA_TTS_INHERIT, resolvePersonaVoiceSlot, takeoverShowId } from '../../../lib/schemas.generated';
 
 /**
  * The slot a persona will actually be voiced by: the 'inherit' sentinel
@@ -38,13 +38,18 @@ export function personaFromSettings(p: Partial<Persona> | undefined, allSkills: 
     tagline: p?.tagline ?? '',
     frequency: p?.frequency ?? 'moderate',
     scriptLength: p?.scriptLength ?? 'concise',
+    identMode: p?.identMode === 'verbatim' ? 'verbatim' : 'improvise',
+    identLines: Array.isArray(p?.identLines) ? p.identLines : [],
     djMode: p?.djMode === true,
     linkStyle: p?.linkStyle === 'announce' ? 'announce' : 'natural',
     humour: typeof p?.humour === 'number' ? p.humour : DIAL_NEUTRAL,
     localColour: typeof p?.localColour === 'number' ? p.localColour : DIAL_NEUTRAL,
     warmth: typeof p?.warmth === 'number' ? p.warmth : DIAL_NEUTRAL,
     soul: p?.soul ?? '',
+    musicLean: typeof p?.musicLean === 'string' ? p.musicLean : '',
     language: typeof p?.language === 'string' ? p.language : '',
+    voiceStyle: typeof p?.voiceStyle === 'string' ? p.voiceStyle : '',
+    alsoSpeaks: typeof p?.alsoSpeaks === 'string' ? p.alsoSpeaks : '',
     avatar: typeof p?.avatar === 'string' ? p.avatar : '',
     tts: {
       engine: p?.tts?.engine ?? 'piper',
@@ -53,6 +58,13 @@ export function personaFromSettings(p: Partial<Persona> | undefined, allSkills: 
       gainDb: typeof p?.tts?.gainDb === 'number' ? p.tts.gainDb : 0,
       speed: typeof p?.tts?.speed === 'number' ? p.tts.speed : 1,
     },
+    fallbackVoice: p?.fallbackVoice && typeof p.fallbackVoice === 'object' && typeof p.fallbackVoice.engine === 'string'
+      ? {
+          engine: p.fallbackVoice.engine,
+          cloudProvider: typeof p.fallbackVoice.cloudProvider === 'string' ? p.fallbackVoice.cloudProvider : 'openai',
+          voice: typeof p.fallbackVoice.voice === 'string' ? p.fallbackVoice.voice : '',
+        }
+      : null,
     skills: Array.isArray(p?.skills) ? p.skills : allSkills,
     // Unlike `skills`, an absent value is not a stand-in for "everything":
     // no tags means no tags.
@@ -111,6 +123,53 @@ export function personasEqual(a: Persona | undefined, b: Persona | undefined): b
   return canonical(a) === canonical(b);
 }
 
+// What deleting this persona takes with it. The controller never refuses the
+// removal: the post-patch integrity sweep (`prepareUpdate` in
+// controller/src/settings.ts) deletes every show the persona hosts, along with
+// those shows' schedule hours and any takeover pinning one, and drops it from
+// guest line-ups. Reads the SAVED shows, the same list the sweep will see.
+//
+// `live` is the takeover as GET /schedule reports it (already null once expired
+// or dangling) plus the moment the operator asked; `now` re-checks expiry
+// because that read can be up to a cache lifetime old. A Default-programming
+// takeover pins no show, so it never ends with one.
+export function personaRemovalImpact(
+  personaId: string,
+  data: SettingsResponse | null,
+  live: { override: { showId?: string | null; expiresAt?: number } | null; now: number } | null = null,
+): { hosts: string[]; guestOn: string[]; endsTakeoverOf: string | null } {
+  const shows = Array.isArray(data?.values?.shows) ? data.values.shows : [];
+  const label = (s: { name?: string }) => (typeof s.name === 'string' && s.name.trim()) || 'Untitled show';
+  const hosted = shows.filter(s => s.personaId === personaId);
+  const pinnedId = takeoverShowId(live?.override);
+  const pinned = pinnedId && typeof live?.override?.expiresAt === 'number' && live.override.expiresAt > live.now
+    ? hosted.find(s => s.id === pinnedId)
+    : undefined;
+  return {
+    hosts: hosted.map(label),
+    guestOn: shows
+      .filter(s => s.personaId !== personaId && Array.isArray(s.guestPersonaIds) && s.guestPersonaIds.includes(personaId))
+      .map(label),
+    endsTakeoverOf: pinned ? label(pinned) : null,
+  };
+}
+
+// Which persona the local "default" points at once a delete has landed. An
+// unsaved "Set as default" survives unless it named the deleted persona;
+// otherwise the default follows the controller's re-point (or the baseline's,
+// for a persona that was never saved). Always lands on a surviving row.
+export function activeAfterDelete(o: {
+  current: string;
+  deletedId: string;
+  baselineActive: string | null;
+  serverActive: string | null;
+  remainingIds: string[];
+}): string {
+  const unsavedChoice = o.current !== o.deletedId && o.current !== o.baselineActive;
+  const candidates = unsavedChoice ? [o.current] : [o.serverActive, o.baselineActive];
+  return [...candidates, o.remainingIds[0]].find(id => !!id && o.remainingIds.includes(id)) ?? o.current;
+}
+
 export function initialsFor(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (!parts.length) return '?';
@@ -120,21 +179,56 @@ export function initialsFor(name: string): string {
   return ((first[0] ?? '') + (last[0] ?? '')).toUpperCase() || '?';
 }
 
-export async function fetchDicebearAvatar(): Promise<string> {
-  const style = DICEBEAR_STYLES[Math.floor(Math.random() * DICEBEAR_STYLES.length)];
-  const seed = Math.random().toString(36).slice(2) + Date.now().toString(36);
-  // admin-query-imperative: random-avatar-download
-  const res = await fetch(
-    `https://api.dicebear.com/9.x/${style}/png?seed=${encodeURIComponent(seed)}&size=${AVATAR_TARGET_PX}`,
-  );
-  if (!res.ok) throw new Error(`DiceBear fetch failed (${res.status})`);
-  const blob = await res.blob();
-  return await new Promise<string>((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result as string);
-    r.onerror = () => reject(r.error || new Error('failed to read DiceBear PNG'));
-    r.readAsDataURL(blob);
+// The seed for the persona's `roll`th Generate press: the name alone first, so a
+// persona's first face is always the same one, then the name plus the roll for
+// a different face on each further press.
+export function winkfoldSeed(persona: { id: string; name: string }, roll: number): string {
+  const base = persona.name.trim() || persona.id;
+  return roll > 0 ? `${base} ${roll}` : base;
+}
+
+// Draws a Winkfold avatar as a still (motion off) and rasterises it to the same
+// 512×512 WebP an upload becomes, so the controller, the app, lock-screen
+// artwork and persona bundles see an ordinary image. The package is loaded on
+// the first press only: it carries every pack's artwork.
+//
+// Each pack keeps its own framing (`shape: 'auto'`): `square` crops a Profiles
+// head to a close-up. Pixels and Stamps leave transparent edges in every shape,
+// which a JPEG fallback would turn black, so the square is filled first with a
+// pale tint of the avatar's own colour.
+export async function generateWinkfoldAvatar(pack: WinkfoldPack, seed: string): Promise<string> {
+  const { renderAvatarSvg, resolveAvatar, tintColor } = await import('@winkfold/avatars/core');
+  const options = { name: seed, variant: pack, shape: 'auto' } as const;
+  const svg = renderAvatarSvg({
+    ...options,
+    size: AVATAR_TARGET_PX,
+    motion: 'off',
+    embedStyles: true,
   });
+  const backdrop = tintColor(resolveAvatar(options).color, 0.7);
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  try {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = AVATAR_TARGET_PX;
+    canvas.height = AVATAR_TARGET_PX;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('canvas 2d context unavailable');
+    ctx.fillStyle = backdrop;
+    ctx.fillRect(0, 0, AVATAR_TARGET_PX, AVATAR_TARGET_PX);
+    ctx.drawImage(img, 0, 0, AVATAR_TARGET_PX, AVATAR_TARGET_PX);
+    // Same encoding as fileToAvatarDataUrl: a PNG data URL would pass the
+    // controller's 600 KB JSON cap, and a canvas without WebP falls back to JPEG.
+    const webp = canvas.toDataURL('image/webp', 0.9);
+    return webp.startsWith('data:image/webp')
+      ? webp
+      : canvas.toDataURL('image/jpeg', 0.9);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 // Resize + center-crop to a square client-side, so no server-side image
@@ -228,5 +322,10 @@ export function engineLabel(p: Persona, data: SettingsResponse | null = null): s
   if (t?.engine === 'pocket-tts') return `pocket-tts / ${voice || 'alba'}${suffix}`;
   if (t?.engine === 'cloud') return `cloud / ${t.cloudProvider} / ${voice || '—'}${suffix}`;
   if (t?.engine === 'remote') return `remote / ${voice || '—'}${suffix}`;
+  // Gemini had no branch here, so a persona on it fell through to the piper
+  // fallback and the hero banner reported "piper / Despina" — naming a local
+  // engine that never rendered it. A wrong engine name on screen sends the
+  // operator looking for a piper voice they never set.
+  if (t?.engine === 'gemini') return `gemini / ${voice || 'station default'}${suffix}`;
   return `piper / ${voice || 'built-in'}${suffix}`;
 }

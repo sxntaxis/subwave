@@ -1,9 +1,9 @@
 """web/scripts/verify-forms.py
 
 Drives the isolated verify stack (controller :7791, web :7793) through every
-form converted to react-hook-form. Not part of CI — web/ has no test suite
-and the merge gate is lint. This is the evidence for a forms PR; run it
-after touching any converted form.
+form converted to react-hook-form. Not part of CI — the merge gate is lint,
+and `npm test` covers form logic but not the rendered wiring. This is the
+evidence for a forms PR; run it after touching any converted form.
 
 Usage: SUBWAVE_VERIFY_ALLOW_DESTRUCTIVE=1 python3 web/scripts/verify-forms.py [check ...]
 Every check in CHECKS runs with no args; name one or more to run a subset.
@@ -48,6 +48,7 @@ locator's OWN id (a plain field) or aria-labelledby (a group control —
 fieldAria's groupProps carries no id, see lib/form.ts).
 """
 import base64
+import io
 import json
 import os
 import re
@@ -55,8 +56,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -281,6 +285,60 @@ def check(fn):
 
 
 TAKEOVER_SHOW_NAME = "Verify Takeover Show"
+
+
+@check
+def music_selection(page):
+    """Selection saves and section Discard preserve independent LLM controls."""
+    original = json.loads(api("/settings"))["values"]["llm"]
+    keys = ["trackSelection", "shortlistPasses", "shortlistSearchPreparation", "requestMatching", "segmentRuntime"]
+    try:
+        api_write("POST", "/settings", {"llm": {
+            "trackSelection": "agentic", "shortlistPasses": 3, "shortlistSearchPreparation": False,
+            "requestMatching": "agentic", "segmentRuntime": "agentic",
+        }})
+        page.goto(f"{WEB}/admin/settings?section=selection")
+        shortlist = page.get_by_role("radio", name="Track Shortlist", exact=True)
+        shortlist.wait_for()
+        shortlist.click()
+        page.get_by_role("radio", name="5", exact=True).click()
+        preparation = page.locator(".field").filter(has=page.get_by_text("Prepare targeted searches", exact=True))
+        preparation.get_by_role("radio", name="On", exact=True).click()
+        with page.expect_response(
+            lambda r: r.url.endswith("/settings") and r.request.method == "POST"
+        ) as saved:
+            page.get_by_role("button", name="Save music selection", exact=True).click()
+        assert saved.value.status == 200
+        page.get_by_role("button", name="Discard", exact=True).wait_for(state="hidden")
+        llm = json.loads(api("/settings"))["values"]["llm"]
+        assert llm["trackSelection"] == "shortlist" and llm["shortlistPasses"] == 5
+        assert llm["pickerAgent"] is False
+        assert llm["shortlistSearchPreparation"] is True
+        assert llm["requestMatching"] == "agentic" and llm["segmentRuntime"] == "agentic"
+
+        page.reload()
+        shortlist.wait_for()
+        assert shortlist.get_attribute("aria-checked") == "true"
+        assert preparation.get_by_role("radio", name="On", exact=True).get_attribute("aria-checked") == "true"
+        preparation.get_by_role("radio", name="Off", exact=True).click()
+        page.get_by_role("radio", name="Agentic Tools", exact=True).click()
+        page.get_by_role("button", name=re.compile(r"DJ behaviour.*speech", re.I)).click()
+        direct = page.get_by_role("radio", name="Direct", exact=True)
+        direct.click()
+        page.get_by_role("button", name=re.compile(r"LLM provider.*model routing", re.I)).click()
+        assert page.get_by_role("button", name="Discard", exact=True).count() == 0
+        assert page.get_by_text("Next-track picker", exact=True).count() == 0
+
+        page.get_by_role("button", name=re.compile(r"Music selection.*agentic", re.I)).click()
+        page.get_by_role("button", name="Discard", exact=True).click()
+        assert shortlist.get_attribute("aria-checked") == "true"
+        assert preparation.get_by_role("radio", name="On", exact=True).get_attribute("aria-checked") == "true"
+        page.get_by_role("button", name=re.compile(r"DJ behaviour.*speech", re.I)).click()
+        assert direct.get_attribute("aria-checked") == "true"
+        page.get_by_role("button", name="Discard", exact=True).click()
+        assert page.get_by_role("radio", name="Agentic", exact=True).get_attribute("aria-checked") == "true"
+    finally:
+        api_write("POST", "/settings", {"llm": {key: original[key] for key in keys}})
 
 
 @check
@@ -1242,10 +1300,34 @@ def onboarding(page):
         _wait_http(f"{ONBOARD_WEB}/onboarding")
 
         # 1. The wizard renders step 1 and NOT the "already set up" fallback.
+        #    Step 1 is the station's name (useWizard.ts STEP_ORDER): it cannot
+        #    fail, and the later steps speak of the station by it.
         page.goto(f"{ONBOARD_WEB}/onboarding")
-        page.wait_for_selector("text=Connect Navidrome", timeout=20000)
+        page.wait_for_selector("text=Name your station", timeout=20000)
 
-        # 2. Navidrome step: Test connection gates on navidromeProbeSchema
+        # 2. Station step: the one genuinely NEW, field-addressable validation
+        #    rule in this migration (stationName <= SETTINGS_STATION_NAME_MAX) —
+        #    confirmed by hand against the pre-migration code that neither the
+        #    error text nor a disabled Next existed there at all. assert_aria
+        #    proves the id it points at is really in the DOM, not just that
+        #    SOME error rendered somewhere on the page.
+        station = page.get_by_label("Station name")
+        dj_next = page.get_by_role("button", name="Next →")
+        station.fill("x" * 81)
+        wait_for_invalid(page, station, timeout=5000)
+        assert_aria(page, station)
+        assert_field_error(page, station, "station name must be 80 chars or fewer")
+        assert dj_next.is_disabled(), "Station Next stayed enabled with an over-length station name"
+
+        station.fill("Verify Station")
+        wait_for_invalid(page, station, invalid=False, timeout=5000)
+        assert station.get_attribute("aria-invalid") is None, "station name still marked invalid"
+        assert not dj_next.is_disabled(), "Station Next stayed disabled on a valid station name"
+
+        dj_next.click()
+        page.wait_for_selector("text=Where is your music?", timeout=15000)
+
+        # 3. Music step: Test connection gates on navidromeProbeSchema
         #    (all three fields required), Next does not (skipping Navidrome
         #    is a supported path — useWizard.save()/routes/onboarding.ts both
         #    persist empty creds fine).
@@ -1260,66 +1342,50 @@ def onboarding(page):
         assert not test_conn.is_disabled(), "Test connection stayed disabled with all 3 fields filled"
 
         next_btn.click()
-        page.wait_for_selector("text=Pick a language model", timeout=15000)
+        page.wait_for_selector("text=Who runs the DJ's brain?", timeout=15000)
 
-        # 3. LLM step: the FAILS-BEFORE case (confirmed by hand against the
+        # 4. Brain step: the FAILS-BEFORE case (confirmed by hand against the
         #    pre-migration code: clearing Model neither disabled Next nor
         #    blocked advancing — there was no gating at all). Now the step's
         #    own resolver is llmProbeSchema, so formState.isValid — gating
         #    both Next and the Test button, one source of truth — goes false
         #    the moment Model is empty.
         next_btn = page.get_by_role("button", name="Next →")
-        assert not next_btn.is_disabled(), "LLM Next should start enabled (DEFAULT_DATA is already valid)"
+        assert not next_btn.is_disabled(), "Brain Next should start enabled (DEFAULT_DATA is already valid)"
         model = page.get_by_label("Model")
         model.fill("")
         page.wait_for_timeout(300)
-        assert next_btn.is_disabled(), "LLM Next did not disable once Model was cleared"
-        assert page.get_by_role("button", name="Send a test prompt").is_disabled(), (
-            "Send a test prompt did not disable once Model was cleared"
+        assert next_btn.is_disabled(), "Brain Next did not disable once Model was cleared"
+        assert page.get_by_role("button", name="Hear from the DJ").is_disabled(), (
+            "Hear from the DJ did not disable once Model was cleared"
         )
         model.fill("verify-model")
         page.wait_for_timeout(300)
-        assert not next_btn.is_disabled(), "LLM Next did not re-enable once Model was restored"
+        assert not next_btn.is_disabled(), "Brain Next did not re-enable once Model was restored"
 
+        # Next tests the untested model first; this one is unreachable, so the
+        # step holds once with its reason and the button becomes the way on
+        # (llmGate.ts).
         next_btn.click()
-        page.wait_for_selector("text=Choose a voice engine", timeout=15000)
+        page.get_by_role("button", name="Continue anyway →").click(timeout=70000)
+        page.wait_for_selector("text=What does the DJ sound like?", timeout=15000)
 
-        # 4. TTS step: the default-engine SelectField renders as a real Radix
-        #    combobox (the swap from a native <select>), not just present.
-        engine_select = page.get_by_label("Default engine")
-        assert engine_select.get_attribute("role") == "combobox", (
-            f"expected Default engine to be a combobox (SelectField), got role={engine_select.get_attribute('role')!r}"
-        )
+        # 5. Voice step: the built-in engines are a radiogroup of cards, one
+        #    of them checked, and the rest stay behind "More voices" until
+        #    asked for.
+        voices = page.get_by_role("radiogroup", name="Voice", exact=True)
+        assert voices.get_by_role("radio").count() == 2, "expected the two built-in voices as radios"
+        assert voices.get_by_role("radio", checked=True).count() == 1, "expected exactly one voice checked"
+        assert page.get_by_role("radiogroup", name="More voices").count() == 0, "More voices showed before it was asked for"
         page.get_by_role("button", name="Next →").click()
-        page.wait_for_selector("text=DJ persona", timeout=15000)
-
-        # 5. DJ step: the one genuinely NEW, field-addressable validation rule
-        #    in this migration (stationName <= SETTINGS_STATION_NAME_MAX) —
-        #    confirmed by hand against the pre-migration code that neither the
-        #    error text nor a disabled Next existed there at all. assert_aria
-        #    proves the id it points at is really in the DOM, not just that
-        #    SOME error rendered somewhere on the page.
-        station = page.get_by_label("Station name")
-        dj_next = page.get_by_role("button", name="Next →")
-        station.fill("x" * 81)
-        wait_for_invalid(page, station, timeout=5000)
-        assert_aria(page, station)
-        assert_field_error(page, station, "station name must be 80 chars or fewer")
-        assert dj_next.is_disabled(), "DJ Next stayed enabled with an over-length station name"
-
-        station.fill("Verify Station")
-        wait_for_invalid(page, station, invalid=False, timeout=5000)
-        assert station.get_attribute("aria-invalid") is None, "station name still marked invalid"
-        assert not dj_next.is_disabled(), "DJ Next stayed disabled on a valid station name"
-
-        dj_next.click()
-        page.wait_for_selector("text=All set?", timeout=15000)
+        page.wait_for_selector("text=Ready to go on air?", timeout=15000)
 
         # 6. Save — the full round trip, not just a client-side state flip:
         #    confirmed against GET /onboarding/status on the SECOND
         #    controller afterward, same pattern as festivals()/moods()'s save
-        #    steps against the shared one.
-        page.get_by_role("button", name="Save and finish").click()
+        #    steps against the shared one. The Navidrome fields were filled, so
+        #    the wizard ends on the on-air screen (OnAir.tsx).
+        page.get_by_role("button", name="● Go on air").click()
         page.wait_for_selector("text=You're on air.", timeout=20000)
         after = json.loads(_onboard_curl("GET", f"{ONBOARD_API}/onboarding/status"))
         assert after.get("needsSetup") is False, f"needsSetup did not flip to false after save: {after}"
@@ -1362,6 +1428,43 @@ def onboarding(page):
 
 
 PERSONA_VERIFY_NAME = "Verify Persona"
+
+
+def preview_wav(seconds=4, sample_rate=24000):
+    """A real, browser-decodable PCM WAV served by the fake Remote endpoint."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(b"\x00\x00" * (seconds * sample_rate))
+    return buf.getvalue()
+
+
+class PreviewRemoteTtsHandler(BaseHTTPRequestHandler):
+    audio = preview_wav()
+    speak_bodies = []
+
+    def do_GET(self):
+        body = b'{"ok":true}' if self.path == "/health" else b"not found"
+        self.send_response(200 if self.path == "/health" else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(size) or b"{}")
+        type(self).speak_bodies.append(body)
+        self.send_response(200 if self.path == "/speak" else 404)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(self.audio)))
+        self.end_headers()
+        self.wfile.write(self.audio)
+
+    def log_message(self, _format, *_args):
+        pass
 
 
 @check
@@ -1542,6 +1645,185 @@ def personas(page):
         page.unroute("**/settings", mock_tts_refusal)
 
 
+@check
+def gemini_persona_style(page):
+    """Save/reload delivery style and audition unsaved edits through both controls."""
+    import copy
+    before = json.loads(api("/settings"))["values"]
+    personas = copy.deepcopy(before["personas"])
+    speaker = next(p for p in personas if p["name"] == "Wren")
+    speaker["tts"].update({"engine": "gemini", "voice": "Puck"})
+    speaker["voiceStyle"] = "Warm and unhurried."
+    previews = []
+
+    def sample(route):
+        previews.append(route.request.post_data_json)
+        route.fulfill(status=200, content_type="audio/wav", body=preview_wav(seconds=1))
+
+    page.route("**/settings/tts/preview", sample)
+    try:
+        api_write("POST", "/settings", {"personas": personas})
+        page.goto(f"{WEB}/admin/personas")
+        page.get_by_role("button", name="Edit Wren").click()
+        dialog = page.get_by_role("dialog")
+        style = dialog.get_by_label("Delivery style")
+        assert style.input_value() == "Warm and unhurried."
+        assert style.get_attribute("maxlength") == "300"
+        style.evaluate("el => el.removeAttribute('maxlength')")
+        style.fill("x" * 301)
+        wait_for_invalid(page, style)
+        assert_aria(page, style)
+        assert dialog.get_by_role("button", name="Save persona").is_disabled()
+        style.fill("Dry and understated.")
+        with page.expect_response("**/settings/tts/preview"):
+            dialog.get_by_role("button", name="Play sample", exact=True).click()
+        assert previews[-1]["voiceStyle"] == "Dry and understated."
+        assert next(p for p in json.loads(api("/settings"))["values"]["personas"]
+                    if p["id"] == speaker["id"])["voiceStyle"] == "Warm and unhurried."
+
+        # The picker has its own preview path, which must carry the same edit.
+        dialog.get_by_role("button", name=re.compile("^Puck")).click()
+        with page.expect_response("**/settings/tts/preview"):
+            page.get_by_role("option", name=re.compile("Puck")).get_by_role("button", name="Play preview").click()
+        assert len(previews) == 2
+        assert previews[-1]["voiceStyle"] == "Dry and understated."
+        page.keyboard.press("Escape")
+        dialog.get_by_role("button", name="Save persona").click()
+        dialog.wait_for(state="detached")
+        saved = json.loads(api("/settings"))["values"]["personas"]
+        assert next(p for p in saved if p["id"] == speaker["id"])["voiceStyle"] == "Dry and understated."
+        page.reload()
+        page.get_by_role("button", name="Edit Wren").click()
+        assert page.get_by_label("Delivery style").input_value() == "Dry and understated."
+
+        # Inheritance must expose the style when the station resolves to Gemini.
+        inherited = next(p for p in saved if p["id"] == speaker["id"])
+        inherited["tts"].update({"engine": "inherit", "voice": ""})
+        api_write("POST", "/settings", {"personas": saved, "tts": {"defaultEngine": "gemini"}})
+        page.reload()
+        page.get_by_role("button", name="Edit Wren").click()
+        assert page.get_by_label("Delivery style").input_value() == "Dry and understated."
+    finally:
+        page.unroute("**/settings/tts/preview", sample)
+        api_write("POST", "/settings", {"personas": before["personas"],
+                  "tts": {"defaultEngine": before["tts"]["defaultEngine"]}})
+
+
+@check
+def persona_preview_rate(page):
+    """A persona preview auditions engine speed × persona speed.
+
+    The preview API accepts one final rate. This drives a real inherited Remote
+    persona through the browser, captures that request, and decodes the WAV the
+    isolated controller actually returns. Programme/daypart pacing is
+    intentionally absent: previews are stable auditions of the two saved
+    controls, while the live dispatcher applies the current programme factor.
+    """
+    before = json.loads(api("/settings"))["values"]
+    before_tts = before["tts"]
+    before_personas = before["personas"]
+    personas_for_preview = []
+    for persona in before_personas:
+        copy = json.loads(json.dumps(persona))
+        if copy.get("name") == "Wren":
+            copy["tts"]["engine"] = "inherit"
+            copy["tts"]["speed"] = 2
+        personas_for_preview.append(copy)
+
+    PreviewRemoteTtsHandler.speak_bodies = []
+    remote = ThreadingHTTPServer(("127.0.0.1", 0), PreviewRemoteTtsHandler)
+    remote_thread = threading.Thread(target=remote.serve_forever, daemon=True)
+    remote_thread.start()
+    remote_url = f"http://127.0.0.1:{remote.server_address[1]}"
+
+    try:
+        api_write("POST", "/settings", {
+            "tts": {
+                "defaultEngine": "remote",
+                "remote": {"url": remote_url},
+                "speed": {**before_tts["speed"], "remote": 0.5},
+            },
+            "personas": personas_for_preview,
+        })
+
+        def open_wren():
+            page.goto(f"{WEB}/admin/personas")
+            page.wait_for_selector("text=The voices on your station.")
+            page.get_by_role("button", name="Edit Wren").click()
+            dialog = page.get_by_role("dialog")
+            dialog.wait_for()
+            slider = dialog.get_by_label("Speech speed multiplier")
+            assert slider.is_enabled(), "inherited Remote persona speed is disabled"
+            assert slider.input_value() == "2", "persona speed did not hydrate at 2x"
+            return dialog
+
+        def assert_preview(dialog, expected_rate, min_duration, max_duration):
+            with page.expect_response(
+                lambda response: response.url.endswith("/settings/tts/preview")
+                and response.request.method == "POST"
+            ) as response_info:
+                dialog.get_by_role("button", name="Play sample").click()
+
+            response = response_info.value
+            assert response.status == 200, f"preview returned HTTP {response.status}"
+            preview_body = response.request.post_data_json
+            assert preview_body["speed"] == expected_rate, (
+                f"persona preview posted {preview_body['speed']!r}, expected {expected_rate}"
+            )
+            assert PreviewRemoteTtsHandler.speak_bodies, "fake Remote endpoint received no /speak call"
+            assert set(PreviewRemoteTtsHandler.speak_bodies[-1]) == {"text", "voice"}, (
+                "preview changed the Remote /speak wire contract"
+            )
+
+            audio = dialog.locator("audio")
+            # media-chrome keeps its slotted <audio> element visually hidden;
+            # the browser still decodes it and exposes duration metadata.
+            audio.wait_for(state="attached")
+            duration = audio.evaluate("""element => new Promise((resolve, reject) => {
+              const finish = () => Number.isFinite(element.duration)
+                ? resolve(element.duration)
+                : reject(new Error('preview duration is not finite'));
+              if (element.readyState >= 1) finish();
+              else {
+                element.addEventListener('loadedmetadata', finish, { once: true });
+                element.addEventListener('error', () => reject(new Error('preview audio failed to decode')), { once: true });
+              }
+            })""")
+            assert min_duration <= duration <= max_duration, (
+                f"preview duration {duration:.6f}s fell outside "
+                f"[{min_duration:.3f}, {max_duration:.3f}]s"
+            )
+            return preview_body["speed"], duration
+
+        # Saved 0.5x engine × 2x persona composes to unity, preserving all four
+        # seconds of the endpoint's WAV.
+        unity_rate, unity_duration = assert_preview(open_wren(), 1, 3.95, 4.05)
+
+        # Exercise the actual non-unity Remote path too: 0.75x × 2x = 1.5x,
+        # so the same 4s source decodes to about 2.667s in the browser.
+        api_write("POST", "/settings", {
+            "tts": {"speed": {**before_tts["speed"], "remote": 0.75}},
+        })
+        shaped_rate, shaped_duration = assert_preview(open_wren(), 1.5, 2.62, 2.72)
+        print(
+            "  persona preview evidence: "
+            f"posted {unity_rate}x -> {unity_duration:.6f}s; "
+            f"posted {shaped_rate}x -> {shaped_duration:.6f}s"
+        )
+    finally:
+        remote.shutdown()
+        remote.server_close()
+        remote_thread.join(timeout=5)
+        api_write("POST", "/settings", {
+            "tts": {
+                "defaultEngine": before_tts["defaultEngine"],
+                "remote": before_tts["remote"],
+                "speed": before_tts["speed"],
+            },
+            "personas": before_personas,
+        })
+
+
 SHOW_VERIFY_NAME = "Verify Show"
 GHOST_SHOW_NAME = "Verify Ghost Show"
 
@@ -1691,7 +1973,7 @@ def shows(page):
         dialog = page.get_by_role("dialog")
         dialog.wait_for()
 
-        host_field = dialog.get_by_label("persona owner")
+        host_field = dialog.get_by_role("combobox", name="Host", exact=True)
         wait_for_invalid(page, host_field)
         assert_aria(page, host_field)
         assert_field_error(page, host_field, "must reference an existing persona")
@@ -1728,7 +2010,7 @@ def shows(page):
 
         # Host defaults to the roster's first persona; pin it explicitly so the
         # guest-overlap scenario below is deterministic regardless of roster order.
-        host_field = dialog.get_by_label("persona owner")
+        host_field = dialog.get_by_role("combobox", name="Host", exact=True)
         host_field.click()
         page.get_by_role("option", name="Marlowe").click()
 
@@ -1966,7 +2248,13 @@ def playlists(page):
     premise.
     """
     page.goto(f"{WEB}/admin/playlists")
+    # The page opens on the crate (every playlist on the music server); the
+    # recipe rail is the editor's, one press in. The crate's own read fails
+    # here (unreachable Navidrome, see above) and the button is there anyway.
+    page.get_by_role("button", name="New set", exact=True).click()
     page.wait_for_selector("text=Describe the set")
+    # The year window is folded under "Catalogue", which unmounts while shut.
+    page.get_by_role("button", name="Catalogue").click()
 
     # 1. The year DualRange clamps rather than ever allowing an inverted
     #    window — see the docstring for why this replaces the brief's literal
@@ -2121,8 +2409,9 @@ def assert_throwaway_stack():
     So the load-bearing check is now a plain opt-in: the caller must set
     `SUBWAVE_VERIFY_ALLOW_DESTRUCTIVE=1` (or any other truthy-looking value —
     see `_env_truthy`) before running this file at all, which the product
-    never sets on its own. `.claude/skills/verify/SKILL.md`'s documented
-    isolated-controller boot is the one place that should ever export it.
+    never sets on its own. Export it by hand only in the shell that booted
+    the isolated stack from `.claude/skills/verify/SKILL.md`; the skill
+    itself does not set it.
 
     The old credential + roster checks are kept, but now purely as a
     SECONDARY sanity check that runs only once the opt-in has already been

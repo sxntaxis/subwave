@@ -20,13 +20,16 @@
 // Run: `npm test -- backup-routes`.
 
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { listen as listenHttp } from './test-utils/http.js';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createTempDir } from './test-utils/temp-dir.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-const stateRoot = mkdtempSync(path.join(tmpdir(), 'subwave-backup-routes-'));
+const testRoot = createTempDir(path.join(tmpdir(), 'subwave-backup-routes-'));
+const stateRoot = path.join(testRoot, 'state');
+mkdirSync(stateRoot);
 process.env.STATE_DIR = stateRoot;
 delete process.env.ADMIN_USER;
 delete process.env.ADMIN_PASS;
@@ -38,14 +41,12 @@ const { isScheduledBackupName, scheduledBackupName } = await import('../src/back
 const app = express();
 app.use(express.json());
 app.use(router);
-const server = createServer(app);
-await new Promise<void>(r => { server.listen(0, '127.0.0.1', () => r()); });
+const { server, url: base } = await listenHttp(app);
 // unref, or the listening socket holds the event loop open and the test FILE
 // never exits — which under scripts/run-tests.ts (concurrency 1) wedges the
 // whole suite rather than failing it. An in-flight fetch still keeps the loop
 // alive on its own while a request is being served.
 server.unref();
-const base = `http://127.0.0.1:${(server.address() as any).port}`;
 
 // Two files one word apart: the schedule's own, and the one an operator
 // downloaded and copied back to restore past a proxy's upload cap (#612).
@@ -119,7 +120,7 @@ test('GET /backup/file/:name cannot read outside the state dir', async () => {
 
 test('a zip the SCHEDULE wrote restores like any other', async () => {
   // The claim the whole feature rests on: POST /backup/import-file cannot tell
-  // a scheduled archive from a hand-pressed one, because buildBackupZip() is
+  // a scheduled archive from a hand-pressed one, because writeBackupZip() is
   // the single assembly behind both. Export one, park it under the SCHEDULED
   // name, and restore it back through the disk path.
   const exported = await fetch(`${base}/backup/export`);
@@ -160,4 +161,27 @@ test('POST /backup/import-file refuses a name it must not read', async () => {
     });
     assert.equal(res.status, 400, `${JSON.stringify(file)} must be refused`);
   }
+});
+
+test('restore keeps show allowlists', async () => {
+  const settings = await import('../src/settings.js');
+  await settings.load();
+  const personaId = settings.get().personas[0].id;
+  const lunch = { id: 's_lunch', name: 'The lunch show', personaId, allowedJingles: ['jingle_a.wav'], allowedBeds: ['bed-x'] };
+  await settings.update({ shows: [lunch] } as never);
+  const zip = Buffer.from(await (await fetch(`${base}/backup/export`)).arrayBuffer());
+  const name = 'subwave-backup-allowlists.zip';
+  writeFileSync(path.join(stateRoot, name), zip);
+
+  // Clear the lists, then restore the snapshot that still has them.
+  await settings.update({ shows: [{ ...lunch, allowedJingles: [], allowedBeds: [] }] } as never);
+  const res = await fetch(`${base}/backup/import-file`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file: name }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  const restored = settings.get().shows.find((s: any) => s.id === 's_lunch') as any;
+  assert.deepEqual(restored.allowedJingles, ['jingle_a.wav']);
+  assert.deepEqual(restored.allowedBeds, ['bed-x']);
 });

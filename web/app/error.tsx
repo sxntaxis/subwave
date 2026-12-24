@@ -3,19 +3,11 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import Masthead from '@/components/landing/Masthead';
-import StationFooter from '@/components/landing/StationFooter';
+import Masthead from '@/components/landing/MastheadView';
+import DialFooter from '@/components/landing/DialFooter';
 
-// Site-wide error boundary, below the root layout; a throw in the root layout
-// itself falls through to global-error.tsx. Most failures here are data
-// failures (the public pages read the controller or the community catalog at
-// request time), so the recovery path has to actually re-fetch.
-//
-// `reset()` alone does NOT re-fetch — it clears the error state and re-renders
-// the same children, reproducing a failed server fetch. `router.refresh()`
-// re-runs the server render, so the pair is what makes "Try again" mean
-// something. Next 16.2's `unstable_retry` does both, but this ships to
-// self-hosted operators and shouldn't depend on an `unstable_` export.
+// reset() clears the boundary but does not refetch failed server data. Pair it with
+// router.refresh() to retry the server render.
 
 export default function Error({
   error,
@@ -84,8 +76,8 @@ export default function Error({
             </p>
           )}
         </article>
-        <StationFooter />
       </main>
+      <DialFooter />
     </div>
   );
 }

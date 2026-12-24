@@ -14,14 +14,14 @@ export interface StationIdentity {
 
 // Also the default of the controller's `settings.station`, so an
 // un-personalised install reports this verbatim.
-export const DEFAULT_STATION = 'SUB/WAVE';
+const DEFAULT_STATION = 'SUB/WAVE';
 
 const IDENTITY_CACHE_MS = 60_000;
 let identityCache: { value: StationIdentity; expiresAt: number } | null = null;
 
 // Returns null on any failure so the caller falls back to generic SUB/WAVE
 // branding. The preview must never break.
-export async function fetchStationIdentity(): Promise<StationIdentity | null> {
+async function fetchStationIdentity(): Promise<StationIdentity | null> {
   const now = Date.now();
   if (identityCache && identityCache.expiresAt > now) return identityCache.value;
 

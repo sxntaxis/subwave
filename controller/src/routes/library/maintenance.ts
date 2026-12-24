@@ -1,0 +1,833 @@
+import express from 'express';
+import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import { requireAdmin } from '../../middleware/auth.js';
+import * as library from '../../music/library.js';
+import * as blocklist from '../../music/blocklist.js';
+import * as db from '../../music/library-db.js';
+import * as coverage from '../../music/library-coverage.js';
+import { exportAttentionCsv } from '../../music/library-overview.js';
+import * as subsonic from '../../music/subsonic.js';
+import * as lastfm from '../../music/lastfm.js';
+import { lastfmKeySkippedLine, listAfterArtistLookup } from '../../music/lastfm-tag-policy.js';
+import * as musicbrainz from '../../music/musicbrainz.js';
+import { lookupOriginalYearAnySource } from '../../music/original-year.js';
+import { discogsTagsEnabled } from '../../music/discogs-tags.js';
+import { albumSearchFor, discogsAlbumKey } from '../../music/discogs-tags-policy.js';
+import { answerDiscogsAlbum, discogsAlbumJob } from '../../music/tag-library/discogs-tags-pass.js';
+import * as settings from '../../settings.js';
+import * as embeddings from '../../music/embeddings.js';
+import { resolveEraYear } from '../../music/show-filter.js';
+import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
+import * as coyote from '../../coyote/client.js';
+import { queue } from '../../broadcast/queue.js';
+import {
+  tagger, taggerView, startAnalyzer, startReconcile, taggerLogSince, taggerLogFiles, taggerLogFile,
+} from '../../broadcast/tagger.js';
+import { validateBody, validateBodyAsync } from '../../middleware/validate.js';
+import { parseReplacedAnswer } from '../../schemas/replaced-answer.js';
+import {
+  beatGridBackfillBodySchema, beatGridBackfillPauseBodySchema, beatGridSettingsBodySchema,
+  type BeatGridBackfillBody, type BeatGridSettingsBody,
+} from '../../schemas/beat-grid.js';
+import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
+import type { z } from 'zod';
+import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
+import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
+import { requestStemBeatsAudition } from '../../music/analyzer.js';
+import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
+import { listStemBeatsCandidates, prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
+import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
+import { transitionRefreshDueIds } from '../../music/library-db/tracks.js';
+
+type ManualTagBody = z.output<ReturnType<typeof manualTagSchema>>;
+type OriginalYearBody = z.output<ReturnType<typeof originalYearSchema>>;
+interface LibrarySong {
+  id: string;
+  albumId?: string;
+  artistId?: string;
+  path?: string | null;
+  musicBrainzId?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  year?: number | string | null;
+  originalYear?: number | null;
+  originalYearSource?: string | null;
+  isCompilation?: boolean | null;
+  eraUntrusted?: boolean | null;
+  genre?: string | null;
+  duration?: number | null;
+}
+
+function coyoteHttpStatus(err: unknown): number {
+  if (!(err instanceof coyote.CoyoteError)) return 500;
+  if (err.code === 'INVALID_REQUEST' || err.code === 'INVALID_MOOD' || err.code === 'INVALID_LOCATOR') return 400;
+  if (err.code === 'IDENTITY_NOT_FOUND' || err.code === 'IDENTITY_AMBIGUOUS' || err.code === 'IDENTITY_DUPLICATE' || err.code === 'FORMAT_LIMITED') return 422;
+  if (err.code === 'COYOTE_UNAVAILABLE' || err.code === 'COYOTE_TIMEOUT') return 503;
+  return 500;
+}
+
+export const router = express.Router();
+
+router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json({
+  ...beatGridStatus(), latestStemPreparation: queue.latestStemPreparation(),
+}));
+
+router.get('/library/stem-beats/candidates', requireAdmin, (_req, res) => {
+  try {
+    return res.json({ tracks: listStemBeatsCandidates() });
+  } catch {
+    return res.status(503).json({ error: 'Stem Beats candidates could not be read.' });
+  }
+});
+
+router.patch('/library/beat-grids', requireAdmin, validateBody(beatGridSettingsBodySchema, { messages: 'verbatim' }), async (req, res) => {
+  const { paused, enabled, pickTimeDevice } = req.body as BeatGridSettingsBody;
+  await settings.update({ audio: {
+    ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
+    ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
+    ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
+  } });
+  return res.json(beatGridStatus());
+});
+
+router.post('/library/beat-grids/backfill', requireAdmin, validateBody(beatGridBackfillBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { limit, refresh, trackIds, refreshCues, cuesOnly, retaggedOnly } = req.body as BeatGridBackfillBody;
+  if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
+  if (((trackIds || cuesOnly) && !retaggedOnly) && (settings.get().transitions.stemsEnabled === false
+    || settings.get().transitions.stemsStyle !== 'new-style'
+    || settings.get().transitions.newStyleStemBeats !== true)) {
+    return res.status(409).json({ error: 'Enable New Style Stem Beats to prepare its cues.' });
+  }
+  const refreshIds = retaggedOnly ? transitionRefreshDueIds(0) : trackIds;
+  if (retaggedOnly && !refreshIds?.length) return res.status(409).json({ error: 'No retagged tracks are waiting for transition refresh.' });
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, refreshIds, retaggedOnly || refreshCues,
+    (kind, message) => queue.log(kind, message), cuesOnly, retaggedOnly)) {
+    return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
+  }
+  return res.status(202).json(beatGridStatus());
+});
+
+router.patch('/library/beat-grids/backfill', requireAdmin, validateBody(beatGridBackfillPauseBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { paused } = req.body as { paused: boolean };
+  if (!pauseBeatGridBackfill(paused)) return res.status(409).json({ error: 'No beat grid backfill is running.' });
+  return res.json(beatGridStatus());
+});
+
+router.post('/library/beat-grids/cancel', requireAdmin, (_req, res) => {
+  stopBeatGridBackfill();
+  return res.json(beatGridStatus());
+});
+
+// Explicit whole-recording preparation. Uses the installed analyzer and a
+// single in-flight grid request, independent of the normal tagging pass.
+router.post('/library/track/:id/beat-grid', requireAdmin, async (req, res) => {
+  const device = req.query.device ?? 'auto';
+  if (device !== 'auto' && device !== 'cpu' && device !== 'gpu') {
+    return res.status(400).json({ error: 'device must be auto, cpu or gpu' });
+  }
+  try {
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Whole-track beat grid: preparing ${name}`);
+    const result = await prepareWholeBeatGrid(id, device);
+    queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+      result.outcome === 'measured' || result.outcome === 'reused'
+        ? `Whole-track beat grid ${result.grid.status} for ${name}${'device' in result && result.device ? ` (${result.device})` : ''}`
+        : `Whole-track beat grid ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
+    return res.status(status[result.outcome]).json(result);
+  } catch {
+    return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare the beat grid.' });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Stem Beats cues: preparing ${name}`);
+    const result = await prepareStemBeatsCues(id);
+    if (result.outcome === 'measured' || result.outcome === 'reused') {
+      queue.log('analyze', result.cues.incoming.length || result.cues.outgoing.length
+        ? `Stem Beats cues ready for ${name} (${result.cues.incoming.length} incoming, ${result.cues.outgoing.length} outgoing)`
+        : `Stem Beats cue scan found no cues for ${name}`);
+    } else {
+      queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+        `Stem Beats cue prep ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    }
+    const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
+    return res.status(status[result.outcome]).json(result);
+  } catch {
+    return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare Stem Beats cues.' });
+  }
+});
+
+router.get('/library/track/:id/stem-beats-pair/:incomingId', requireAdmin, async (req, res) => {
+  return res.json(planStemBeatsPair(String(req.params.id), String(req.params.incomingId)));
+});
+
+// Exercise the exact windows before the live renderer consumes them.
+router.post('/library/track/:id/stem-beats-pair/:incomingId/extract', requireAdmin, async (req, res) => {
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const result = await withStemBeatsWindows(plan, Date.now() + 240_000,
+      async ({ outgoing, incoming }) => ({
+        outcome: 'extracted',
+        outgoingSamples: outgoing.endSample - outgoing.startSample,
+        incomingSamples: incoming.endSample - incoming.startSample,
+        model: outgoing.model,
+      }));
+    return res.json(result);
+  } catch (error) {
+    return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-pair/:incomingId/audition', requireAdmin, async (req, res) => {
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const deadlineMs = Date.now() + 240_000;
+    await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing, incoming }) => {
+      const destination = path.join(path.dirname(outgoing.directory), 'audition.wav');
+      const answer = await requestStemBeatsAudition({
+        timing: plan.timing,
+        mix_style: plan.style,
+        brightness: plan.brightness,
+        outgoing, incoming, output: destination,
+      }, deadlineMs);
+      const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
+      if (answer?.status !== 'ok' || clip?.path !== destination || typeof clip.clip_sec !== 'number') {
+        throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');
+      }
+      res.type('audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
+      await pipeline(createReadStream(destination), res);
+    });
+  } catch (error) {
+    if (!res.headersSent) return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+    res.destroy(error as Error);
+  }
+});
+
+// `cursor` is an opaque base64 of `albumOffset:songIndexInAlbum`; nextCursor is
+// null only at the end of the walk. A page that spends its scan budget before
+// filling `limit` still hands back a cursor (possibly with no rows), so a
+// tagged stretch longer than the budget never reads as "nothing untagged".
+router.get('/library/untagged', requireAdmin, async (req, res) => {
+  await library.load();
+  const limit = Math.min(Math.max(parseIntSafe(req.query?.limit, 50) ?? 50, 1), 100);
+  const cursor = decodeCursor(typeof req.query?.cursor === 'string' ? req.query.cursor : '');
+  const startAlbumOffset = cursor.albumOffset;
+  const startSongIndex = cursor.songIndex;
+
+  const rows: LibrarySong[] = [];
+  let nextCursor: string | null = null;
+  let visited = 0;
+  // Avoid pathological full-library walks per request. Checked per album and
+  // per song, so one request stops where the budget runs out.
+  const SCAN_BUDGET = 5000;
+  const BATCH = 200;
+  let albumOffset = startAlbumOffset;
+  let songIndex = startSongIndex;
+
+  try {
+    outer: for (;;) {
+      const albums = await subsonic.getAlbumList(albumOffset, BATCH);
+      if (albums.length === 0) break;
+      for (let i = 0; i < albums.length; i++) {
+        const first = i === 0 ? songIndex : 0;
+        if (visited >= SCAN_BUDGET) {
+          nextCursor = encodeCursor({ albumOffset: albumOffset + i, songIndex: first });
+          break outer;
+        }
+        const album = albums[i];
+        let songs: LibrarySong[] = [];
+        try { songs = await subsonic.getAlbum(album.id); } catch { songs = []; }
+        // A failed or empty album still cost a request.
+        if (songs.length <= first) visited++;
+        for (let j = first; j < songs.length; j++) {
+          if (visited >= SCAN_BUDGET) {
+            nextCursor = encodeCursor({ albumOffset: albumOffset + i, songIndex: j });
+            break outer;
+          }
+          const s = songs[j];
+          visited++;
+          if (library.has(s.id)) continue;
+          const era = library.get(s.id);
+          rows.push({
+            id: s.id,
+            title: s.title,
+            artist: s.artist,
+            album: s.album,
+            year: s.year ?? null,
+            originalYear: era?.originalYear ?? null,
+            originalYearSource: era?.originalYearSource ?? null,
+            isCompilation: era?.isCompilation ?? null,
+            eraUntrusted: era?.eraUntrusted ?? null,
+            genre: s.genre ?? null,
+            duration: s.duration ?? null,
+          });
+          if (rows.length >= limit) {
+            nextCursor = encodeCursor({
+              albumOffset: albumOffset + i,
+              songIndex: j + 1,
+            });
+            break outer;
+          }
+        }
+      }
+      if (albums.length < BATCH) break;
+      albumOffset += albums.length;
+      songIndex = 0;
+    }
+    res.json({ rows: blocklist.annotate(rows), nextCursor });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DB counts plus the LAST-KNOWN Navidrome total (null until someone has asked
+// for a count). Never walks Navidrome; counting is the POST below (#1570).
+router.get('/library/coverage', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await coverage.get());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The operator's "Count library" button. A POST because it walks every album;
+// returns at once with the pre-scan snapshot, which the caller polls.
+router.post('/library/coverage/refresh', requireAdmin, async (_req, res) => {
+  try {
+    // Fire-and-forget: doScan() swallows its own failure and outlives any
+    // sensible request timeout.
+    coverage.refresh();
+    res.json({ ok: true, coverage: await coverage.get() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The tracks behind the "Needs you" count, as an RFC4180 attachment
+// (library-overview.exportAttentionCsv; the Era albums have their own CSV).
+router.get('/library/attention/csv', requireAdmin, (_req, res) => {
+  try {
+    const csv = exportAttentionCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="needs-you-tracks.csv"');
+    res.send(csv);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The stale-vector notice's action (#2313): mark the vectors whose Sound: line
+// carries mood words a relabel-all moved, so the next tag run (or an Analyse run
+// that re-embeds) rebuilds just those. Marking only: nothing is embedded here.
+router.post('/library/vectors/mark-stale-sound', requireAdmin, async (_req, res) => {
+  try {
+    const marked = db.markForgottenSoundVectorsDirty();
+    coverage.countVectors();
+    res.json({ ok: true, marked, coverage: await coverage.get() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Tracks acoustic analysis threw on, worst and most recent first. `excluded`
+// counts the ones that have left every analysis scope (#1300).
+router.get('/library/analysis-failures', requireAdmin, (req, res) => {
+  try {
+    const limit = parseIntSafe(req.query?.limit, 200);
+    res.json({
+      failures: db.analysisFailures(Math.min(1000, Math.max(1, limit))),
+      excluded: db.analysisFailedCount(),
+      maxAttempts: db.MAX_ANALYSIS_FAILURES,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Forget the failure history so the next pass retries. `{ id }` clears one
+// track; no body clears all.
+router.post('/library/analysis-failures/clear', requireAdmin, (req, res) => {
+  try {
+    const id = typeof req.body?.id === 'string' && req.body.id ? req.body.id : undefined;
+    res.json({ ok: true, cleared: db.clearAnalysisFailures(id) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The tagger snapshot alone (same slicing as /settings' `tagger`), polled on the
+// admin panel's fast loop so progress doesn't drag the heavy /settings payload.
+router.get('/library/tagger', requireAdmin, (_req, res) => {
+  res.json({ tagger: taggerView() });
+});
+
+// The current run's log after sequence number `after`, so a page polling every
+// few seconds misses nothing. `run` is the id the cursor belongs to: a cursor
+// from an earlier run reads the new one from its start. `log: null` = no run
+// since the controller started (earlier runs are in the files below).
+router.get('/library/tagger/log', requireAdmin, (req, res) => {
+  // RunLog.since() sanitises the cursor: NaN or a negative reads from the start.
+  const run = typeof req.query.run === 'string' ? req.query.run : null;
+  res.json({ log: taggerLogSince(Number(req.query.after), run) });
+});
+
+// The kept run logs, newest first (state/tagger-logs/, the last ten runs).
+router.get('/library/tagger/logs', requireAdmin, (_req, res) => {
+  res.json({ logs: taggerLogFiles() });
+});
+
+// One run log as a text download. The id is checked against the writer's own
+// name pattern, so nothing outside those files can be read through it.
+router.get('/library/tagger/logs/:id', requireAdmin, (req, res) => {
+  const file = taggerLogFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'no such run log' });
+  // A root keeps a hidden parent of the state dir (a clone under ~/.local, say)
+  // out of sendFile's dotfile check, as util/audio-response.ts does. The headers
+  // ride the file, so a file pruned since the check answers a plain 404.
+  res.sendFile(path.basename(file), {
+    root: path.dirname(file),
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${req.params.id}.log"`,
+    },
+  }, (err) => {
+    if (err && !res.headersSent) res.status(404).json({ error: 'no such run log' });
+  });
+});
+
+// The admin "Analyze audio" button: bpm/key/intro plus CLAP vector backfill.
+// Shares the tagger's single-flight state; stop via /tag-library/stop.
+router.post('/library/analyze', requireAdmin, (req, res) => {
+  if (tagger.running) return res.status(409).json({ error: 'a tagger/analyzer run is already active', tagger });
+  const limit = parseIntSafe(req.body?.limit, null);
+  // `vocal:true` (#646) forces the Demucs vocal pass; a vocal run leaves audio at
+  // its env default so the two backfills stay independently triggerable.
+  const vocal = req.body?.vocal === true;
+  startAnalyzer({ limit: limit ?? undefined, audio: vocal ? undefined : true, vocal: vocal || undefined });
+  res.json({ ok: true, tagger });
+});
+
+// Walk Navidrome and prune rows for tracks that no longer exist there. Usable
+// at 100% coverage; shares the tagger's single-flight slot.
+router.post('/library/reconcile', requireAdmin, (req, res) => {
+  if (tagger.running) return res.status(409).json({ error: 'a tagger/analyzer run is already active', tagger });
+  startReconcile({
+    confirmReplaced: parseReplacedAnswer(req.body?.confirmReplaced),
+    acceptReplaced: parseReplacedAnswer(req.body?.acceptReplaced),
+    // Remove the rows a walk held back (a mass removal, music/prune-policy.ts).
+    confirmPrune: req.body?.confirmPrune === true,
+  });
+  res.json({ ok: true, tagger });
+});
+
+// Delete library.db entirely and reopen an empty one; coverage's Navidrome
+// `total` is untouched. Refused while a run holds the single-flight slot,
+// since deleting the file under the child would corrupt it.
+router.post('/library/reset', requireAdmin, async (_req, res) => {
+  if (tagger.running) return res.status(409).json({ error: 'a tagger/analyzer run is already active', tagger });
+  try {
+    await library.reset();
+    // No coverage.refresh() here: a reset wipes library.db, not the music
+    // server, so the only figure refresh() recomputes cannot have changed.
+    queue.log('warn', 'library reset: wiped all tagging data (tags, embeddings, acoustics, enrichment)');
+    res.json({ ok: true });
+  } catch (err) {
+    queue.log('error', `/library/reset failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Refresh exactly one Navidrome row and mirror its durable editorial MOOD
+// from Coyote. Recovery/external-change path only: normal GUI edits call Coyote
+// directly before updating this runtime cache.
+router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
+  const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  if (!id) return res.status(400).json({ error: 'id is required' });
+  if (tagger.running) return res.status(409).json({ error: 'a tagger/analyzer run is already active', tagger });
+  const started = Date.now();
+  try {
+    await library.load();
+    const song = await subsonic.getSong(id);
+    if (!song) return res.status(404).json({ error: `Navidrome track not found: ${id}` });
+    const durable = await coyote.readMood(coyote.locatorFromSong(song));
+    const before = db.getTrack(id);
+    db.upsertTrackMeta(id, {
+      title: song.title,
+      artist: song.artist,
+      album: song.album,
+      albumId: song.albumId ?? null,
+      artistId: song.artistId ?? null,
+      year: song.year,
+      genres: subsonic.songGenres(song),
+      duration: song.duration,
+    });
+    db.setTrackEditorialMoods(id, durable.moods);
+    const after = db.getTrack(id);
+    const fields = ['title', 'artist', 'album', 'albumId', 'artistId', 'year', 'genres', 'durationSec'] as const;
+    const metadataChanged = fields.some((field) => JSON.stringify(before?.[field] ?? null) !== JSON.stringify(after?.[field] ?? null));
+    const durableMoodChanged = JSON.stringify(before?.moods ?? []) !== JSON.stringify(durable.moods);
+    res.json({ ok: true, id, metadataChanged, durableMoodChanged, moods: durable.moods, coyoteTrackId: durable.coyoteTrackId, durationMs: Date.now() - started });
+  } catch (err) {
+    queue.log('error', `/library/reconcile-track failed: ${(err as Error).message}`);
+    res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+  }
+});
+
+// Single-track refresh: resolve metadata → refresh SubWave runtime enrichment →
+// re-embed → ask Coyote for the frozen semantic decision and durable MOOD write.
+// Enrichment/embedding remain best-effort runtime work.
+router.post('/library/retag', requireAdmin, async (req, res) => {
+  const id = req.body?.id;
+  if (!id || typeof id !== 'string') return res.status(400).json({ error: 'id is required' });
+  try {
+    await library.load();
+    let song = req.body || {};
+    // The GUI row is presentation data and may omit Navidrome's path/MBID.
+    // Fetch exactly this song once so Coyote receives identity hints from the
+    // media server rather than treating browser metadata as file authority.
+    let navSong: LibrarySong | null = null;
+    try { navSong = await subsonic.getSong(id); } catch {}
+    if (navSong) song = { ...navSong, ...song, id };
+    if (!song.title || !song.artist) {
+      const found = await subsonic.search(`${song.title || ''} ${song.artist || ''}`.trim() || id, { songCount: 25 });
+      const hit = (found || []).find((s) => s.id === id);
+      if (hit) song = { ...hit, ...song };
+    }
+    if (!song.title) return res.status(404).json({ error: 'track metadata not found' });
+
+    const embedCfg = settings.get().embedding ?? {};
+    const enrichCfg = embedCfg.enrichment ?? {};
+    // Tri-state gate shared with tag-library.phaseEnrich: true always enriches,
+    // false never, unset enriches when a Last.fm key is present (#532).
+    const lastfmEnabled = lastfm.lastfmEnrichEnabled(enrichCfg.lastfmTags, lastfm.hasLastfmKey());
+    const trackTagsOn = lastfm.lastfmTrackTagsEnabled(enrichCfg, lastfm.hasLastfmKey());
+    const lyricsEnabled = enrichCfg.lyrics !== false;
+
+    // 1. Ensure the track row exists so the upserts below have a row to attach to.
+    db.upsertTrackMeta(id, {
+      title: song.title,
+      artist: song.artist,
+      album: song.album,
+      year: song.year ?? null,
+      genres: subsonic.songGenres(song),
+    });
+
+    // Seed from the row: a retag that fetches nothing, or is answered with
+    // nothing, leaves the stored list alone. Only tags replace it, by the bulk
+    // pass's rules: recordLastfmTrackTags with track tags on, listAfterArtistLookup
+    // with them off (#2295).
+    let lastfmTags: string[] | null = db.getTrack(id)?.lastfmTags ?? null;
+    let lyricExcerpt: string | null = null;
+    if (lastfmEnabled && song.artist) {
+      try {
+        // Same source as the bulk tagger: direct Last.fm when a key is present,
+        // else Navidrome's getArtistInfo2 (#532). With track tags on, the same
+        // merge and the same write as its track pass: the upsert below then sees
+        // an unchanged list and leaves the stamp alone. A key Last.fm refuses is
+        // said once, in the bulk run's words, and the second lookup isn't sent. A
+        // key refused earlier in the process sends nothing, and the click still
+        // says why.
+        const gate = lastfm.createLastfmKeyGate((refusal, remembered) =>
+          queue.log('warn', `/library/retag ${id}: ${lastfmKeySkippedLine(refusal, remembered)}`));
+        if (trackTagsOn) {
+          lastfmTags = db.recordLastfmTrackTags(id, await lastfm.getMergedTags(song.artist, song.title, { count: 10, gate }));
+        } else {
+          lastfmTags = listAfterArtistLookup(lastfmTags, await lastfm.getArtistTags(song.artist, { count: 10, gate }));
+        }
+      } catch (err) {
+        queue.log('warn', `/library/retag enrich(lastfm) ${id}: ${err.message}`);
+      }
+    }
+    if (lyricsEnabled) {
+      try {
+        const raw = await subsonic.getLyrics(id);
+        if (typeof raw === 'string' && raw.trim()) lyricExcerpt = raw.trim();
+      } catch (err) {
+        queue.log('warn', `/library/retag enrich(lyrics) ${id}: ${err.message}`);
+      }
+    }
+    if (lastfmEnabled || lyricsEnabled) {
+      db.upsertTrackEnrichment(id, { lastfmTags, lyricExcerpt });
+    }
+
+    // 2a. The album's Discogs genres and styles (opt-in), asked again: the
+    // bulk pass's lookup and write, for every track of the album, since the
+    // answer is the album's. A failure keeps what the rows hold.
+    if (discogsTagsEnabled(enrichCfg)) {
+      try {
+        const rows = db.discogsAlbumRows();
+        const self = rows.find((r) => r.id === id);
+        const search = self ? albumSearchFor(self) : null;
+        if (self && search) {
+          const key = discogsAlbumKey(self);
+          const answer = await answerDiscogsAlbum(discogsAlbumJob(key, search, rows.filter((r) => discogsAlbumKey(r) === key)));
+          for (const w of answer.writes) db.recordDiscogsTags(w.ids, { tags: w.tags, ref: w.ref, via: w.via });
+          if (answer.error) queue.log('warn', `/library/retag enrich(discogs) ${id}: ${answer.error.reason}`);
+        }
+      } catch (err) {
+        queue.log('warn', `/library/retag enrich(discogs) ${id}: ${err.message}`);
+      }
+    }
+
+    // 2b. Refresh the original-year resolution (best-effort, #842). Retag counts as
+    // an explicit refresh, so a prior miss is retried.
+    if (enrichCfg.originalYear !== false) {
+      try {
+        const t = db.getTrack(id);
+        if (t && musicbrainz.needsOriginalYearLookup(t, true)) {
+          const outcome = await lookupOriginalYearAnySource({
+            title: song.title,
+            artist: song.artist,
+            mbid: song.musicBrainzId || null,
+            year: Number(song.year) || null,
+          });
+          db.recordOriginalYearOutcome(id, outcome);
+          if (outcome.kind === 'error') queue.log('warn', `/library/retag enrich(originalYear) ${id}: ${outcome.reason}`);
+        }
+      } catch (err) {
+        queue.log('warn', `/library/retag enrich(originalYear) ${id}: ${err.message}`);
+      }
+    }
+
+    // The stored row as the steps above left it (enrichment, original year), for
+    // the embed and the tagger alike. Retag measures nothing, so its acoustics
+    // are what the analyzer last wrote.
+    const rec = db.getTrack(id);
+
+    // 3. Re-embed (best-effort).
+    if (embedCfg.enabled !== false && embeddings.isAvailable()) {
+      try {
+        // Same acoustics + era inputs as the bulk path (#1246): this must
+        // produce the SAME text phaseEmbed would, or the track drifts in KNN space.
+        const eraYear = resolveEraYear(
+          rec?.year ?? song.year, rec?.originalYear ?? null, rec?.yearUntrusted ?? null,
+        );
+        const acoustics = rec ? embeddings.trackAcoustics(rec) : null;
+        const text = embeddings.formatTrackText(
+          {
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            year: song.year ?? null,
+            genres: subsonic.songGenres(song),
+            eraYear,
+          },
+          { lastfmTags, lyricExcerpt },
+          acoustics,
+        );
+        // Must match the task-prefix mode the rest of the index was built in.
+        const textMode = embeddings.resolveIndexTextMode(
+          db.getEmbeddingMeta()?.textMode,
+          db.vectorCount(),
+        );
+        const [vec] = await embeddings.embedDocTexts([text], textMode);
+        if (vec) db.upsertTrackVector(id, vec, eraYear, embeddings.soundWords(acoustics));
+      } catch (err) {
+        queue.log('warn', `/library/retag embed ${id}: ${err.message}`);
+      }
+    }
+
+    // Coyote owns the durable semantic decision + file write. SubWave keeps
+    // its runtime-only energy and mirrors durable moods only after commit.
+    const semantic = await coyote.semanticRetag(coyote.locatorFromSong(navSong ?? song));
+    if (!semantic.applied) {
+      const status = ['SUBWAVE_UNAVAILABLE', 'PROVIDER_AUTH_FAILURE', 'SEMANTIC_PROCESSING_FAILURE'].includes(semantic.outcome) ? 503 : 422;
+      return res.status(status).json({
+        error: `semantic retag produced ${semantic.outcome}; durable MOOD was not changed`,
+        outcome: semantic.outcome,
+        moods: semantic.moods,
+        resultId: semantic.resultId,
+        reused: semantic.reused,
+      });
+    }
+    const moods = semantic.moods;
+    const energy = db.getTrack(id)?.energy ?? null;
+    library.set(id, {
+      title: song.title,
+      artist: song.artist,
+      album: song.album,
+      year: song.year,
+      genres: subsonic.songGenres(song),
+      moods,
+      energy,
+      source: 'llm',
+      promptHash: semantic.metadata?.prompt_static_sha256 || undefined,
+      model: semantic.metadata?.actual_model || semantic.metadata?.model || 'coyote-semantic-v1',
+    });
+    const tagged = library.get(id);
+    res.json({ id, moods, energy, taggedAt: tagged?.taggedAt, outcome: semantic.outcome, resultId: semantic.resultId, proposalId: semantic.proposalId, reused: semantic.reused });
+  } catch (err) {
+    queue.log('error', `/library/retag failed: ${(err as Error).message}`);
+    res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+  }
+});
+
+// Operator-set tags, no LLM. `moods: []` clears them; `applyToAlbum` resolves
+// the album server-side and tags every track (#336). Moods are restricted to
+// the live vocabulary so manual rows feed songsByMood() like LLM-tagged ones.
+router.post(
+  '/library/manual-tag',
+  requireAdmin,
+  // Track editorial moods use the fixed V1.21 semantic namespace. The station
+  // steering vocabulary remains independent and operator-editable.
+  validateBodyAsync(() => manualTagSchema({ moodNames: [...SEMANTIC_MOOD_IDS] }), {
+    messages: 'verbatim',
+  }),
+  async (req, res) => {
+    const { id, moods, energy, applyToAlbum } = req.body as ManualTagBody;
+    const clearing = moods.length === 0;
+
+    try {
+      await library.load();
+
+      // Subsonic first (carries albumId), library-db row as fallback.
+      let song: LibrarySong | null = null;
+      try { song = await subsonic.getSong(id); } catch {}
+      if (!song) {
+        const row = db.getTrack(id);
+        if (row) song = { id: row.id, title: row.title, artist: row.artist, album: row.album, year: row.year, genre: row.genre, duration: row.durationSec };
+      }
+      if (!song) return res.status(404).json({ error: 'track not found' });
+
+      let targets: LibrarySong[] = [song];
+      if (applyToAlbum) {
+        if (!song.albumId) return res.status(404).json({ error: 'album not resolvable for this track' });
+        targets = await subsonic.getAlbum(song.albumId);
+        if (!targets.length) return res.status(404).json({ error: 'album has no tracks' });
+      }
+
+      // Coyote is the durable backend. It resolves + preflights the entire batch,
+      // journals the operation, writes MOOD safely, and rolls back partial writes.
+      const durable = await coyote.manualSetMoods(targets.map(coyote.locatorFromSong), moods);
+
+      for (const t of targets) {
+        // An album sibling may be new to library-db; the row has to exist first.
+        db.upsertTrackMeta(t.id, {
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+          year: t.year ?? null,
+          genres: subsonic.songGenres(t),
+          duration: t.duration ?? null,
+        });
+        if (clearing) {
+          db.clearTrackTags(t.id);
+        } else {
+          db.upsertTrackTags(t.id, {
+            moods,
+            energy,
+            source: 'manual',
+            confidence: 1,
+          });
+        }
+      }
+
+      const scope = applyToAlbum ? `album "${song.album}" (${targets.length} tracks)` : `"${song.title}"`;
+      queue.log('info', clearing
+        ? `manual-tag: cleared tags on ${scope}`
+        : `manual-tag: ${scope} → [${moods.join(', ')}] energy=${energy ?? '—'}`);
+
+      res.json({
+        ok: true,
+        updated: targets.length,
+        coyoteUpdated: durable.updated,
+        coyoteJobId: durable.jobId,
+        cleared: clearing,
+        album: applyToAlbum ? (song.album ?? null) : null,
+        tracks: targets.map(t => ({
+          id: t.id,
+          title: t.title,
+          artist: t.artist,
+          moods: clearing ? [] : moods,
+          energy: clearing ? null : energy,
+        })),
+      });
+    } catch (err) {
+      queue.log('error', `/library/manual-tag failed: ${(err as Error).message}`);
+      res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+    }
+  },
+);
+
+// The operator's manual era override (#1418). Automatic resolution only runs for
+// albums Navidrome flags as compilations, which reissue anthologies do not set.
+// `originalYear: null` clears the override and returns the track to automatic.
+router.post(
+  '/library/original-year',
+  requireAdmin,
+  // The factory form, not a schema built once at module load: the upper bound
+  // is "next year", so a long-running controller must not freeze it in December.
+  validateBodyAsync(() => originalYearSchema(), { messages: 'verbatim' }),
+  async (req, res) => {
+    const { id, originalYear, applyToAlbum } = req.body as OriginalYearBody;
+
+    try {
+      await library.load();
+
+      // Subsonic first (albumId), then the library-db row.
+      let song: LibrarySong | null = null;
+      try { song = await subsonic.getSong(id); } catch {}
+      if (!song) {
+        const row = db.getTrack(id);
+        if (row) song = { id: row.id, title: row.title, artist: row.artist, album: row.album, year: row.year, genre: row.genre, duration: row.durationSec };
+      }
+      if (!song) return res.status(404).json({ error: 'track not found' });
+
+      let targets: LibrarySong[] = [song];
+      if (applyToAlbum) {
+        if (!song.albumId) return res.status(404).json({ error: 'album not resolvable for this track' });
+        targets = await subsonic.getAlbum(song.albumId);
+        if (!targets.length) return res.status(404).json({ error: 'album has no tracks' });
+      }
+
+      for (const t of targets) {
+        db.upsertTrackMeta(t.id, {
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+          year: t.year ?? null,
+          genres: subsonic.songGenres(t),
+          duration: t.duration ?? null,
+        });
+        db.setManualOriginalYear(t.id, originalYear);
+      }
+
+      const scope = applyToAlbum ? `album "${song.album}" (${targets.length} tracks)` : `"${song.title}"`;
+      queue.log('info', originalYear == null
+        ? `original-year: cleared the override on ${scope} — back to automatic resolution`
+        : `original-year: ${scope} → ${originalYear}`);
+
+      res.json({
+        ok: true,
+        updated: targets.length,
+        originalYear,
+        cleared: originalYear == null,
+        album: applyToAlbum ? (song.album ?? null) : null,
+        tracks: targets.map((t) => ({
+          id: t.id,
+          title: t.title,
+          artist: t.artist,
+          year: t.year ?? null,
+          // Echoed back so the editor shows the effect rather than the input.
+          eraYear: db.resolvedEraYearForTrack(t.id),
+        })),
+      });
+    } catch (err) {
+      queue.log('error', `/library/original-year failed: ${err.message}`);
+      res.status(500).json({ error: err.message });
+    }
+  },
+);

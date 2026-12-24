@@ -7,11 +7,12 @@
 // folder (#213), so the JSON alone arrives pointing at a WAV that isn't there
 // and the persona fails its synth on every line.
 //
-// Packaging follows backup/zip.ts — an AdmZip the caller turns into a response
-// body or a file, a manifest with a format + version checked before anything is
-// touched, and member paths that mirror the state-dir layout. What it is NOT is
-// a backup: no settings, no tag DB, nothing station-shaped. Whole-station export
-// is explicitly out of scope; the backup export already is that.
+// Packaging follows backup/zip.ts's shape — here an AdmZip the caller turns
+// into a response body or a file (a bundle is small), a manifest with a format
+// + version checked before anything is touched, and member paths that mirror
+// the state-dir layout. What it is NOT is a backup: no settings, no tag DB,
+// nothing station-shaped. Whole-station export is explicitly out of scope; the
+// backup export already is that.
 //
 // The write half is deliberately thin. It resolves names and bytes and then
 // hands the persona to personas/install.ts, the same function the community
@@ -25,7 +26,7 @@
 // (which is the persona schema's, so a name it accepts saves) and the strict
 // validator settings.update() runs. An import that half-wrote was not a
 // cosmetic problem: jingles.adopt registers a stinger in jingles.m3u, which
-// Liquidsoap reloads on watch, so a 400 could still put audio on air.
+// Liquidsoap reloads after every write, so a 400 could still put audio on air.
 import AdmZip from 'adm-zip';
 import * as settings from '../settings.js';
 import * as jingles from '../broadcast/jingles.js';
@@ -34,6 +35,8 @@ import { appVersion } from '../backup/zip.js';
 import { personaSchema } from '../schemas/persona.js';
 import { validatePersonasStrict } from '../settings/validate.js';
 import { installPersona, personaSlotError, type PersonaInstallResult } from './install.js';
+import { migrateImportedPersona } from './import-migration.js';
+import { readZipEntryCapped } from '../util/zip-entry.js';
 import {
   BUNDLE_JINGLE_DIR,
   BUNDLE_MANIFEST_ENTRY,
@@ -41,6 +44,7 @@ import {
   BUNDLE_VOICE_DIR,
   JINGLE_TEXT_MAX,
   MAX_BUNDLE_JINGLES,
+  MAX_BUNDLE_JSON_BYTES,
   PERSONA_BUNDLE_FORMAT,
   PERSONA_BUNDLE_VERSION,
   bundleMemberName,
@@ -115,7 +119,7 @@ export async function buildPersonaBundle(personaId: string): Promise<BuildBundle
   }
 
   // Listed before the manifest is added so `contents` never names itself —
-  // same ordering rule as buildBackupZip.
+  // same ordering rule as writeBackupZip.
   zip.addFile(
     BUNDLE_MANIFEST_ENTRY,
     Buffer.from(JSON.stringify({
@@ -134,7 +138,7 @@ export async function buildPersonaBundle(personaId: string): Promise<BuildBundle
 }
 
 export type BundleImportResult =
-  | { ok: true; status: 200; personas: any[]; persona: any | null; voice: string | null; jingles: string[] }
+  | { ok: true; status: 200; personas: any[]; persona: any | null; voice: string | null; jingles: string[]; managed?: string[] }
   | { ok: false; status: number; error: string };
 
 function fail(status: number, error: string): BundleImportResult {
@@ -158,7 +162,7 @@ let importChain: Promise<unknown> = Promise.resolve();
  * settings.update() are all owned elsewhere, and each of them used to fire
  * AFTER audio had landed. A jingle that lands behind a refusal is not merely
  * litter — jingles.adopt registers it in jingles.json and writes it into
- * jingles.m3u, which Liquidsoap reloads on watch, so a rejected import would
+ * jingles.m3u, which Liquidsoap reloads after every write, so a rejected import would
  * put a stinger for a DJ that was never created on air.
  *
  * So the order is: parse, validate the persona, check every member's NAME and
@@ -193,9 +197,12 @@ async function applyPersonaBundleLocked(body: Buffer): Promise<BundleImportResul
   if (!manifestEntry) {
     return fail(400, 'missing manifest.json — not a SUB/WAVE persona bundle');
   }
+  // Bounded by DECLARED size before anything is inflated — see MAX_BUNDLE_JSON_BYTES.
+  const manifestData = readZipEntryCapped(manifestEntry, MAX_BUNDLE_JSON_BYTES);
+  if (!manifestData) return fail(400, 'manifest.json is too large for a persona bundle');
   let manifest: any;
   try {
-    manifest = JSON.parse(manifestEntry.getData().toString('utf8'));
+    manifest = JSON.parse(manifestData.toString('utf8'));
   } catch {
     return fail(400, 'corrupt manifest.json');
   }
@@ -212,9 +219,11 @@ async function applyPersonaBundleLocked(body: Buffer): Promise<BundleImportResul
 
   const personaEntry = zip.getEntry(BUNDLE_PERSONA_ENTRY);
   if (!personaEntry) return fail(400, 'missing persona.json');
+  const personaData = readZipEntryCapped(personaEntry, MAX_BUNDLE_JSON_BYTES);
+  if (!personaData) return fail(400, 'persona.json is too large for a persona bundle');
   let raw: any;
   try {
-    raw = JSON.parse(personaEntry.getData().toString('utf8'));
+    raw = JSON.parse(personaData.toString('utf8'));
   } catch {
     return fail(400, 'corrupt persona.json');
   }
@@ -225,7 +234,7 @@ async function applyPersonaBundleLocked(body: Buffer): Promise<BundleImportResul
   // The same schema the /settings save runs. A bundle from a newer station can
   // carry a field this one has never heard of; the schema drops it, exactly as
   // it does for a restored backup.
-  const parsed = personaSchema.safeParse({ ...raw, id: undefined, avatar: '' });
+  const parsed = personaSchema.safeParse(migrateImportedPersona({ ...raw, id: undefined, avatar: '' }));
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return fail(400, `persona.json is not a valid persona: ${issue?.message || 'unknown error'}`);
@@ -376,6 +385,7 @@ async function applyPersonaBundleLocked(body: Buffer): Promise<BundleImportResul
     persona: result.persona,
     voice: storedVoice,
     jingles: storedJingles,
+    ...(result.managed ? { managed: result.managed } : {}),
   };
 }
 

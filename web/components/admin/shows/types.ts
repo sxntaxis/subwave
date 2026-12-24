@@ -1,11 +1,14 @@
-// Shapes the shows panel and its editor share. Every cap re-exports the shared
-// show schema's own constant, so nothing here can drift from the controller.
+import type { JingleRotateOwner, JinglePlacement } from '@/lib/schemas.generated';
+import type { JingleEntry } from '../settings/shared';
 
 import {
+  ALBUM_KINDS,
+  ALBUM_KIND_LABELS,
   EXCLUDED_PLAYLISTS_PER_SHOW,
   GUESTS_PER_SHOW,
   PLAYLISTS_PER_SHOW,
   SHOWS_LIMIT,
+  SHOW_DESCRIPTION_MAX,
   SHOW_ENERGY,
   SHOW_FILTER_VALUES_MAX,
   SHOW_NAME_MAX,
@@ -21,6 +24,7 @@ import {
 
 export const NAME_MAX = SHOW_NAME_MAX;
 export const TOPIC_MAX = SHOW_TOPIC_MAX;
+export const DESCRIPTION_MAX = SHOW_DESCRIPTION_MAX;
 export const SHOWS_MAX = SHOWS_LIMIT;
 export const GUESTS_MAX = GUESTS_PER_SHOW;
 export const PLAYLISTS_MAX = PLAYLISTS_PER_SHOW;
@@ -48,6 +52,8 @@ export interface Show {
   guestPersonaIds: string[];
   /** Multi-voice exchanges, up to twice an hour. Only meaningful with guests set. */
   banter: boolean;
+  /** Long skill segments may pause music and speak in a real gap. */
+  pauseTalk: boolean;
   /** [] = Any: the autonomous mood applies while the show is on air.
    *  Multi-value (#929), all selected moods weighted equally. */
   moods: string[];
@@ -81,16 +87,37 @@ export interface Show {
   /** Every track in the anchor plays once before any repeats (#1612). Inert
    *  without playlistStrict. */
   playlistExhaust: boolean;
+  /** Play the anchor top to bottom, resuming where the last airing left off and
+   *  looping at the end. Inert without playlistStrict; supersedes playlistExhaust. */
+  playlistInOrder: boolean;
   /** Excluded from the candidate pool regardless of the other filters. */
   excludedPlaylistIds: string[];
+  /** A clean show: tracks tagged explicit stay off air. Only a positive tag
+   *  counts, so an untagged track still plays. */
+  excludeExplicit: boolean;
+  /** Listener requests closed while this show is on air. Operator pushes still
+   *  play. Decided by the controller's util/requests-open.ts. */
+  closeRequests: boolean;
+  /** Album kinds (Library → Era) never played on this show, e.g. 'dj-mix'. */
+  excludedAlbumKinds: string[];
   /** The show airs as a produced episode: intro, feature segment, sign-off. */
   programme: boolean;
   /** Pin the feature segment to one skill. Empty = producer picks per episode.
    *  Only used with programme on. */
   segmentSkill: string;
+  preparationSkill: string;
   /** Operator organisation tags. They filter and group this list and nothing
    *  else -- picker, DJ agent and public routes are blind to them. */
   tags: string[];
+  /** Jingle filenames the automatic rotate and over-music ID may draw while
+   *  this show airs. Empty = every jingle. */
+  allowedJingles: string[];
+  /** Bed names a link or request bed may use while this show airs. Empty =
+   *  every bed. */
+  allowedBeds: string[];
+  /** What listeners read on the schedule and On Now card (#2358). '' = unset:
+   *  they see the brief (`topic`) instead. Never reaches the DJ. */
+  description: string;
 }
 
 /** Mirrors the controller's EraWindow. Multiple windows let a show span
@@ -102,6 +129,8 @@ export interface CommunityShow {
   slug: string;
   name: string;
   topic: string;
+  /** Listener blurb (#2358); absent from an older controller. */
+  description?: string;
   moods: string[];
   genres: string[];
   eras: EraWindow[];
@@ -110,6 +139,7 @@ export interface CommunityShow {
   banter: boolean;
   programme: boolean;
   segmentSkill: string;
+  preparationSkill: string;
   maxTrackSeconds: number | null;
   minTrackLengthSeconds: number | null;
   submittedBy?: string;   // GitHub login of the contributor who submitted it
@@ -134,6 +164,8 @@ export const ENERGY_OPTIONS: readonly string[] = SHOW_ENERGY;
 // without a label here shows its raw key rather than vanishing.
 const VOCAL_LABELS: Record<string, string> = { instrumental: 'instrumental', vocal: 'vocals' };
 export const VOCAL_OPTIONS = SHOW_VOCALS.map((key) => ({ key, label: VOCAL_LABELS[key] ?? key }));
+// Album kinds a show can leave out (Library → Era sets one per album).
+export const ALBUM_KIND_OPTIONS = ALBUM_KINDS.map((value) => ({ value, label: ALBUM_KIND_LABELS[value] }));
 export const ANY_SENTINEL = '__any__';
 // Radix Select refuses an empty string value and `null` is not a value at all,
 // so the tri-state "inherit" needs its own token.
@@ -201,9 +233,12 @@ export interface SkillOption {
   label?: string;
   name?: string;
   enabled?: boolean;
+  ready?: boolean;
+  hasTool?: boolean;
 }
 
 export interface Persona {
+  skills?: string[];
   id: string;
   name?: string;
   tagline?: string;
@@ -213,11 +248,6 @@ export interface Persona {
 
 export interface Schedule {
   [day: number]: (string | null)[];
-}
-
-export interface FormState {
-  shows: Show[];
-  schedule: Schedule;
 }
 
 // The react-hook-form shape. `schedule` is not form data -- the panel reads it
@@ -240,7 +270,12 @@ export interface SettingsResponse {
     /** Station-wide picking windows; `minTrackLengthSeconds` is the default a
      *  show inherits when its own field is null. */
     picker?: { albumHours?: number; minTrackLengthSeconds?: number };
+    /** Who counts the between-songs jingle rotate. Only the controller can
+     *  honour a show's jingle list. */
+    jingleRotate?: JingleRotateOwner;
+    jinglePlacement?: JinglePlacement;
   };
   tts?: { moods?: string[] };
+  /** The station's jingle library (files that exist), for the Imaging lists. */
+  jingles?: JingleEntry[];
 }
-

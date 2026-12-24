@@ -44,6 +44,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY web/ ./
 COPY --from=sxntaxfont /out/3270SXNTAX-Regular.woff2 ./public/fonts/3270SXNTAX-Regular.woff2
 RUN rm -f ./public/fonts/3270NerdFont-Regular.ttf
+# /changelog reads the repo's own changelog (web/lib/changelog.ts).
+COPY CHANGELOG.md ./content/CHANGELOG.md
 ENV NEXT_TELEMETRY_DISABLED=1
 # Public site origin. The routes that emit absolute URLs (canonicals, og:url,
 # robots, sitemap) all render per-request now and read the RUNTIME container
@@ -90,8 +92,8 @@ COPY --from=build --chown=next:next /app/.next/static ./.next/static
 # `public/` is *not* included by the standalone trace — copy it explicitly so
 # the service worker (/sw.js) and any other static assets are served at root.
 COPY --from=build --chown=next:next /app/public ./public
-# The /news routes (and the sitemap) render per-request, so the dispatch
-# markdown is read at runtime — the standalone trace doesn't include it.
+# The /news and /changelog routes (and the sitemap) render per-request, so
+# their markdown is read at runtime — the standalone trace doesn't include it.
 COPY --from=build --chown=next:next /app/content ./content
 
 USER next

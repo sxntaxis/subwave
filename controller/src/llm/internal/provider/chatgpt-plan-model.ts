@@ -168,9 +168,11 @@ export function createPlanModel(
       if (response.status === 401 && onUnauthorized) await onUnauthorized(token).catch(() => {});
       // Admission refusals and missing models do not improve by asking the
       // identical question again in djObject's recovery path or on every track.
-      if (response.status === 403 || response.status === 404) {
+      // Only a known admission code is a verdict on the ACCOUNT and persists
+      // until the operator retries; any other 403 (edge, model) backs off here.
+      if ((response.status === 403 || response.status === 404) && code !== 'subscription_sharing_usage_limit_exceeded') {
         let persisted = false;
-        if (response.status === 403 && onBlock) {
+        if (response.status === 403 && ADMISSION_CODES.has(code) && onBlock) {
           try { await onBlock(token, 'admission_denied'); persisted = true; } catch { /* use local backoff */ }
         }
         unavailableUntil = persisted ? 0 : Date.now() + 15 * 60_000;

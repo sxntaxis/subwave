@@ -31,18 +31,18 @@ assert.doesNotMatch(pickSystem(), /the "say" link/,
 
 const here = dirname(fileURLToPath(import.meta.url));
 const agentSource = readFileSync(resolve(here, '../src/broadcast/dj-agent.ts'), 'utf8');
-const agentStart = agentSource.indexOf('async function pickViaSelectionRoute');
+const agentStart = agentSource.indexOf('async function runSelectionRoute');
 const agentEnd = agentSource.indexOf('\nasync function ', agentStart + 1);
-const pickViaSelectionRouteSource = agentSource.slice(agentStart, agentEnd < 0 ? undefined : agentEnd);
-const timingAt = pickViaSelectionRouteSource.indexOf('const linkAirAt = clockAllowed ? linkClockAt(showAt, Date.now()) : null;');
-const writerAt = pickViaSelectionRouteSource.indexOf('const generated = await generatePickLink');
-const finalGuardAt = pickViaSelectionRouteSource.indexOf('const albumHours =');
+const selectionRouteSource = agentSource.slice(agentStart, agentEnd < 0 ? undefined : agentEnd);
+const timingAt = selectionRouteSource.indexOf('const linkAirAt = clockAllowed ? linkClockAt(showAt, Date.now()) : null;');
+const writerAt = selectionRouteSource.indexOf('const generated = await generatePickLink');
+const finalGuardAt = selectionRouteSource.indexOf('const albumHours =');
 assert.ok(timingAt > finalGuardAt && timingAt < writerAt,
   'the writer clock must be recomputed after selection guards and immediately before link generation');
 assert.doesNotMatch(
-  pickViaSelectionRouteSource.slice(0, pickViaSelectionRouteSource.indexOf('{\n', pickViaSelectionRouteSource.indexOf('async function'))),
+  selectionRouteSource.slice(0, selectionRouteSource.indexOf('{\n', selectionRouteSource.indexOf('async function'))),
   /linkAirAt/,
-  'pickViaSelectionRoute must not accept a cycle-level clock estimate',
+  'runSelectionRoute must not accept a cycle-level clock estimate',
 );
 
 console.log('agent say boundary: all tests passed');

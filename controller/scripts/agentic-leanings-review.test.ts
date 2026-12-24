@@ -390,7 +390,7 @@ for (const [route, preliminary, resolution] of [
     const preliminaryAt = pickSource.indexOf(preliminary);
     const reviewAt = pickSource.indexOf('await runLeaningsReview(');
     const guardsAt = pickSource.indexOf('await runArtistGuard');
-    const enqueueAt = pickSource.indexOf('const queued = await enqueuePick');
+    const enqueueAt = pickSource.indexOf("await enqueuePick(queue, song, object.reason, 'agent'");
     const resolutionAt = pickSource.indexOf(`${resolution}.usedMusicalLeanings = resolveAgenticLeaningsUsage`);
     for (const [name, at] of Object.entries({ preliminaryAt, reviewAt, guardsAt, enqueueAt, resolutionAt })) {
       assert.ok(at >= 0, `${name} marker must exist`);

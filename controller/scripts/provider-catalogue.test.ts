@@ -45,7 +45,10 @@ test('ids are unique and every entry is well formed', () => {
 });
 
 test('the controller lists are the catalogue, in its order', () => {
-  assert.deepEqual(settings.LLM_PROVIDERS, LLM_PROVIDER_CATALOG.map(p => p.id));
+  // chatgpt-plan is the fork's own sign-in leg: the CLI and key routes cannot
+  // use it, so it sits beside openai in the settings list, outside the catalogue.
+  assert.deepEqual(settings.LLM_PROVIDERS.filter(id => id !== 'chatgpt-plan'), LLM_PROVIDER_CATALOG.map(p => p.id));
+  assert.equal(settings.LLM_PROVIDERS[settings.LLM_PROVIDERS.indexOf('openai') + 1], 'chatgpt-plan');
   assert.deepEqual(settings.EMBEDDING_PROVIDERS, LLM_PROVIDER_CATALOG.filter(p => p.embedding).map(p => p.id));
   assert.deepEqual([...settings.SEARCH_PROVIDERS], SEARCH_PROVIDER_CATALOG.map(p => p.id));
   assert.deepEqual([...SETTINGS_SEARCH_PROVIDERS], SEARCH_PROVIDER_CATALOG.map(p => p.id));

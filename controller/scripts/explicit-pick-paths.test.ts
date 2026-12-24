@@ -273,10 +273,10 @@ test('pool: a strict era with a clean twin keeps the era, so nothing relaxes tha
 });
 
 test('pool: tagged tracks do not use up a source\'s slots', async () => {
-  // A strict playlist skips the exploration slot, so the thin-pool random
-  // top-up is the only source here, and it samples four.
+  // An unresolved strict playlist skips the exploration slot, so the thin-pool
+  // random top-up is the only source here, and it samples four.
   const show = await onAir({ excludeExplicit: true, playlistIds: ['pin'], playlistStrict: true });
-  playlist = [TAGGED];
+  playlist = [];
   random = [...Array.from({ length: 6 }, (_, i) => song(`crowd-${i}`, 'explicit')), MARKED_CLEAN];
   const { q } = stubQueue();
   await pool(q, show);
@@ -390,14 +390,16 @@ test('pool: a soft playlist anchor drops its tagged tracks', async () => {
   assert.deepEqual(offeredIds(), ['marked-clean', 'untagged']);
 });
 
-test('pool: a strict playlist of nothing but tagged tracks gives way, not the filter', async () => {
+// Upstream lets the playlist give way here; in this fork a resolved strict
+// playlist is authoritative, so the slot goes to the auto-playlist instead.
+test('pool: a strict playlist of nothing but tagged tracks airs neither them nor an off-list track', async () => {
   const show = await onAir({ excludeExplicit: true, playlistIds: ['pin'], playlistStrict: true });
   playlist = [TAGGED];
   random = [TAGGED, MARKED_CLEAN];
   byGenre = [];
   const { q } = stubQueue();
-  await pool(q, show);
-  assert.deepEqual(offeredIds(), ['marked-clean']);
+  assert.equal(await pool(q, show), null);
+  assert.equal(offered.length, 0);
 });
 
 test('agentic: a strict playlist anchor is cut to what can air', async () => {

@@ -191,15 +191,15 @@ test('the captured predecessor fans out to candidates and the model payload', ()
 
 test('candidate discovery and default ranking consume the captured predecessor', () => {
   assert.match(picker, /getSimilarSongs\(currentTrack\.id/);
-  assert.match(picker, /tracksLikeThis\(currentTrack\.id/);
+  assert.match(picker, /tracksLikeThisAsync\(currentTrack\.id/);
   assert.match(picker, /getSonicSimilarTracks\(currentTrack\.id/);
-  assert.match(picker, /tracksLikeThisAudio\(currentTrack\.id/);
+  assert.match(picker, /tracksLikeThisAudioAsync\(currentTrack\.id/);
   assert.match(picker, /searchArtists\(currentTrack\.artist/);
   assert.match(picker, /rankTarget\s*\|\|\s*\(currentTrack\?\.id\s*\?\s*analysisFor\(currentTrack\)/);
 });
 
 test('explicit audio and rank targets still override predecessor-derived defaults', () => {
-  assert.match(picker, /if\s*\(audioWaypoint\s*&&\s*audioWaypoint\.length\)[\s\S]*?tracksByAudioVector\(audioWaypoint/);
-  assert.match(picker, /}\s*else if\s*\(currentTrack\?\.id\)[\s\S]*?tracksLikeThisAudio\(currentTrack\.id/);
+  assert.match(picker, /if\s*\(audioWaypoint\s*&&\s*audioWaypoint\.length\)[\s\S]*?tracksByAudioVectorAsync\(audioWaypoint/);
+  assert.match(picker, /}\s*else if\s*\(currentTrack\?\.id\)[\s\S]*?tracksLikeThisAudioAsync\(currentTrack\.id/);
   assert.match(picker, /const curAnalysis = rankTarget\s*\|\|\s*\(currentTrack\?\.id/);
 });

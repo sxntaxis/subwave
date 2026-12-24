@@ -176,7 +176,7 @@ for (const mode of ['fail', 'unknown', 'near-miss'] as const) {
     // A rejected call retains djObject's existing two-attempt recovery budget.
     // Spacing itself makes no corrective model call.
     assert.equal(modelCalls, mode === 'fail' ? 2 : 1);
-    if (mode !== 'near-miss') assert.match(result?.reason ?? '', /fallback/);
+    if (mode !== 'near-miss') assert.match(result?.decisionPath ?? '', /^pool_fallback/);
   });
 }
 

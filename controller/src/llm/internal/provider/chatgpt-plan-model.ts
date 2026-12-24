@@ -159,10 +159,16 @@ export function createPlanModel(
     options.abortSignal?.throwIfAborted();
     const timeout = AbortSignal.timeout(90_000);
     const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
+    // A bare TimeoutError reads as transient, so the harness would wait out the
+    // same 90 s ceiling again on this leg. Name it a plan failure: fail over now.
+    const timedOut = (error: unknown): never => {
+      if (timeout.aborted && !options.abortSignal?.aborted) throw new PlanStreamError('response_timeout');
+      throw error;
+    };
     const response = await fetchImpl('https://api.openai.com/v1/responses', {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal,
-    });
+    }).catch(timedOut);
     if (!response.ok) {
       const code = await errorCode(response) || `http_${response.status}`;
       if (response.status === 401 && onUnauthorized) await onUnauthorized(token).catch(() => {});
@@ -190,7 +196,7 @@ export function createPlanModel(
     }
     if (!response.body) throw new PlanStreamError('missing_stream');
     try {
-      const result = planResult(await readPlanCompletion(response.body, signal));
+      const result = planResult(await readPlanCompletion(response.body, signal).catch(timedOut));
       await onSuccess?.(token).catch(() => {});
       return result;
     } catch (error) {

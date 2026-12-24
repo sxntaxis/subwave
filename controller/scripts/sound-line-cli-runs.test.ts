@@ -1,10 +1,10 @@
 // #2313. The two CLIs' trailing steps, through the real tag-library.ts and
 // analyze-library.ts against a fake Navidrome, embedding endpoint and analyzer:
 //
-// - a forward tag run re-embeds the vectors its phase 5 marked (#2236), so a new
-//   track ends the run with its Sound: line;
-// - it then votes again for the tracks it propagated, over the vectors they keep,
-//   and never for an llm row or one propagated in an earlier run;
+// - a forward tag run embeds after its analysis and picks up the vectors that
+//   analysis marked (#2236), so a new track ends the run with its Sound: line.
+//   Upstream embeds first and then votes again (#2313); in this fork the moods
+//   come from Coyote, so there is no vote to repeat;
 // - a standalone Analyse run re-embeds what it marked, only with the index's own
 //   model, and a run that marked nothing, or that has no provider, sends nothing.
 //
@@ -226,37 +226,26 @@ const dirty = () => db.textVectorDirtyIds().sort();
 const documents = () => embedded.splice(0).filter(t => t !== PROBE);
 const moodsOf = (id: string) => db.getTrack(id)!.moods;
 
-test('a tag run re-embeds what phase 5 marked, then re-votes only this run\'s propagated tracks', async () => {
+test('a tag run embeds after it analyses, so every vector it writes has its Sound: line', async () => {
   // The station before the run: measured, decided and embedded.
   for (const id of calm) { addTrack(id); measure(id); tag(id, 'calm', 'llm'); embedRow(id, CALM); }
   for (const id of upbeat) { addTrack(id); measure(id); tag(id, 'energetic', 'llm'); embedRow(id, UPBEAT); }
-  // Propagated by an earlier run over its thin vector, and not measured yet.
+  // Tagged by an earlier run over its thin vector, and not measured yet.
   addTrack('old-prop'); tag('old-prop', 'calm', 'propagated'); embedRow('old-prop', THIN);
   embedded.splice(0);
 
   await tagRun();
 
-  // Phase 1 embedded the new tracks before phase 5 measured them; the trailing
-  // re-embed rebuilt them, and old-prop, which this run's phase 5 also marked.
+  // One vector per new track, and old-prop's, which this run's analysis marked.
   const texts = documents();
-  assert.equal(texts.length, fresh.length * 2 + 1, texts.join('\n---\n'));
-  assert.equal(texts.filter(t => !t.includes('\nSound:')).length, fresh.length, 'a thin first vector each');
-  assert.equal(texts.filter(t => /\nSound: upbeat tempo, minor key$/m.test(t)).length, fresh.length + 1, 'then the analysed one');
+  assert.equal(texts.length, fresh.length + 1, texts.join('\n---\n'));
+  assert.ok(texts.every(t => /\nSound: upbeat tempo, minor key$/m.test(t)), texts.join('\n---\n'));
   assert.deepEqual(dirty(), [], 'nothing left marked');
+  for (const id of calm) assert.deepEqual(moodsOf(id), ['calm'], 'a decided row is left alone');
 
-  // Phase 3 voted them calm over their thin vectors; over the vectors they keep
-  // they sit by the energetic tracks.
-  for (const id of fresh) {
-    assert.deepEqual(moodsOf(id), ['energetic'], id);
-    assert.equal(db.getTrack(id)!.source, 'propagated');
-  }
-  assert.deepEqual(moodsOf('old-prop'), ['calm'], 'an earlier run\'s propagated tag is left alone');
-  for (const id of calm) assert.deepEqual(moodsOf(id), ['calm'], 'an llm row is never re-voted');
-
-  // A run with nothing new marks nothing, embeds nothing and votes nothing.
-  const out = await tagRun();
+  // A run with nothing new marks nothing and embeds nothing.
+  await tagRun();
   assert.deepEqual(documents(), []);
-  assert.doesNotMatch(out, /re-voted/);
 });
 
 test('an Analyse run re-embeds the vectors it marked', async () => {

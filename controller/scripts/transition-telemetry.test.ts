@@ -66,7 +66,7 @@ test('agent success and salvage paths have normalized names', () => {
   assert.match(agent, /let decisionPath = 'agent'/);
   assert.match(agent, /decisionPath = 'agent_repaired'/);
   assert.match(agent, /decisionPath = 'agent_repick'/);
-  assert.match(agent, /selectionPath: 'agent'/);
+  assert.match(agent, /selectionPath: useShortlist \? 'shortlist' : 'agent'/);
 });
 
 test('pool fallbacks retain the first candidate and report the fallback reason', () => {
@@ -92,9 +92,9 @@ test('empty-pool outcome remains a no-candidate path', () => {
 });
 
 test('pair-drain predecessor and prior context are passed unchanged', () => {
-  assert.match(queue, /predecessor: predecessorItem\?\.track \?\? null/);
-  assert.match(queue, /prior: predecessorItem \? \(this\.current\?\.track \?\? null\) : null/);
-  assert.match(agent, /predecessorOverride: !!predecessor/);
+  assert.match(queue, /pickAnchor: pickAnchorItem\?\.track \?\? null/);
+  assert.match(queue, /anchorPrior: pickAnchorItem \? \(this\.current\?\.track \?\? null\) : null/);
+  assert.match(agent, /predecessorOverride: !!pickAnchor/);
   assert.match(agent, /priorTrackId: prior\?\.id \?\? null/);
 });
 

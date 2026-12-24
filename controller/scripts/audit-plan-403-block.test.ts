@@ -5,7 +5,6 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { z } from 'zod';
 
 const root = mkdtempSync(join(tmpdir(), 'audit-plan-'));
 const dir = join(root, 'credentials');
@@ -26,7 +25,7 @@ const local = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 const realFetch = globalThis.fetch;
 globalThis.fetch = (url, init) => realFetch(`${local}${new URL(String(url)).pathname}`, init);
 const settings = await import('../src/settings.js');
-const { djText, djObject } = await import('../src/llm/sdk.js');
+const { djText } = await import('../src/llm/sdk.js');
 await settings.load();
 await settings.update({ llm: { provider: 'chatgpt-plan', model: 'fixture-model', fallback: { enabled: false } } });
 const text = (value: string) => ({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: value }] }], usage: { input_tokens: 5, output_tokens: 4 } } });

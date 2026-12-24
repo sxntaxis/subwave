@@ -29,7 +29,6 @@ const settings = await import('../src/settings.js');
 const { djText, djObject } = await import('../src/llm/sdk.js');
 await settings.load();
 await settings.update({ llm: { provider: 'chatgpt-plan', model: 'fixture-model', fallback: { enabled: false } } });
-const text = (value: string) => ({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: value }] }], usage: { input_tokens: 5, output_tokens: 4 } } });
 test.after(() => {
   globalThis.fetch = realFetch;
   server.closeAllConnections();

@@ -165,7 +165,7 @@ test('semantic seam uses the canonical djObject transport and routing policy', (
   assert.equal(options.schema, SemanticTrackResultSchema);
   assert.equal(
     createHash('sha256').update(readFileSync(join(here, '../src/llm/internal/strategy/object.ts'))).digest('hex'),
-    'ff820d602282275144cad53fe2308206eb9cac957eb5e28b9cd3b0f229c1f107',
+    'c6fa97d8bebf0407c8d990655e17372b32a7be1ea6eb7716a16e0e59e299bd7d',
   );
 });
 

@@ -188,6 +188,26 @@ async function main() {
       }
     }
     lap('analyze');
+    // Moods no longer depend on the text index, but the similarity tools do.
+    // Best-effort: an embedding outage must not cost the mood run.
+    if (embeddings.isAvailable()) {
+      try {
+        const probe = await embeddings.ensureReady();
+        if (probe.code !== 'ok') throw new Error(`${probe.code}: ${probe.message}`);
+        const indexed = db.vectorCount();
+        const meta = db.getEmbeddingMeta();
+        const dim = probe.dim ?? embeddings.resolveEmbeddingDim();
+        if (meta && meta.dim !== dim) throw new Error(`index is ${meta.dim}-d but the model returns ${dim}-d; re-embed the library`);
+        const textMode = embeddings.resolveIndexTextMode(meta?.textMode, indexed);
+        const textFormat = embeddings.resolveIndexTextFormat(meta?.textFormat, indexed, false);
+        db.setEmbeddingMeta(embeddings.activeModelLabel(), dim, textMode, textFormat);
+        const batchSize = flags.batchSize ?? Math.max(1, Math.min(50, (settings.get() as any).embedding?.batchSize ?? 25));
+        await phaseEmbed(forwardSemanticCohort, batchSize, textMode);
+      } catch (err: any) {
+        logEvent('warning', `Embedding new tracks failed (non-fatal): ${err?.message || err}`);
+      }
+      lap('embed');
+    }
     const budgetId = process.env.COYOTE_PROVIDER_BUDGET_ID?.trim();
     const budgetLimitRaw = process.env.COYOTE_PROVIDER_BUDGET_LIMIT?.trim();
     const budgetLimit = budgetLimitRaw === undefined ? undefined : Number(budgetLimitRaw);

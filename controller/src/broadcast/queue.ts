@@ -8126,7 +8126,8 @@ class Queue {
       queuedAt: i.queuedAt,
       // Keep each airing's reason with that airing, not a session/track-id join
       // that loses old comments or assigns a later repeat's reason to this play.
-      reason: i.aiPicked ? i.intent || undefined : undefined,
+      // A steer's opening track carries none: to a listener it is an ordinary pick.
+      reason: i.aiPicked && !i.steer ? i.intent || undefined : undefined,
       // Structured facts behind a pick with no prose (the fallback receipt the
       // AIR log prints). Absent for a listener request or a manual push, which
       // have no picker decision behind them.

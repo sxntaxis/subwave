@@ -34,6 +34,8 @@ const PUBLIC_QUEUE_KEYS = [
   // more than the order already on this read says.
   'queueRev',
   'history',
+  // Aired speech kept with the retained songs: the sxntax skin's air history.
+  'airMessages',
   'nextTransition',
   'autoPick',
   'autoLink',

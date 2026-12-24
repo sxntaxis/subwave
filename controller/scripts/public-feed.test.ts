@@ -60,13 +60,13 @@ const PRIVATE_NEEDLES = ['Example Road', 'navidrome.internal', 'station-owner', 
 
 test('publicQueueState keeps the queue keys and drops the booth log and anything unnamed', () => {
   const snap = {
-    current: { title: 'A' }, upcoming: [{ title: 'B' }], history: [{ title: 'C' }],
+    current: { title: 'A' }, upcoming: [{ title: 'B' }], history: [{ title: 'C' }], airMessages: [{ t: 'x', text: 'Aired' }],
     nextTransition: 'crossfade', autoPick: true, autoLink: false, pickerBusy: false,
     djLog: [{ t: 1, kind: 'error', text: 'secret' }],
     someFutureInternal: 'x',
   };
   assert.deepEqual(publicQueueState(snap), {
-    current: { title: 'A' }, upcoming: [{ title: 'B' }], history: [{ title: 'C' }],
+    current: { title: 'A' }, upcoming: [{ title: 'B' }], history: [{ title: 'C' }], airMessages: [{ t: 'x', text: 'Aired' }],
     nextTransition: 'crossfade', autoPick: true, autoLink: false, pickerBusy: false,
   });
   assert.ok(!('nextTransition' in publicQueueState({ upcoming: [] })), 'a missing key stays absent');

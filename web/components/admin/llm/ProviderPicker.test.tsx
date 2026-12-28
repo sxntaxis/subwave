@@ -21,7 +21,7 @@ const shape = (ids: readonly string[]) =>
 test('the LLM list splits into network, vendors and gateways, each in server order', () => {
   assert.deepEqual(shape(LLM_PROVIDER_IDS), [
     ['network', ['ollama', 'openai-compatible', 'locca']],
-    ['vendor', ['anthropic', 'openai', 'google', 'deepseek']],
+    ['vendor', ['anthropic', 'claude-agent', 'openai', 'google', 'deepseek']],
     ['gateway', ['openrouter', 'requesty', 'cheaperinference', 'gateway']],
   ]);
 });
@@ -83,7 +83,7 @@ test('card columns follow the group size, measured against the picker', () => {
   };
   const llm = columns(LLM_PROVIDER_IDS);
   assert.equal(llm.network, 'grid gap-2.5 grid-cols-2 @md:grid-cols-3');
-  assert.equal(llm.vendor, 'grid gap-2.5 grid-cols-2 @2xl:grid-cols-4');
+  assert.equal(llm.vendor, 'grid gap-2.5 grid-cols-2 @md:grid-cols-3');
   assert.equal(columns(EMBEDDING_PROVIDER_IDS).vendor, 'grid gap-2.5 grid-cols-2');
   assert.equal(columns(['anthropic', 'openai', 'google', 'deepseek', 'brand-new']).vendor, 'grid gap-2.5 grid-cols-2 @md:grid-cols-3');
 });

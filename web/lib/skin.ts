@@ -14,7 +14,7 @@ export const DEFAULT_SKIN_ID = 'sxntax';
 
 /** Retired ids resolve to their successor so a saved setting survives an
  *  upgrade. */
-const LEGACY_SKIN_ALIASES: Record<string, string> = {
+export const LEGACY_SKIN_ALIASES: Record<string, string> = {
   classic: 'sxntax',
   terminal: 'tty',
   spool: 'unit',

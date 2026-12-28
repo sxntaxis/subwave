@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { advanceCrtPolarity } from './phosphoriaPolarity';
 
 const VERTEX_SOURCE = `
   attribute vec2 a_position;
@@ -25,6 +26,7 @@ const FRAGMENT_SOURCE = `
   uniform float u_flicker_gain;
   uniform float u_noise_gain;
   uniform float u_curvature_gain;
+  uniform float u_light_polarity;
 
   #define PHI 1.61803398874989484820459
   #define NOISE_CONTENT_STRENGTH 0.06
@@ -60,7 +62,10 @@ const FRAGMENT_SOURCE = `
     // The phosphor mask remains live through track handoffs. Earlier builds
     // neutralised it at crossover, which made the texture visibly disappear
     // before returning after the identity transition.
-    float shadowMask = 1.0 - 0.05 * maskPhase;
+    // Dark fields: ordinary phosphor mask. Bright fields: a complementary
+    // INK mask; it must darken the surface, not screen bright over black type.
+    float phase = mix(maskPhase, 1.0 - maskPhase, u_light_polarity);
+    float shadowMask = 1.0 - mix(0.05, 0.0675, u_light_polarity) * phase;
 
     float noise = smoothstep(
       0.25,
@@ -94,15 +99,19 @@ export default function NewpixieCrtOverlay({
   className,
   transitionIntensityRef,
   transitionProfile,
+  lightAmbient,
   onFirstFrame,
 }: {
   className?: string;
   transitionIntensityRef?: { current: number };
   transitionProfile?: CrtTransitionProfile;
+  lightAmbient: boolean;
   onFirstFrame?: () => void;
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
   const firstFrameRef = useRef(false);
+  const lightAmbientRef = useRef(lightAmbient);
+  lightAmbientRef.current = lightAmbient;
 
   useEffect(() => {
     const canvas = ref.current;
@@ -165,6 +174,7 @@ export default function NewpixieCrtOverlay({
     const flickerGain = gl.getUniformLocation(program, 'u_flicker_gain');
     const noiseGain = gl.getUniformLocation(program, 'u_noise_gain');
     const curvatureGain = gl.getUniformLocation(program, 'u_curvature_gain');
+    const lightPolarity = gl.getUniformLocation(program, 'u_light_polarity');
 
     const resize = () => {
       const width = Math.max(1, Math.round(canvas.clientWidth));
@@ -178,9 +188,17 @@ export default function NewpixieCrtOverlay({
     let frame = 0;
     let running = !document.hidden;
     const start = performance.now();
-
+    let lastDrawAt = 0;
+    // Follow the foreground's multi-second CSS polarity transition; switching
+    // the CRT mask phase in one frame would make the texture visibly jump.
+    let polarity = lightAmbientRef.current ? 1 : 0;
     const draw = (now: number) => {
-      if (!running) return;
+      frame = 0;
+      if (!running || document.hidden) return;
+      const elapsed = lastDrawAt ? Math.min(.1, Math.max(0, (now - lastDrawAt) / 1000)) : 0;
+      lastDrawAt = now;
+      const target = lightAmbientRef.current ? 1 : 0;
+      polarity = advanceCrtPolarity(polarity, target, elapsed);
       resize();
       gl.useProgram(program);
       gl.uniform2f(resolution, canvas.width, canvas.height);
@@ -189,21 +207,32 @@ export default function NewpixieCrtOverlay({
       gl.uniform1f(flickerGain, transitionProfile?.flickerGain ?? 0);
       gl.uniform1f(noiseGain, transitionProfile?.noiseGain ?? 0);
       gl.uniform1f(curvatureGain, transitionProfile?.curvatureGain ?? 0);
+      gl.uniform1f(lightPolarity, polarity);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       if (!firstFrameRef.current) {
         firstFrameRef.current = true;
         onFirstFrame?.();
       }
-      frame = requestAnimationFrame(draw);
+      schedule();
     };
-
+    const schedule = () => {
+      if (running && !frame && !document.hidden) frame = requestAnimationFrame(draw);
+    };
     const onVisibility = () => {
-      running = !document.hidden;
-      if (running) frame = requestAnimationFrame(draw);
+      if (document.hidden) {
+        running = false;
+        cancelAnimationFrame(frame);
+        frame = 0;
+        lastDrawAt = 0;
+      } else if (!running) {
+        running = true;
+        lastDrawAt = 0;
+        schedule();
+      }
     };
 
     document.addEventListener('visibilitychange', onVisibility);
-    frame = requestAnimationFrame(draw);
+    schedule();
 
     return () => {
       running = false;
@@ -216,5 +245,6 @@ export default function NewpixieCrtOverlay({
     };
   }, [onFirstFrame, transitionIntensityRef, transitionProfile]);
 
-  return <canvas ref={ref} className={className} aria-hidden="true" />;
+  return <canvas ref={ref} className={className}
+    data-crt-polarity={lightAmbient ? 'imprint' : 'emission'} aria-hidden="true" />;
 }

@@ -1,8 +1,8 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { LyricsViewPhase } from './lyricsPresentation';
-import { presentationHeight } from './presentationGeometry';
+import { ownedPresentationHeight } from './presentationGeometry';
 
 /** One reversible view envelope. Song semantics remain owned by the existing
  * track handoff; no CSS entry animation or timeout can resurrect an old song. */
@@ -14,6 +14,14 @@ export function useLyricsPresentation(
   const generation = useRef(0);
   const reveal = useRef<{key: string | null; started: number}>({key: null, started: 0});
   const [phase, setPhase] = useState<LyricsViewPhase>('artwork');
+  const reservedTrackHeight = useRef<number | null>(null);
+  const refreshGeometry = useRef<(() => void) | null>(null);
+  const setTrackHeight = useCallback((height: number | null) => {
+    if (height !== null && reservedTrackHeight.current === height) return;
+    reservedTrackHeight.current = height;
+    // Null is an explicit release/reapply, even if no observed content changed.
+    refreshGeometry.current?.();
+  }, []);
   useLayoutEffect(() => {
     const node = root.current;
     if (!node) return;
@@ -40,6 +48,12 @@ export function useLyricsPresentation(
       return element.getBoundingClientRect().height
         + (parseFloat(css.marginTop) || 0) + (parseFloat(css.marginBottom) || 0);
     };
+    const applyCorridor = (progress: number) => {
+      if (!corridor || normalHeight <= 0) return;
+      const extent = ownedPresentationHeight(normalHeight, availableHeight, progress,
+        handoffActive.current, reservedTrackHeight.current);
+      if (extent !== null) corridor.style.height = `${extent}px`;
+    };
     const measureBudget = () => {
       if (!stage || !heading || !artwork) return;
       const css = getComputedStyle(stage);
@@ -55,11 +69,9 @@ export function useLyricsPresentation(
           - outerHeight('[data-hero-progress]') - outerHeight('[data-hero-facts]')
           - outerHeight('[data-hero-controls]'),
       );
-      const height = presentationHeight(normalHeight, availableHeight, position.current);
-      if (corridor && !(handoffActive.current && position.current === 0)) {
-        corridor.style.height = `${height}px`;
-      }
+      applyCorridor(position.current);
     };
+    refreshGeometry.current = measureBudget;
     const observer = new ResizeObserver(measureBudget);
     for (const selector of ['[data-artwork-surface]', '[data-hero-header]', '[data-hero-progress]', '[data-hero-facts]', '[data-hero-controls]']) {
       const element = stage?.querySelector(selector);
@@ -77,9 +89,7 @@ export function useLyricsPresentation(
       const p = to > from ? Math.min(to, from + step) : Math.max(to, from - step);
       position.current = p;
       label?.style.setProperty('--sx-view-layout', String(p * p * (3 - 2 * p)));
-      if (corridor && normalHeight > 0 && !(handoffActive.current && p === 0)) {
-        corridor.style.height = `${presentationHeight(normalHeight, availableHeight, p)}px`;
-      }
+      applyCorridor(p);
       const artworkOpacity = Math.max(0, 1 - p / .45);
       const projection = Math.max(0, (p - .55) / .45);
       const documentReveal = documentKey
@@ -109,7 +119,8 @@ export function useLyricsPresentation(
       observer.disconnect();
       window.removeEventListener('resize', measureBudget);
       node.removeAttribute('data-sx-view-moving');
+      if (refreshGeometry.current === measureBudget) refreshGeometry.current = null;
     };
   }, [root, wanted, documentKey, lite, trackProgress, handoffActive, ready]);
-  return { phase, mounted: wanted || phase !== 'artwork' };
+  return { phase, mounted: wanted || phase !== 'artwork', setTrackHeight };
 }

@@ -343,3 +343,125 @@ The retained `newpixie-crt.slang` file still contains upstream scanline code for
 ### v43 startup fast path
 
 SXNTAX is the only supported public player skin. Startup no longer hydrates skin selection or preloads unrelated theme fonts. Die Grotesk and the source-generated SXNTAX 3270 Nerd Font subset are the only critical local faces; the latter preserves the 3270 system-text core plus only source-referenced Nerd glyphs instead of shipping the 2.75 MB upstream font to listeners. Full Kawarp/Newpixie remains interaction-gated, AIR/Dear DJ use rendering containment, AIR covers are lazy, session/AIR polling is kept off the critical hero response, and service-worker/beacon work is deferred to idle time. Initial artwork is prefetched but no longer blocks the player reveal.
+
+## P15 correction: audio-responsive Kawarp
+
+FULL mode retains Kawarp as the background base and the Newpixie CRT overlay.
+`PhosphoriaAudioKawarp.tsx` uses the existing shared `useAnalyser` audio graph to drive Kawarp's native `warpIntensity`, `animationSpeed`, `saturation` and `scale` props from bass/mid/high energy and a smoothed relative onset envelope. No extra canvas, orbiting artwork layers, second WebGL context, additional stream or independent audio routing is used. The existing ten-second Kawarp image crossfade and Newpixie/Phosphoria treatment remain in charge. React prop updates are bounded, but Kawarp's internal WebGL requestAnimationFrame is not frame-rate capped. ECO remains a strictly static field.
+
+## P16 — Phosphoria material response (Kawarp-native field, not orbital artwork)
+
+P16 replaces P15's orbital canvas and extends P15R's scalar modulation with a
+**damped, spatial material model** driven by the shared station audio analyser.
+The physical metaphor is consistent across music: sound supplies forces, the
+fluid carries deformation, and the phosphor retains its own established light
+character. It is a visually motivated oscillator/pressure-wave approximation,
+**not** a computational fluid solver, BPM estimator, or vocal recognizer.
+
+- **Pressure**: smoothed bass provides sustained broad UV displacement; release
+  takes longer than attack.
+- **Impulse**: positive 12-band logarithmic spectral flux exceeding an adaptive
+  baseline launches up to four moving radial waves. A refractory interval
+  prevents one hit from becoming an uncontrolled cluster of repeated events.
+- **Turbulence**: high-band changes produce fine domain-warp variation instead
+  of making the entire canvas spin or pulse.
+- **Inertia, viscosity, elasticity**: a bounded damped oscillator retains
+  velocity through sound gaps and returns toward equilibrium gradually.
+- **Persistence**: decaying excitation subtly influences color saturation; it
+  does not pretend to recreate phosphor-frame accumulation (Newpixie and the
+  existing Phosphoria handoff treatment own the CRT appearance).
+- **Diffusion**: track-handoff intensity enters a slow material envelope while
+  Kawarp's original crossfade independently blends old/new artwork colors.
+- **Silence, unavailable Web Audio, reduced motion**: no synthetic impulses,
+  with natural settling; reduced motion neutralizes custom shader uniforms.
+
+`phosphoriaMaterial.ts` owns pure semantics, `kawarpMaterialBridge.ts` adds
+uniforms and the localized pressure-wave term to the existing `@kawarp/core`
+1.2.2 **domain warp shader on the same WebGL context**, and
+`PhosphoriaAudioKawarp.tsx` supplies measured FFT bins to that field. No second
+WebGL canvas or replacement artwork renderer is created; Kawarp retains its
+own native requestAnimationFrame, CSS-resolution output, blur pass and source
+crossfade. React option commits remain coalesced separately from render FPS.
+
+The bridge is deliberately tied to the domain shader's explicit source
+signature. If the signature changes, the original shader remains unchanged
+(`data-material-bridge="shader-mismatch"`). If the shader fails compilation,
+it is retried with the pristine source. **Do not silently upgrade
+`@kawarp/core` without running the shader/browser acceptance matrix.**
+
+Browser proof must show `data-material-bridge="active"` and measured pressure,
+impulses and coherent settling with real audio, plus ordinary playback and
+public decoded non-silent MP3. `active` alone does not prove a visible response.
+Test performance on RX 5700 XT and a modest GPU, desktop/portrait FULL, ECO,
+reduced motion, silence, continuous bass, sharp hits, 10-second handoff and
+browser stop/start. No acceptance is claimed from author-side pure tests alone.
+
+## P17 — Material response reliability and diagnostic hardening
+
+The P16 material model remains the visual contract. P17 **does not add a second
+compositor** or alter Kawarp's rendering resolution and frame schedule. It
+addresses several production-relevant edge cases before the first deployment:
+
+- **Impulse hysteresis:** a rising spectral novelty signal triggers once and
+  must settle before it can trigger again. The refractory interval is a second
+  defense, not a replacement for transient detection. Sustained elevated flux
+  can no longer generate a false periodic beat.
+- **Material controls:** wave propagation speed is carried from the material
+  control set into the shader uniforms; the visible wave count is bounded to
+  the shader's four slots even if configuration requests more.
+- **Hidden-tab recovery:** dormant impulses and pressure relax without a costly
+  background animation loop; FFT band comparison is reset on resume to prevent
+  a spurious impact from the changed music position. Reduced-motion toggling
+  also relaxes the field before resuming normal motion.
+- **WebGL hygiene:** the adapter restores only the canvas/context methods it
+  personally replaced and suppresses late diagnostic callbacks after teardown.
+  An unpatchable canvas or mismatched shader leaves the original Kawarp alone.
+- **Evidence:** `data-material-bridge="active"` now requires an actual draw by
+  the instrumented warp program with all three material uniform locations,
+  not just a successful shader link. `data-material-energy`, `data-material-flux`
+  and `data-material-onsets` aid controlled audio verification without exposing
+  media content. `uniform-mismatch` is a separate fail-closed state.
+
+These changes have unit and mocked-WebGL coverage; the actual 1.2.2 shader
+still requires local real-browser/GPU execution and non-silent audio proof.
+The phenomenological fluid metaphor is unchanged; source audio never identifies
+an instrument or BPM with certainty, and ECO remains unchanged.
+
+
+## P18 — Audio-responsive original Kawarp, without wave emitters (supersedes P16/P17 visuals)
+
+Following listening/visual feedback, the P16/P17 wavefront design is retired.
+Those prior sections document history, **not** the expected live P18 appearance.
+The blurred artwork should remain recognizably multicolored and retain Kawarp's
+natural noise-domain deformation, **not** zoom/expand into a homogeneous smear.
+
+- **Deformation:** sustained energy (weighted toward bass) and brief detected
+  onsets increase the *amplitude of Kawarp's original warp field*. There are
+  no extra spatial wavefronts, artificial beat ripples or orbiting artwork.
+- **Optical response:** the existing output pass applies bounded post-Kawarp
+  luminance, contrast and saturation changes. They can be tuned independently
+  from deformation and leave the source hue/artwork crossfade untouched.
+- **Musical dynamics:** 12 log-frequency bands, a slowly adapting loudness
+  reference, rising-edge spectral-flux onset hysteresis, and separate optical
+  attack/release times. Sustained loudness is not a stream of percussive events.
+- **Track change:** the handoff influences the grade smoothly but does not
+  invent an onset; Kawarp still owns the actual artwork color transition.
+- **Still image contract:** image scale remains fixed at `1`; neither raw
+  canvas resolution nor Kawarp's render cadence is capped by this module.
+  No second canvas or audio graph is created.
+- **Unsupported audio / ECO / reduced motion:** normal Kawarp ambient visuals,
+  static ECO, or zero shader response respectively; playback ownership stays
+  with the station. Reduced motion also requests zero Kawarp animation speed.
+
+`kawarpMaterialBridge.ts` recognizes **two** signature-locked `@kawarp/core`
+1.2.2 shaders: DOMAIN_WARP and OUTPUT. Each uses a `u_ph_response` vector
+`[warpGain, luminanceOffset, contrastMultiplier, saturationMultiplier]`.
+Only `active` after both passes have executed with the uniforms; `partial`
+indicates only one is active. A failed injection recompiles the original
+upstream shader. Do not upgrade Kawarp without re-verifying both signatures.
+
+Local acceptance must compare genuine music dynamics with four isolated
+fixture states (silence, steady music, onset, handoff), confirm visible but
+controlled deformation/color changes, normal blur/artwork palette, full
+Chromium/Firefox WebGL behavior, no wave pattern, and *actual decoded audio*
+after deployment. Source tests/mock WebGL cannot establish visual quality.

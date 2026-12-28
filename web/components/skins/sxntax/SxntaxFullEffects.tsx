@@ -1,23 +1,33 @@
 'use client';
 
-import { useCallback, useEffect, useRef } from 'react';
-import { Kawarp } from '@kawarp/react';
-import styles from './Sxntax.module.css';
+import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import PhosphoriaAudioKawarp from './PhosphoriaAudioKawarp';
 import NewpixieCrtOverlay, { type CrtTransitionProfile } from './NewpixieCrtOverlay';
+import styles from './Sxntax.module.css';
 
 export default function SxntaxFullEffects({
   coverSrc,
+  audioRef,
+  tunedIn,
   animationSpeed,
   transitionDuration,
   transitionIntensityRef,
   transitionProfile,
+  lightAmbient,
+  onArtworkLoaded,
+  emphasisTargetRef,
   onReady,
 }: {
   coverSrc: string | null;
+  audioRef: RefObject<HTMLAudioElement | null>;
+  tunedIn: boolean;
   animationSpeed: number;
   transitionDuration: number;
   transitionIntensityRef: { current: number };
   transitionProfile: CrtTransitionProfile;
+  lightAmbient: boolean;
+  onArtworkLoaded: (source: string) => void;
+  emphasisTargetRef: RefObject<HTMLDivElement | null>;
   onReady: () => void;
 }) {
   const readyRef = useRef(false);
@@ -56,20 +66,22 @@ export default function SxntaxFullEffects({
   return (
     <>
       {coverSrc && (
-        <div className={styles.kawarp} aria-hidden="true">
-          <Kawarp
-            src={coverSrc}
-            dithering={0}
-            animationSpeed={animationSpeed}
-            transitionDuration={transitionDuration}
-            className={styles.kawarpCanvas}
-          />
-        </div>
+        <PhosphoriaAudioKawarp
+          coverSrc={coverSrc}
+          onArtworkLoaded={onArtworkLoaded}
+          audioRef={audioRef}
+          tunedIn={tunedIn}
+          animationSpeed={animationSpeed}
+          transitionDuration={transitionDuration}
+          transitionIntensityRef={transitionIntensityRef}
+          emphasisTargetRef={emphasisTargetRef}
+        />
       )}
       <NewpixieCrtOverlay
         className={styles.crt}
         transitionIntensityRef={transitionIntensityRef}
         transitionProfile={transitionProfile}
+        lightAmbient={lightAmbient}
         onFirstFrame={handleFirstFrame}
       />
     </>

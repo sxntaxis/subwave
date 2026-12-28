@@ -33,3 +33,15 @@ export function createHandoffLease(): HandoffLease {
     cancel: () => { current = false; },
   };
 }
+
+/** A foreground refresh is a one-shot event, not a persistent display mode. */
+export function createReconciliationGate() {
+  let consumed = 0;
+  return {
+    consume(id: number): boolean {
+      if (!Number.isFinite(id) || id <= 0 || id === consumed) return false;
+      consumed = id;
+      return true;
+    },
+  };
+}

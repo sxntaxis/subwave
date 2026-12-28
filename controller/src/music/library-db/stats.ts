@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { DB_PATH, SQL_HAS_MOODS, getDb, getDbNonce, requireDb } from './handle.js';
 import { ERA_ALBUM_KEY_SQL } from '../era-album-key.js';
 import type { LibraryStats } from './types.js';
-import { DAMAGED_DECODE_SQL } from './tracks.js';
+import { DAMAGED_DECODE_SQL } from './damaged-decode.js';
 import { computeLibraryStats } from './stats-query.mjs';
 
 // Aggregate scans, polled from several admin pages; uncached they block

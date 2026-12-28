@@ -10,7 +10,7 @@ test('enrichment preserves existing lyrics on upstream miss and keeps explicit r
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE tracks (
     id TEXT PRIMARY KEY, lastfm_tags TEXT, lyric_excerpt TEXT, enriched_at TEXT,
-    moods TEXT, source TEXT
+    moods TEXT, source TEXT, lastfm_track_tags_at TEXT
   );`);
   const add = db.prepare(`INSERT INTO tracks
     (id, lastfm_tags, lyric_excerpt, enriched_at, moods, source)

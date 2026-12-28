@@ -9,6 +9,7 @@ import * as library from '../music/library.js';
 import { getFullContext } from '../context.js';
 import { queue } from '../broadcast/queue.js';
 import * as djAgent from '../broadcast/dj-agent.js';
+import { resolveLyricIntent, type LyricIntent } from '../music/lyrics-intent.js';
 import * as budget from '../broadcast/dj-budget.js';
 import * as session from '../broadcast/session.js';
 import * as requestLog from '../broadcast/request-log.js';
@@ -738,6 +739,17 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
   // intentionally agent-first for the shipped request-matching contract;
   // deterministic-first routing belongs to a separate follow-up policy.
   const needsEvidenceIdentification = lyricLike && !framedTitleOnly;
+  // An explicit lyrical cue is only a safety guard: the SAME request agent
+  // proposes the retrieval concepts, code searches the stored lyrics, and a
+  // grounded second pass must name the song (dj-agent runRequestViaAgent).
+  // Indirect meanings are inferred by that agent and grounded the same way.
+  const lyricIntent = resolveLyricIntent(text);
+  let observedLyricIntent: LyricIntent | null = lyricIntent;
+  const lyricUnverified = () => {
+    entry.path = 'lyric-theme';
+    entry.pickSource = 'lyrics-unverified';
+    entry.outcome = 'no-match';
+  };
   if (djAgent.requestMatchingEnabled()) {
     // A miss ends the request only when identifyRequestedTrack actually looked.
     // With requestWebResolve off the tool is never offered, and without this a
@@ -751,7 +763,10 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
     };
     try {
       const agentRes = await djAgent.runRequest(queue, {
-        requester, text,
+        requester, text, humanRequestId: entry.id, lyricIntent,
+        // Keep a discovered mandatory subject even if a later step fails: the
+        // fallback below cannot reinterpret it as genre-only.
+        onLyricIntent: intent => { observedLyricIntent = intent; },
         alexa: entry.source === 'alexa' ? {
           requestId: entry.id,
           dedication: entry.dedication,
@@ -771,6 +786,10 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
       // that has not reached push(), so it is checked only on the way to the
       // stateless cascade below.
       if (!agentRes?.track || agentRes.refused) throwIfRequestResolutionAborted(signal);
+      if (agentRes?.refused === 'no-lyric-evidence') {
+        lyricUnverified();
+        return failed('Could not verify a song about that subject from the lyrics available in the library.');
+      }
       if (agentRes) {
         // Thread the agent's own echo-guard verdict into the durable log; the
         // other paths set it inline.
@@ -854,6 +873,11 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
   // 1. LLM matches intent; the current track lets vibe queries be read against
   // what is on air. Gated before generation: past the hard token cap with
   // requests not exempt, the model is not called at all.
+  // A mandatory lyrical subject never degrades to a genre or title guess.
+  if ((observedLyricIntent as LyricIntent | null)?.mode === 'required') {
+    lyricUnverified();
+    return failed('Could not verify a lyrical-theme match right now. Please try a more specific topic.');
+  }
   const currentTrack = queue.current?.track || null;
   let matched = literal;
   // Set once the interpreter has answered, and true if it read a name.
@@ -874,6 +898,10 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
         dj.matchRequest(text, { listenerName: requester, nowPlaying: currentTrack },
           signal ? AbortSignal.any([signal, deadlineSignal!]) : deadlineSignal));
       if (stopped()) return;
+      if (resolveLyricIntent(text, interpreted as any)?.mode === 'required') {
+        lyricUnverified();
+        return failed('Could not verify a lyrical-theme match right now. Please try a more specific topic.');
+      }
       const reading = repairRequestMatch(interpreted, text);
       interpreterAnswered = true;
       // What the model itself read. A title repair took from the literal pair is

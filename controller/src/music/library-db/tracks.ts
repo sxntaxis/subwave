@@ -1,6 +1,7 @@
 // Per-track reads and writes: metadata, tags, enrichment, analysis and vectors.
 // The write path every ingest pass (tagger, analyzer, enricher) goes through.
 
+import { DAMAGED_DECODE_SQL } from './damaged-decode.js';
 import { acousticGeneration } from './acoustic-generation.mjs';
 import { parseBeatGridProvenance, type BeatGridProvenance } from '../../schemas/beat-grid.js';
 import { ANALYSIS_VERSION, AUDIO_EMBEDDING_DIM, SQL_HAS_MOODS, SQL_TAIL_VOCAL_RANGES, TAGGER_VERSION, getDb, getEmbeddingDim, requireDb, wideTrackColumns } from './handle.js';
@@ -1814,7 +1815,7 @@ export function clearAnalysisFailures(id?: string): number {
 // on its own) leaves the list. One condition, shared by the count, the
 // Needs you CSV and the partial index that answers both (stats.ts): the
 // index is chosen only while the query repeats its WHERE word for word.
-export const DAMAGED_DECODE_SQL = 'peak_db > 12 OR loudness_lufs > -3';
+export { DAMAGED_DECODE_SQL };
 
 export function damagedDecodeCount(): number {
   return (requireDb().prepare(

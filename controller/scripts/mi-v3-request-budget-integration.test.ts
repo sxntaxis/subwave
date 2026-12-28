@@ -60,7 +60,10 @@ test('no-tools structured request output is bounded by the request deadline', as
   assert.equal(model.doGenerateCalls.length, 1);
 });
 
-test('request failover legs share one deadline instead of resetting the timeout', async () => {
+// Upstream gives every failover leg its own timeoutMs, capped by the caller's
+// timeLeftMs (strategy/agent.ts legBudgetMs); the request route supplies that
+// cap from its whole-request deadline, so the backup only gets what is left.
+test('a request backup leg is capped by the caller\'s remaining time instead of resetting the timeout', async () => {
   const primaryModel = new MockLanguageModelV3({
     doGenerate: async () => {
       await new Promise(resolve => setTimeout(resolve, 140));
@@ -89,9 +92,12 @@ test('request failover legs share one deadline instead of resetting the timeout'
       messages: [{ role: 'user', content: 'fixture' }],
       schema: z.object({ kind: z.string() }),
       timeoutMs: 250,
+      timeLeftMs: () => Math.max(0, 250 - (Date.now() - startedAt)),
     })), (error: any) => error.name === 'AgentDeadlineError');
 
+  // How the two legs split the time is upstream's first-answer policy; what
+  // this pins is that the whole call never outlives the caller's cap.
   assert.equal(primaryModel.doGenerateCalls.length, 1);
-  assert.equal(fallbackModel.doGenerateCalls.length, 1);
+  assert.ok(fallbackModel.doGenerateCalls.length <= 1);
   assert.ok(Date.now() - startedAt < 340, 'backup leg must use only the remaining request time');
 });

@@ -15,7 +15,6 @@ import StationHeader, { type HealthMetrics } from './StationHeader';
 import { RequestsCard } from './dash/RequestsCard';
 import { AppsCard } from './dash/AppsCard';
 import { TakeoverCard } from './dash/TakeoverCard';
-import { MusicalDirectionCard } from './dash/MusicalDirectionCard';
 import { SteerCard } from './dash/SteerCard';
 import { SegmentsCard, skillPad, type FirePad } from './dash/SegmentsCard';
 import { firableSkills } from './dash/fire-pads';

@@ -146,6 +146,8 @@ export interface StreamInfo {
 
 /** `/now-playing` response. */
 export interface NowPlayingResponse {
+  /** The controller's epoch (ms) when this response was written; see lib/stationClock.ts. */
+  serverTimeMs?: number;
   nowPlaying: NowPlayingTrack | null;
   context: StationContext | null;
   dj?: DjState;

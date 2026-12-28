@@ -775,7 +775,7 @@ export default function SxntaxSkin({ contained }: SkinProps) {
   const client = useStationClient();
   const {
     nowPlaying, context, dj, activeShow, listeners, state, session, stream, streamOnline,
-    trackStartedAt, trackPausedAt, timezone, locale, leadMs,
+    trackStartedAt, trackPausedAt, timezone, locale, leadMs, stationClock,
   } = usePlayerFeed();
   const {
     audioRef, audioElement, tunedIn, volume, muted, offline, signal,
@@ -829,7 +829,7 @@ export default function SxntaxSkin({ contained }: SkinProps) {
   }, []);
 
   const clock = useClock();
-  const elapsed = useElapsed(trackStartedAt, trackPausedAt);
+  const elapsed = useElapsed(trackStartedAt, trackPausedAt, stationClock);
   // Prefetch the AIRING recording, not the delayed outgoing identity. The
   // track handoff remains the sole authority for when incoming text may paint.
   const lyricsSongId = nowPlaying?.subsonic_id ?? null;

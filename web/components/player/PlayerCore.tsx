@@ -205,18 +205,18 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   // into every feed consumer.
   const {
     nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-    llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs,
+    llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs, stationClock,
   } = feed;
   const { zone: clockZone } = useClockZone();
   const shownTimezone = displayTimezone(timezone, clockZone);
   const feedValue = useMemo<PlayerFeed>(
     () => ({
       nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-      llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone: shownTimezone, locale, leadMs, bufferMs,
+      llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone: shownTimezone, locale, leadMs, bufferMs, stationClock,
       stationTimezone: timezone, clockZone,
     }),
     [nowPlaying, context, dj, activeShow, listeners, streamOnline, stream,
-     llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, shownTimezone, locale, leadMs, bufferMs,
+     llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, shownTimezone, locale, leadMs, bufferMs, stationClock,
      timezone, clockZone],
   );
 

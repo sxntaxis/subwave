@@ -221,13 +221,13 @@ function Deck({
 export default function PlatterSkin(_props: SkinProps) {
   const {
     nowPlaying, context, dj, activeShow, listeners, state, session,
-    trackStartedAt, timezone, locale,
+    trackStartedAt, trackPausedAt, stationClock, timezone, locale,
   } = usePlayerFeed();
   const { tunedIn, status, volume, muted, offline, signal } = usePlayerAudio();
   const { toggleMute, setVolume } = usePlayerActions();
   const { showTuneIn, showOverlay, tuneInFromOverlay, handleTune } = useTuneInGate();
 
-  const elapsed = useElapsed(trackStartedAt);
+  const elapsed = useElapsed(trackStartedAt, trackPausedAt, stationClock);
   const listenerCount = listenerCountOf(listeners);
   const { stationName, djName, showName } = stationIdentity(dj, activeShow, context);
   const meta = trackMeta(nowPlaying);

@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { createStationClock, type StationClock } from '@/lib/stationClock';
 import { pollAsyncWhileVisible } from '@/lib/poll';
 import { MAX_LEAD_SECONDS, splitAudibleTurns } from '@/lib/sessionFeed';
 import { useStationClient } from '@/lib/stationClient';
@@ -55,6 +56,9 @@ export interface StationFeed {
    *  station's stream.bufferSeconds clamped to 0–60s, 0 before the first
    *  payload. */
   bufferMs: number;
+  /** The controller's epoch, anchored from /now-playing's serverTimeMs. Listener
+   *  surfaces read elapsed time from it, never from the browser's Date.now(). */
+  stationClock: StationClock;
 }
 
 export interface StationFeedOptions {
@@ -139,6 +143,9 @@ export function idlePauseShift(
 // against a true 22.5s offset), which flips every title ~20s early.
 export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): StationFeed {
   const client = useStationClient();
+  const stationClock = useMemo(() => createStationClock(), []);
+  // The controller's epoch once a trustworthy sample landed, else the browser's.
+  const stationNow = () => stationClock.nowMs() ?? Date.now();
   const [nowPlaying, setNowPlaying] = useState<NowPlayingTrack | null>(null);
   const [context, setContext] = useState<StationContext | null>(null);
   const [dj, setDj] = useState<DjState | null>(null);
@@ -189,12 +196,13 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
     // time rather than on the 5s poll grid.
     const applySession = () => {
       const raw = rawSessionRef.current;
-      const { visible, nextChangeMs } = splitAudibleTurns(raw.messages, leadMsRef.current, Date.now());
+      const now = stationNow();
+      const { visible, nextChangeMs } = splitAudibleTurns(raw.messages, leadMsRef.current, now);
       setIfChanged(setSession, { session: raw.session, messages: visible });
       if (voiceTimerRef.current) clearTimeout(voiceTimerRef.current);
       voiceTimerRef.current = nextChangeMs == null
         ? null
-        : setTimeout(applySession, Math.max(0, nextChangeMs - Date.now()));
+        : setTimeout(applySession, Math.max(0, nextChangeMs - now));
     };
     if (trimmed) {
       trimMsRef.current = trimMs;
@@ -212,11 +220,15 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
         // deliberately fetched after those critical responses land so a slow
         // session endpoint cannot delay the first visible track by becoming the
         // slowest member of one Promise.all().
+        const stateStartedAt = performance.now();
         const [npRes, stRes] = await Promise.all([
           client.nowPlaying({ signal }),
           client.state({ signal }),
         ]);
         if (signal.aborted) return;
+        const receivedMono = performance.now();
+        stationClock.sample(npRes.serverTimeMs, stateStartedAt, receivedMono);
+        const now = stationNow();
         const np = npRes.nowPlaying;
         // Clamped to 0–60s: a bad value parks the clock in the far future or
         // winds it back past the track start.
@@ -233,7 +245,7 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
         // the matching track and to plausible values; a server clock skewed into
         // the future falls back to first-seen.
         const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string; heardAt?: string } }).current;
-        const liveStart = serverTrackStartMs(np?.title, cur, Date.now(), np?.outputStartedAt);
+        const liveStart = serverTrackStartMs(np?.title, cur, now, np?.outputStartedAt);
         // Progress excludes station standby: an idle pause moves the origin on
         // by its length and freezes the clock at the pause boundary.
         const { pausedForMs, pausedAt: serverPause } = Number.isFinite(liveStart)
@@ -243,7 +255,7 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
         // Shift into listener-time: serverStart is the live edge, and the audio
         // reaches this listener leadMs later (issue #1114).
         const leadMs = leadMsRef.current;
-        const audibleAt = Number.isFinite(serverStart) ? serverStart + leadMs : Date.now();
+        const audibleAt = Number.isFinite(serverStart) ? serverStart + leadMs : now;
 
         if (trackKey !== lastTrackKeyRef.current) {
           const commit = () => {
@@ -253,7 +265,7 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
             setTrackPausedAt(trackKey != null && serverPause != null ? serverPause + leadMs : null);
             setIfChanged(setNowPlaying, np);
           };
-          const wait = audibleAt - Date.now();
+          const wait = audibleAt - now;
           // Promote immediately when the audio is already out (wait <= 0), when
           // the stream drops, or on the first payload (a cold load has no
           // earlier track to keep showing).
@@ -342,5 +354,5 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
     };
   }, [client, leadTrimMs]);
 
-  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, stream, llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs };
+  return { nowPlaying, context, dj, activeShow, listeners, streamOnline, stream, llmTokens, state, session, trackStartedAt, trackPausedAt, opusEnabled, timezone, locale, leadMs, bufferMs, stationClock };
 }

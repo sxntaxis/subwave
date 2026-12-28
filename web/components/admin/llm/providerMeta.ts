@@ -115,10 +115,6 @@ export function providerStatus(
       return { label: 'local', tone: 'ok' };
     case 'self-hosted':
       return { label: 'self-host', tone: 'ok' };
-    case 'agent':
-      // Credentials live in the controller's env (ANTHROPIC_API_KEY or
-      // CLAUDE_CODE_OAUTH_TOKEN), which this page cannot see.
-      return { label: 'agent', tone: 'ok' };
     case 'cloud':
       if (!keyAware) return { label: 'needs key', tone: 'ok' };
       return meta.envVar && (env || {})[meta.envVar]

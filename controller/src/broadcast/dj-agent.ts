@@ -11,6 +11,10 @@ import * as session from './session.js';
 import { resolveShowPlaylistPool, resolveExcludedPlaylistIds } from '../music/show-playlist.js';
 import * as subsonic from '../music/subsonic.js';
 import * as picker from '../music/picker.js';
+import { continuityEnabled, prepareContinuitySlate } from '../music/continuity-runtime.js';
+import { filterEvidenceCohort } from '../llm/internal/tools/picker/catalogue-cohort.js';
+import * as blocklist from '../music/blocklist.js';
+import { slim as slimRequestTrack } from '../llm/internal/tools/picker/slim.js';
 import * as library from '../music/library.js';
 import * as dj from '../llm/dj.js';
 import { clockDaylight, energyForDaypart, getClockContext, getDateContext, getTimeContext } from '../context.js';
@@ -680,6 +684,27 @@ async function runSelectionRoute(queue, ctx, { wantLink, audioWaypoint = null, p
   const { scope, playlistTracks, activeShow, episodeSource, context: pickContext, noRepeatWindow } = await livePickerScope(queue, { audioWaypoint, showAt, context: ctx, auditSeen });
   audit.setShowId(activeShow?.id);
   let decisionPath = 'agent';
+  // Strict continuity (SUBWAVE_CONTINUITY_V1): a strict playlist show is picked
+  // only from a slate the controller ranked against the track that will air
+  // just before this one; with no playlist authority there is no unanchored
+  // model selection (#9d94de10).
+  if (continuityEnabled() && activeShow?.playlistStrict && !playlistTracks?.length) {
+    queue.log('picker', 'continuity: strict playlist authority unavailable; no unanchored model selection');
+    audit.finish({ outcome: 'empty', fallbackPath: 'pool', fallbackReason: 'no_candidates' });
+    return false;
+  }
+  if (continuityEnabled() && scope.playlistLock && playlistTracks) {
+    const seam = predecessor ?? queue.current?.track;
+    const alreadyQueued = queue.queuedIds();
+    const eligible = filterEvidenceCohort(blocklist.rejectBlocked(playlistTracks)
+      .filter((t: any) => t?.id && !alreadyQueued.has(t.id) && t.id !== seam?.id), scope, new Set(), false).eligible;
+    const slate = await prepareContinuitySlate(eligible, seam, scope.directionEnergy ?? 'hold', null);
+    if (!slate.length) {
+      audit.finish({ outcome: 'empty', fallbackPath: 'pool', fallbackReason: 'no_candidates' });
+      return false;
+    }
+    scope.continuitySlate = slate.map((t: any) => ({ ...slimRequestTrack(t), continuity_evidence: t.continuity_evidence }));
+  }
   // livePickerScope prepared the episode context (#1802). Every later use in
   // this pick, the link writer and the pool rescue included, must see that
   // prepared copy, not the raw one this function was handed.

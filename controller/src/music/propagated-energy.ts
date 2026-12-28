@@ -17,6 +17,7 @@
 // write is the `energy` column alone. Moods are not corrected the same way: a
 // mood is editorial.
 
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
 import * as db from './library-db.js';
 import { audioEnergy, audioEnergyFill, audioEnergyOverrule, computeBaselines, prunedBaselines } from './audio-calibration.js';
 import { makeEventLogger } from './tagger-progress.js';
@@ -97,6 +98,9 @@ export function runAudioEnergyPass(
   const empty = { scope: 0, corrected: 0, agreed: 0, undecided: 0 };
   const anySwitch = opts.fillEmpty || opts.overruleLlm;
 
+  // Existing thresholds were not qualified for CLAP2; historical propagated
+  // energy has no pre-correction provenance. Do not overwrite it here.
+  if (acousticGeneration(db.requireDb()).kind !== 'legacy') return { ...empty, skipped: 'CLAP2 energy correction not qualified' };
   const rows = db.propagatedTracksWithAudioScores();
   // Each scope is read once. The fill's rows are read before step 1 writes,
   // so the rows step 1 settles are taken out below, and the fill's write

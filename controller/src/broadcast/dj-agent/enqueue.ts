@@ -19,6 +19,7 @@ import { standInToken } from '../stand-in-policy.js';
 import { introMsOf } from './runs.js';
 import { previewedShowHandover } from '../../context.js';
 import type { PromptHandover } from '../host-name-guard.js';
+import type { QueueInsertionReceipt } from '../queue/types.js';
 
 // enqueuePick's answer when the slot the pick was made for is gone: something
 // else took it, or its predecessor already ended (queue.pushAiPick). Distinct
@@ -163,7 +164,7 @@ export async function enqueuePick(
   link: string | null = null,
   linkPrev: any = null,
   { sweep = false, washout = false, blend = false, dissolve = false, chop = false, loop = false }: { sweep?: boolean; washout?: boolean; blend?: boolean; dissolve?: boolean; chop?: boolean; loop?: boolean } = {},
-  { linkClockAt = null, introPersona = null, hostSpeech = null, showAt = null, steerKey = null, introByOperator = false, byOperator = false, why = null, target = null }: { linkClockAt?: Date | null; introPersona?: Persona | null; hostSpeech?: HostSpeechStamp | null; showAt?: Date | null; steerKey?: string | null; introByOperator?: boolean; byOperator?: boolean; why?: PickWhy | null; target?: PickTarget | null } = {},
+  { linkClockAt = null, introPersona = null, hostSpeech = null, showAt = null, steerKey = null, introByOperator = false, byOperator = false, why = null, target = null, onAccepted }: { linkClockAt?: Date | null; introPersona?: Persona | null; hostSpeech?: HostSpeechStamp | null; showAt?: Date | null; steerKey?: string | null; introByOperator?: boolean; byOperator?: boolean; why?: PickWhy | null; target?: PickTarget | null; onAccepted?: (receipt: QueueInsertionReceipt) => void } = {},
 ): Promise<number> {
   if (!byOperator && queue.stationHoldsPicks?.()) {
     queue.log('picker', `${song.title} — ${song.artist} not queued: the station left Auto while it was being picked`);
@@ -178,7 +179,7 @@ export async function enqueuePick(
     ? null
     : dropEchoedLink(trimLinkToIntro(link, song, introPersona, queue, showAt ? previewedShowHandover(showAt) : undefined), queue);
   const track: any = trackFields(song);
-  // Transition effects (DJ mode only); getAnnotatedUri stamps the liq_* flags
+  // Music transition effects (independent of persona voice when opted in); getAnnotatedUri stamps liq_* flags
   // and radio.liq ramps them. sweep muffles the crossfade INTO this pick;
   // dissolve/chop act on the PREVIOUS track under this pick; washout rings this
   // track out as it ENDS.
@@ -212,7 +213,7 @@ export async function enqueuePick(
     // The operator asked for this line by hand (a steer's introduction).
     introByOperator: !!introLink && introByOperator,
   };
-  const pos = target ? await queue.pushAiPick(args, target) : await queue.push(args);
+  const pos = target ? await queue.pushAiPick(args, target, onAccepted) : await queue.push(args, onAccepted);
   if (pos === 'stale') return STALE_PICK;
   if (pos === -2) {
     // Never-play blocklist refused the pick (library-db candidates can slip

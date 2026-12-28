@@ -7,9 +7,9 @@
 // #1907's named genre run stays silent. The genre-run guard reads the much
 // narrower ownsGenreDirection below: only an episode owns the genre.
 export function ownsPickDirection(scope: {
-  episodeSource?: unknown; playlistLock?: unknown; audioWaypoint?: readonly unknown[] | null;
+  episodeSource?: unknown; playlistLock?: unknown; audioWaypoint?: { readonly values: readonly unknown[] } | null;
 }): boolean {
-  return !!(scope.episodeSource || scope.playlistLock || scope.audioWaypoint?.length);
+  return !!(scope.episodeSource || scope.playlistLock || scope.audioWaypoint?.values.length);
 }
 
 // Whether the pick's genre is already decided, so the genre-run guard (#1897)
@@ -45,9 +45,9 @@ export function allowsMoodWildcardDiscovery(scope: {
   hasPinnedMoods?: boolean;
   moodLock?: readonly unknown[] | null;
   episodeSource?: unknown;
-  audioWaypoint?: readonly unknown[] | null;
+  audioWaypoint?: { readonly values: readonly unknown[] } | null;
   playlistLock?: unknown;
 }): boolean {
   return !scope.hasPinnedMoods && !scope.moodLock?.length
-    && !scope.episodeSource && !scope.audioWaypoint?.length && !scope.playlistLock;
+    && !scope.episodeSource && !scope.audioWaypoint?.values.length && !scope.playlistLock;
 }

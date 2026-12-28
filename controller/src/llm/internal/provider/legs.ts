@@ -1,6 +1,7 @@
 // A leg contains config, model and log label. withFailover owns primary/fallback
 // error eligibility; see core/failover.ts and discussion #320.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as settings from '../../../settings.js';
 import { languageModel, resolveModelId, ollamaBaseUrl, chatBaseUrl, llmCfg, activeModelLabel } from './registry.js';
 import { capabilitiesFor, discoveryStepsFor, DISCOVERY_STEPS_MIN } from './capabilities.js';
@@ -18,6 +19,19 @@ export interface Leg {
   // while the picker runs no-think — no operator knowledge required.
   noThinkModel: any;
   label: string;  // `provider:modelId` for /debug records
+}
+
+interface LegFixture {
+  primary: Leg;
+  fallback: Leg | null;
+}
+
+// Scoped fixture seam for tests that exercise the real Agent strategy with an
+// AI SDK MockLanguageModel. It is absent from production call paths and cannot
+// leak between concurrent async tests or requests.
+const legFixture = new AsyncLocalStorage<LegFixture>();
+export function withProviderLegsForTest<T>(fixture: LegFixture, fn: () => T): T {
+  return legFixture.run(fixture, fn);
 }
 
 // The `provider:modelId` label a leg's telemetry rows carry (`model` on every
@@ -66,6 +80,8 @@ export function currentPrimaryLegs(): Leg[] {
 // its `callModels` names one (schemas/llm-call-models.ts); everything else
 // about the leg, provider and credentials included, stays the leg's.
 export function primaryLeg(kind?: string): Leg {
+  const fixture = legFixture.getStore();
+  if (fixture) return fixture.primary;
   const cfg = llmCfg(callModelOf(settings.get().llm, kind));
   return { cfg, model: languageModel(cfg), noThinkModel: languageModel(cfg, { forceNoThink: true }), label: legLabel(cfg) };
 }
@@ -83,6 +99,8 @@ export function pickModelLabel(): string {
 // no model) degrades to "no fallback" rather than throwing over the primary's
 // own error. `kind` picks the backup leg's own per-call model, as above.
 export function fallbackLeg(kind?: string): Leg | null {
+  const fixture = legFixture.getStore();
+  if (fixture) return fixture.fallback;
   const stored = settings.get().llm?.fallback;
   if (!stored || !stored.enabled) return null;
   // Resolve the fallback's inline key per-provider (issue #657) — the stored
@@ -109,17 +127,17 @@ export function fallbackLeg(kind?: string): Leg | null {
 //
 // Non-throwing: a misconfigured leg falls to the floor rather than taking down
 // a prompt build.
-export function promptDiscoverySteps(): number {
+export function promptDiscoverySteps(expandedPicker = false): number {
   let steps: number;
   try {
-    steps = discoveryStepsFor(llmCfg());
+    steps = discoveryStepsFor(llmCfg(), expandedPicker);
   } catch {
     return DISCOVERY_STEPS_MIN;
   }
   const stored = settings.get().llm?.fallback;
   if (stored?.enabled) {
     try {
-      steps = Math.min(steps, discoveryStepsFor(resolveCompatibleMode(stored)));
+      steps = Math.min(steps, discoveryStepsFor(resolveCompatibleMode(stored), expandedPicker));
     } catch {
       return DISCOVERY_STEPS_MIN;
     }

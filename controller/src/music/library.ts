@@ -21,6 +21,13 @@ import { curveOutro, tailFromCurveOn } from './tail-levels.js';
 import type { TrackOutro } from './library-db/types.js';
 import { clearWalk } from './library-walk.js';
 import { requestBeatGridCoverageRefresh } from './beat-grid-coverage.js';
+import { getDb, getDbNonce } from './library-db/handle.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { readClap2Activation } from './clap2-active-binding.js';
+import { searchClap2Sound, queryClap2Knn } from './clap2-sound-search.js';
+import { journeyBinding, searchJourneyWaypoint, type JourneyWaypoint } from './journey-binding.js';
+import { clap2EncoderOptions, getClap2RuntimeEncoder, closeClap2RuntimeEncoder } from './clap2-runtime-encoder.js';
+import * as analyzer from './analyzer.js';
 
 let loaded = false;
 
@@ -31,6 +38,9 @@ export async function load() {
   // populated index on boot (#319). resolveEmbeddingDim() is only the fallback
   // for a never-tagged DB; a deliberate model swap goes via --reseed.
   await db.open({ embeddingDim: resolveEmbeddingDim(), adoptStoredDim: true });
+  await db.warmStats().catch(error => {
+    console.warn(`[library] initial stats worker failed; counts will retry in the background: ${error.message}`);
+  });
   loaded = true;
   // Count the Beat Grids panel's coverage for this open, in the background:
   // its GET only reads the stored figure (beat-grid-coverage.ts).
@@ -40,6 +50,7 @@ export async function load() {
 // Re-open after a backup restore swaps library.db underneath us.
 export async function reload() {
   closeVectorSearch();
+  closeClap2RuntimeEncoder();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -50,6 +61,7 @@ export async function reload() {
 // Admin "Reset": unlike reload(), this deletes the file first.
 export async function reset() {
   closeVectorSearch();
+  closeClap2RuntimeEncoder();
   loaded = false;
   invalidateAiredIndex();
   knownActsCache = null;
@@ -72,6 +84,7 @@ export function checkpoint(): void {
 
 export function shutdown(): void {
   closeVectorSearch();
+  closeClap2RuntimeEncoder();
   if (db.isOpen()) db.close();
   loaded = false;
   invalidateAiredIndex();
@@ -558,6 +571,50 @@ export async function tracksByAudioVectorAsync(vec: number[] | Float32Array, k: 
   return hydrateKnn(await searchKnnAsync('track_audio_vectors', vec, k, opts));
 }
 
+// Only generation-bound waypoints can use the new acoustic space. Raw vectors
+// in the legacy API remain legacy-only (including older text encoder replies).
+export async function tracksByJourneyWaypointAsync(waypoint: JourneyWaypoint, k: number, opts: db.KnnOpts = {}): Promise<any[]> {
+  if (!loaded) return [];
+  const current = () => { const d = getDb(); return d ? journeyBinding(acousticGeneration(d), getDbNonce()) : null; };
+  return searchJourneyWaypoint(waypoint, current, async w => {
+    if (w.binding.kind === 'legacy') return tracksByAudioVectorAsync(Array.from(w.values), k, opts);
+    const d = getDb();
+    const binding = d ? readClap2Activation(d, getDbNonce()) : null;
+    if (!binding || binding.activationToken !== w.binding.token || getDbNonce() !== w.binding.nonce) return [];
+    const hits = await queryClap2Knn(binding, { generation: binding.generation, values: new Float32Array(w.values) }, k,
+      opts.excludeIds ?? new Set(), 20_000);
+    return hits ? hydrateKnn(hits) : [];
+  });
+}
+
+// Existing sound-search callers use one paired encoder/index path. The legacy
+// branch is unchanged until a coordinated, explicit generation activation.
+export function soundSearchAvailable(): boolean {
+  const handle = getDb();
+  if (!handle) return analyzer.textEmbeddingAvailable() !== false;
+  const active = acousticGeneration(handle);
+  return active.kind === 'legacy' ? analyzer.textEmbeddingAvailable() !== false
+    : active.kind === 'clap2' && !!clap2EncoderOptions(process.env);
+}
+export async function tracksBySoundAsync(query: string, k: number, opts: db.KnnOpts = {}): Promise<any[] | null> {
+  if (!loaded) return null;
+  const handle = getDb();
+  if (!handle) return null;
+  const active = acousticGeneration(handle);
+  if (active.kind === 'legacy') {
+    const nonce = getDbNonce();
+    const vecs = await analyzer.embedTexts([query.trim()], { timeoutMs: 20_000 });
+    if (!vecs?.[0] || getDbNonce() !== nonce || getDb() !== handle || acousticGeneration(handle).kind !== 'legacy') return null;
+    return tracksByAudioVectorAsync(vecs[0], k, opts);
+  }
+  if (active.kind !== 'clap2') return null;
+  const encoder = getClap2RuntimeEncoder();
+  if (!encoder) return null;
+  const result = await searchClap2Sound({ encoder, query, k, exclude: opts.excludeIds ?? undefined, timeoutMs: 20_000,
+    binding: () => { const current = getDb(); return current ? readClap2Activation(current, getDbNonce()) : null; } });
+  return result.status === 'available' ? hydrateKnn(result.hits) : null;
+}
+
 // The task-prefix mode the text-embedding index was built in — query embeds
 // must match it (embeddings.embedQueryText). 'plain' when the DB isn't loaded
 // or the meta predates mode tracking (legacy indexes were embedded bare).
@@ -706,6 +763,13 @@ function knownActKeys(): ReadonlySet<string> {
 }
 setKnownActsProvider(knownActKeys);
 
+// Read the already-warmed snapshot without running a SQLite refresh. Used by
+// the asynchronous experimental collector so scoring never adds a DB read on
+// the event loop; stale/absent history is only a soft freshness signal.
+export function cachedLastAiredInfo(): AiredIndex {
+  return loaded ? airedIndexCache?.val ?? EMPTY_AIRED_INDEX : EMPTY_AIRED_INDEX;
+}
+
 export function lastAiredInfo(): AiredIndex {
   if (!loaded) return EMPTY_AIRED_INDEX;
   if (airedIndexCache && Date.now() - airedIndexCache.at < AIRED_INDEX_TTL_MS) {
@@ -752,7 +816,7 @@ export function stats(opts: { fresh?: boolean } = {}) {
   if (!loaded) {
     return { total: 0, mirrorTotal: 0, distinctArtists: 0, byMood: {}, byEnergy: {}, byGenre: {}, updatedAt: null, embeddingMeta: null };
   }
-  const s = db.stats(opts);
+  const s = db.stats({ ...opts, backgroundOnly: true });
   return {
     total: s.total,
     // Every row, tagged or not — NOT `total`, which counts only what the
@@ -811,33 +875,6 @@ export function labelOnlyShare(): number | null {
     const embedded = db.pickStats().withEmbedding;
     if (!embedded) return null;
     return db.labelOnlyVectorCount() / embedded;
-  } catch {
-    return null;
-  }
-}
-
-// Audio-to-audio similarity between two library tracks in the CLAP2 space,
-// 0..1. The AIR strip's CLAP chip reads this rather than a candidate's
-// `_similarity`: the TEXT index is empty on a real catalogue, so a
-// KNN-sourced similarity almost never reaches a pool pick, while the audio
-// vectors cover the whole library. null when either vector is missing, so an
-// un-analysed track says nothing instead of claiming 0.
-export function audioCosine(aId: string | null | undefined, bId: string | null | undefined): number | null {
-  if (!loaded || !aId || !bId) return null;
-  try {
-    const a = db.getAudioVector(aId);
-    const b = db.getAudioVector(bId);
-    if (!a || !b || !a.length || a.length !== b.length) return null;
-    let dot = 0;
-    let na = 0;
-    let nb = 0;
-    for (let i = 0; i < a.length; i++) {
-      dot += a[i] * b[i];
-      na += a[i] * a[i];
-      nb += b[i] * b[i];
-    }
-    if (!na || !nb) return null;
-    return dot / Math.sqrt(na * nb);
   } catch {
     return null;
   }
@@ -949,4 +986,12 @@ export function filter(opts: FilterOpts = {}): { total: number; rows: FilteredRo
 export function bpmHistogram(opts: FilterOpts = {}): Record<string, number> | null {
   if (!loaded) return null;
   return db.bpmHistogram(opts);
+}
+
+// How many tracks have had a vocal pass at all (a stored "[]", an analysed
+// instrumental, counts as done). Deliberately NOT folded into stats(): only
+// the vocal show filter needs it, so only its callers pay for the COUNT.
+export function vocalAnalyzedCount(): number {
+  if (!loaded) return 0;
+  try { return db.vocalAnalyzedCount(); } catch { return 0; }
 }

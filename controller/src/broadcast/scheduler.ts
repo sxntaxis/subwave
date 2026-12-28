@@ -255,11 +255,13 @@ async function refreshAutoPlaylistInner(canPublish: () => boolean, audit?: Picke
 
   // The fallback steers by the active show's genre/era/energy, mirroring
   // music/picker.ts (#629).
-  const active = settings.resolveActiveShow();
+  const showAt = new Date();
+  const active = settings.resolveActiveShow(showAt);
   const episodeSource = showPreparation.read({ context: ctx }).music;
   const show = active ? { ...active, preparationIdentity: preparationIdentity(ctx) } : null;
   const buildKey = autoPlaylistShowKey(show);
   audit?.setShowId(show?.id);
+  audit?.setShowAt(showAt);
   // Multi-value lists (#929): OR within an attribute, AND across attributes.
   const showGenres: string[] = show?.genres ?? [];
   const eras = (show?.eras ?? []) as { fromYear: number | null; toYear: number | null }[];

@@ -92,6 +92,7 @@ let weatherInFlight: { promise: Promise<any>; configKey: string } | null = null;
 // The newest fetch. An older one still in flight (the location was changed, or
 // the cache invalidated, under a background refresh) must not write its answer.
 let weatherAttempt = 0;
+let publicWeatherRefresh: { key: string; promise: Promise<unknown> } | null = null;
 
 // Weather is settings-layer state, so read the live settings cache directly.
 // The old config.weather mirror was refreshed by POST /settings and at boot,
@@ -143,6 +144,27 @@ export function invalidateWeatherCache() {
 // location and coordinates cannot drift across settings writers.
 function attributedLocation(weather = weatherConfig()) {
   return resolveOnAirLocation({ weather });
+}
+
+function unknownWeather(weather = weatherConfig()) {
+  return { condition: 'unknown', mood: null, temp: null,
+    tempUnit: weather.units === 'imperial' ? 'F' : 'C', location: attributedLocation(weather) };
+}
+
+/** Public metadata must never wait on an external forecast request. Serve the
+ * matching cached forecast (even stale), or unknown, and coalesce its refresh. */
+function weatherForPublicRead() {
+  const weather = weatherConfig();
+  const key = weatherConfigKey(weather);
+  const cached = weatherCache.configKey === key ? weatherCache.data : null;
+  if ((!cached || Date.now() - weatherCache.fetchedAt >= WEATHER_TTL_MS)
+    && publicWeatherRefresh?.key !== key) {
+    const promise = getWeather().catch(() => undefined).finally(() => {
+      if (publicWeatherRefresh?.promise === promise) publicWeatherRefresh = null;
+    });
+    publicWeatherRefresh = { key, promise };
+  }
+  return cached ?? unknownWeather(weather);
 }
 
 export async function getWeather() {
@@ -208,11 +230,6 @@ export function getWeatherOutlook(now = Date.now()): { nextHours: OutlookHour[];
   if (nextHours.length === 0) return unknown;
   const events = outlookEvents({ condition: current.condition, temp: current.temp ?? null, tempUnit: current.tempUnit }, nextHours);
   return { nextHours, notes: events.map(e => e.text), kinds: events.map(e => e.kind) };
-}
-
-function unknownWeather(weather: ReturnType<typeof weatherConfig>) {
-  const tempUnit = weather.units === 'imperial' ? 'F' : 'C';
-  return { condition: 'unknown', mood: null, temp: null, tempUnit, location: attributedLocation(weather) };
 }
 
 async function fetchWeather(weather: ReturnType<typeof weatherConfig>, configKey: string, stale: any) {
@@ -526,10 +543,10 @@ export function previewedShowHandover(now = new Date()) {
 // `ignoreTakeover` reads the moment as the weekly grid has it, for a caller
 // about to end a live takeover (a steer's opening list, routes/steer.ts), so
 // the show, its mood and everything derived from them are the grid's.
-export async function getFullContext(at?: Date, { ignoreTakeover = false }: { ignoreTakeover?: boolean } = {}) {
+export async function getFullContext(at?: Date, { ignoreTakeover = false, cachedWeatherOnly = false }: { ignoreTakeover?: boolean; cachedWeatherOnly?: boolean } = {}) {
   const now = at ?? new Date();
   const time = getTimeContext(now);
-  const weather = await getWeather();
+  const weather = cachedWeatherOnly ? weatherForPublicRead() : await getWeather();
   const festival = getFestivalContext(now);
   const date = getDateContext(now);
   const clock = getClockContext(now);

@@ -32,9 +32,10 @@ import {
   type ProjectionExit,
   type ProjectionMeta,
 } from './map-projection-policy.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { acousticMapSpace, publishAcousticMap } from './clap2-derived-evidence.js';
 
 const ALGO = 'umap-1';
-const SPACE = 'audio';
 // Fixed, so the same library gives the same sample and the same fit.
 const SEED = 2314;
 const LAST_EXIT_FILE = 'map-projection-last.json';
@@ -87,6 +88,9 @@ export async function runProjection(
   { sampleCap = defaultSampleCap() }: { sampleCap?: number } = {},
 ): Promise<ProjectionResult> {
   const t0 = Date.now();
+  const handle = db.requireDb();
+  const nonce = db.getDbNonce();
+  const generation = acousticGeneration(handle);
   // Sorted, so the seeded sample does not depend on SQLite's row order.
   const all = db.allAudioVectors().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (all.length < MIN_VECTORS) {
@@ -172,8 +176,9 @@ export async function runProjection(
   const ny = norm(1);
   const coords = all.map((v, i) => ({ id: v.id, x: nx(raw[i]![0]!), y: ny(raw[i]![1]!) }));
 
-  db.setMapCoordsBulk(coords);
-  db.setMapProjectionMeta(ALGO, SPACE, coords.length);
+  if (db.getDb() !== handle || db.getDbNonce() !== nonce || !publishAcousticMap(handle,generation,ALGO,coords)) {
+    throw new Error('Acoustic generation changed during map projection');
+  }
   const ms = Date.now() - t0;
   log(`[map] projection stored: ${coords.length} tracks in ${Math.round(ms / 1000)}s`);
   return { count: coords.length, ms };
@@ -199,7 +204,7 @@ let startedAt: string | null = null;
 let lastLog: string[] = [];
 
 function isStale(vectors: number, meta: ProjectionMeta | null): boolean {
-  return staleBy(vectors, meta, ALGO, SPACE);
+  return staleBy(vectors, meta, ALGO, acousticMapSpace(acousticGeneration(db.requireDb()).kind));
 }
 
 function lastExitPath(): string {

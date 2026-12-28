@@ -6,7 +6,7 @@ import { cacheSourcePool } from '../source-pool-cache.js';
 
 export default definePickerTool({
   name: 'tracksByMood',
-  build: ({ collect, emptyResult }) => {
+  build: ({ collectAsync, emptyResult }) => {
     const moodPool = cacheSourcePool((mood: string) => {
       const rows = library.songsByMood(mood);
       return rows;
@@ -27,7 +27,7 @@ export default definePickerTool({
         try {
           await library.load();
           const moodRows = moodPool(mood);
-          const out = collect(moodRows, 8, { preferredEnergy: energy ?? undefined });
+          const out = await collectAsync(moodRows, undefined, { trajectoryExpansion: true, preferredEnergy: energy ?? undefined });
           if (out.length) return out;
           if (moodRows.length === 0) {
             const covered = Object.keys(library.stats().byMood || {}).join(', ');

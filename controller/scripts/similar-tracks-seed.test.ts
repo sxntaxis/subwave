@@ -62,6 +62,14 @@ TRACKS.forEach((t, i) => {
 
 await blocklist.add({ type: 'track', id: 'blocked-1', name: 'Aurora Burn' });
 
+// library.load() warmed the empty database's background stats cache before
+// the fixture inserts. Await a real refresh so route coverage reflects the
+// fixture, rather than sleeping for a TTL or bypassing the production gate.
+const seededStats = await db.warmStats();
+assert.equal(seededStats.withAudioEmbedding, 3);
+assert.equal(seededStats.mirrorTotal, 4);
+assert.equal(seededStats.total, 3);
+
 // --- drive the real handler -----------------------------------------------
 
 interface Answer {

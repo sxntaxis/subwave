@@ -10,6 +10,7 @@ import { trackKey } from './recency.js';
 export type PlaylistPool = {
   ids: Set<string>; // SURVIVING ids only, so a rip collapsed by the identity
                     // dedupe is absent from the strict lock set (warned below).
+  rawIds?: ReadonlySet<string>; // distinct IDs before title/artist dedupe; not eligibility
   tracks: any[];     // deduped Subsonic song objects
   names: string[];   // resolved playlist names, for logging / debug
 };
@@ -57,8 +58,15 @@ async function memoFetch(key: string, fn: () => Promise<any[]>): Promise<any[]> 
 // null when the show pins none. A missing/deleted/empty id contributes nothing
 // rather than throwing, so a stale anchor degrades instead of stranding the stream.
 export async function resolveShowPlaylistPool(show: any): Promise<PlaylistPool | null> {
+  return (await resolveShowPlaylistPoolDetailed(show)).pool;
+}
+
+// Same resolution and identity-dedupe as the Picker, with explicit successful
+// source reads for editorial counts. Empty successful playlists are distinct
+// from failed reads. Existing callers still receive the old nullable pool.
+export async function resolveShowPlaylistPoolDetailed(show: any): Promise<{pool: PlaylistPool | null; resolved: number; requested: number}> {
   const ids = Array.isArray(show?.playlistIds) ? show.playlistIds.filter(Boolean) : [];
-  if (!ids.length) return null;
+  if (!ids.length) return {pool:null,resolved:0,requested:0};
 
   // ids -> names for the log line; a failure drops the names, never the tracks.
   let index: any[] = [];
@@ -82,7 +90,7 @@ export async function resolveShowPlaylistPool(show: any): Promise<PlaylistPool |
   }
 
   const tracks = mergePlaylistTracks(lists);
-  if (!tracks.length) return null;
+  if (!tracks.length) return {pool:null,resolved:lists.length,requested:ids.length};
   // The identity dedupe shrinks the strict lock set below what the operator sees
   // in Navidrome, so say so. An id repeated across two pinned playlists is a
   // union, not a collapse.
@@ -95,7 +103,7 @@ export async function resolveShowPlaylistPool(show: any): Promise<PlaylistPool |
     const where = names.length ? names.join(', ') : `${ids.length} playlist(s)`;
     console.warn(`[show-playlist] ${collapsed} duplicate rip(s) in ${where} collapsed by title/artist — one id per song reaches the pick paths, so the show has ${tracks.length} playable entries, not ${distinctIds.size}.`);
   }
-  return { ids: new Set<string>(tracks.map((t: any) => t.id)), tracks, names };
+  return { pool:{ ids: new Set<string>(tracks.map((t: any) => t.id)), rawIds: distinctIds, tracks, names }, resolved:lists.length,requested:ids.length };
 }
 
 // Everything a playlist holds, for the two readers that keep its tracks off air.
@@ -127,22 +135,27 @@ export async function resolvePlaylistMemberSets(ids: string[]): Promise<Map<stri
 // playlist (agent tools, pool picker, coast, journeys, episodes, playlist
 // order) also honours an excluded album KIND (Library → Era, e.g. 'dj-mix').
 export async function resolveExcludedPlaylistIds(show: any): Promise<Set<string> | null> {
+  return (await resolveExcludedPlaylistIdsDetailed(show)).ids;
+}
+export async function resolveExcludedPlaylistIdsDetailed(show: any): Promise<{ids:Set<string>|null; resolved:number; requested:number}> {
   const ids = Array.isArray(show?.excludedPlaylistIds) ? show.excludedPlaylistIds.filter(Boolean) : [];
   const kinds = Array.isArray(show?.excludedAlbumKinds) ? show.excludedAlbumKinds.filter(Boolean) : [];
-  if (!ids.length && !kinds.length) return null;
+  if (!ids.length && !kinds.length) return {ids:null,resolved:0,requested:0};
 
   const blocked = kinds.length ? excludedKindIds(kinds) : new Set<string>();
+  let resolved=0;
   for (const id of ids) {
     try {
       const songs = await wholePlaylist(id);
       for (const t of songs || []) {
         if (t?.id) blocked.add(t.id);
       }
+      resolved++;
     } catch (err) {
       console.warn(`[show-playlist] excluded playlist ${id} failed to resolve: ${(err as Error)?.message}`);
     }
   }
-  return blocked.size ? blocked : null;
+  return {ids:blocked.size ? blocked : null,resolved,requested:ids.length};
 }
 
 // A library-db failure costs the kind exclusion, never the pick.

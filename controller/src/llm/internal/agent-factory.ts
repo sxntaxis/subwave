@@ -3,6 +3,15 @@
 
 import { djAgent } from './strategy/agent.js';
 import { timePhase } from '../../observability/events.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { PickerAgentDiagnosticsObserver } from '../../observability/picker-audit.js';
+
+// An isolated runner override for offline tests. Normal calls always use the
+// production strategy; the scope cannot leak to concurrent asynchronous runs.
+const runnerScope = new AsyncLocalStorage<typeof djAgent>();
+export function withAgentRunnerForTest<T>(runner: typeof djAgent, fn: () => T): T {
+  return runnerScope.run(runner, fn);
+}
 
 // TArgs is the run-argument shape this agent accepts — the same object
 // buildSystem and buildTools are handed. Naming it makes the hand-off from the
@@ -33,6 +42,8 @@ export interface AgentDefinition<TArgs = Record<string, any>, TExtras = any> {
   // live setting (settings.llm.agentTimeoutMs) instead of being frozen at
   // module load.
   timeoutMs?: number | (() => number);
+  // Only the picker supplies a per-run deadline computed from observed air time.
+  resolveRunTimeout?: (args: TArgs) => number | undefined;
   temperature?: number;
   maxOutputTokens?: number;
   // Acceptance check on the native path's object, given this run's buildTools
@@ -114,13 +125,21 @@ export function defineAgent<TArgs = Record<string, any>, TExtras = any>(
           return timePhase(`${def.kind}.buildTools`, () => def.buildTools!(leg.args));
         }
         : undefined;
-      const result = await djAgent({
+      let diagnostics: PickerAgentDiagnosticsObserver | undefined;
+      // Only the autonomous DJ picker opts into private lifecycle diagnostics.
+      // Keep this transport out of the generic AgentDefinition type/API.
+      if (def.kind === 'djAgentPick') {
+        try {
+          diagnostics = (toolArgs as TArgs & { diagnostics?: PickerAgentDiagnosticsObserver }).diagnostics;
+        } catch { /* private diagnostics are best-effort */ }
+      }
+      const result = await (runnerScope.getStore() ?? djAgent)({
         system,
         messages,
         ...(buildTools ? { buildTools } : {}),
         schema: resolveSchema(def.schema),
         maxSteps: def.maxSteps,
-        timeoutMs: resolveTimeout(def.timeoutMs),
+        timeoutMs: def.resolveRunTimeout?.(toolArgs) ?? resolveTimeout(def.timeoutMs),
         temperature: def.temperature,
         maxOutputTokens: def.maxOutputTokens,
         kind: def.kind,
@@ -129,6 +148,7 @@ export function defineAgent<TArgs = Record<string, any>, TExtras = any>(
         ...(timeLeftMs ? { timeLeftMs } : {}),
         providerDiscoveryBudget: def.providerDiscoveryBudget === true,
         ...(def.settledWithoutTools ? { settledWithoutTools: def.settledWithoutTools } : {}),
+        ...(diagnostics ? { diagnostics } : {}),
         ...(def.validateObject
           ? { validate: (object: any, extras: unknown) => def.validateObject!(object, extras as TExtras) }
           : {}),

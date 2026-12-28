@@ -185,7 +185,7 @@ export async function maybeRenderBlend(
   };
   const s = settings.get();
   if (!regularStemBlendsEnabled()) return null;
-  if (!settings.getEffectivePersona()?.djMode) return miss('DJ mode is disabled');
+  if (!settings.effectsActive()) return miss('DJ mode is disabled');
   if (!outTrack?.id || !inTrack?.id) return miss('track identity is missing');
   if (opts.outCapped) return miss('the outgoing track is capped or cut at a show boundary');
   // Dead-air trim veto (music/silence-trim.ts). The incoming head is

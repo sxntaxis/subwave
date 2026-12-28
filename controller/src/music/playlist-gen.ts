@@ -10,7 +10,6 @@ import type { PlaylistGenerationResult } from '../schemas/playlist.js';
 import * as subsonic from './subsonic.js';
 import * as library from './library.js';
 import * as embeddings from './embeddings.js';
-import * as analyzer from './analyzer.js';
 import * as likes from '../broadcast/likes.js';
 import * as settings from '../settings.js';
 import { djObject } from '../llm/sdk.js';
@@ -150,10 +149,10 @@ export async function buildCandidatePool(
     } else {
       reasons.push('theme (lyric) search unavailable — no text-embedding index/provider');
     }
-    if (hasAudioIndex && analyzer.textEmbeddingAvailable() !== false) {
+    if (hasAudioIndex && library.soundSearchAvailable()) {
       try {
-        const vecs = await analyzer.embedTexts([prompt], { timeoutMs: 20_000 });
-        if (vecs && vecs[0]) pools.push(normMany(await library.tracksByAudioVectorAsync(vecs[0], 60), 'sound', 0.72));
+        const hits = await library.tracksBySoundAsync(prompt, 60);
+        if (hits) pools.push(normMany(hits, 'sound', 0.72));
         else reasons.push('sound (timbre) search unavailable right now');
       } catch (err: any) {
         reasons.push(`sound search failed: ${err?.message || err}`);

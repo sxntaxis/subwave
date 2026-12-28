@@ -29,14 +29,14 @@ export async function waypointCandidatesOutside(
 ): Promise<Map<string, unknown>> {
   const ctx = buildPickerContext(pickerScope(scope));
   const waypoint = ctx.scope.audioWaypoint;
-  if (!waypoint?.length || !ctx.hasAudioEmbeddings) return ctx.seen;
+  if (!waypoint?.values.length || !ctx.hasAudioEmbeddings) return ctx.seen;
   await library.load();
   const k = ctx.candidateLimit(JOURNEY_READ);
   let kept: WaypointRow[] = [];
   for (const read of [k, k * WIDEN]) {
     let rows: WaypointRow[];
     try {
-      rows = library.tracksByAudioVector(waypoint, read, { excludeIds: ctx.knnExclude });
+      rows = await library.tracksByJourneyWaypointAsync(waypoint, read, { excludeIds: ctx.knnExclude });
     } catch (err) {
       // The first read failing is the caller's to handle; a failed widening
       // keeps what the first read found.

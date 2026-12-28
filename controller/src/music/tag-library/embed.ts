@@ -7,6 +7,7 @@ import * as settings from '../../settings.js';
 import { resolveEraYear } from '../show-filter.js';
 import { reportProgress } from '../tagger-progress.js';
 import { logEvent } from './log.js';
+import { captureTextAcousticSnapshot, publishTextAcousticSnapshot } from '../clap2-text-evidence.js';
 
 // The embedding preflight both CLIs run before they embed (#2313): a provider is
 // configured, and a real probe answers. The probe's measured dimension beats the
@@ -120,7 +121,12 @@ async function embedIds(
   const embedBatchSize = Math.max(8, Math.min(64, batchSize * 2));
   for (let i = 0; i < unique.length; i += embedBatchSize) {
     const batch = unique.slice(i, i + embedBatchSize);
-    const songs = batch.map(id => db.getTrack(id)).filter((t): t is db.TrackRecord => !!t);
+    const handle=db.requireDb(), nonce=db.getDbNonce();
+    const {songs,snapshot}=handle.transaction(()=>{
+      const songs=batch.map(id=>db.getTrack(id)).filter((t):t is db.TrackRecord=>!!t);
+      return {songs,snapshot:captureTextAcousticSnapshot(handle,songs.map(t=>t.id))};
+    })();
+    if(!songs.length)continue;
     const eraYears = songs.map(t =>
       resolveEraYear(t.year, t.originalYear, t.yearUntrusted),
     );
@@ -144,10 +150,14 @@ async function embedIds(
       console.error(`[tag] embedding batch failed at offset ${i}: ${err.message}`);
       throw err;
     }
-    for (let j = 0; j < songs.length; j++) {
-      db.upsertTrackVector(songs[j].id, vecs[j], eraYears[j], embeddings.soundWords(acoustics[j]));
-      written.push(songs[j].id);
-    }
+    if (db.getDb() !== handle || db.getDbNonce() !== nonce) throw new Error('Text embedding database changed');
+    const publishedIds = new Set<string>();
+    const published = publishTextAcousticSnapshot(handle, snapshot, songs.map(t => t.id), (id, j) => {
+      db.upsertTrackVector(id, vecs[j], eraYears[j], embeddings.soundWords(acoustics[j]));
+      publishedIds.add(id);
+    });
+    written.push(...publishedIds);
+    if (published !== songs.length) logEvent('warning', `Deferred ${songs.length - published} stale acoustic text documents`);
     if ((i + batch.length) % 500 === 0 || i + batch.length === unique.length) {
       console.log(`[tag] embedded ${i + batch.length}/${unique.length}`);
       reportProgress({ phase: 'embed', label: 'Embedding tracks', done: i + batch.length, total: unique.length });

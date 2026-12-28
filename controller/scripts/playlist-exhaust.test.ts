@@ -405,7 +405,7 @@ test('every other show keeps the station-wide window', () => {
 test('both pick paths resolve the floor before they size the window', () => {
   // The floor thins the rotation the window is counted against, so a call site
   // that passed the guard a pre-floor pool would size it too wide.
-  for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent.ts']) {
+  for (const file of ['../src/music/picker.ts', '../src/broadcast/dj-agent/catalogue-scope.ts']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     const guardAt = source.indexOf('showNoRepeatGuard(');
     const floorAt = source.indexOf('effectiveMinTrackSec(');

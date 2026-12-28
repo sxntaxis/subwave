@@ -21,6 +21,7 @@ import { resolveCompatibleMode } from './compat-detect.js';
 import { llmBodyParamsBody, llmToolCallOverrides } from '../../../settings/compat-params.js';
 import { createPlanModel } from './chatgpt-plan-model.js';
 import { planSession } from './chatgpt-plan.js';
+import { createClaudeAgentModel } from './claude-agent-model.js';
 
 // Built clients, keyed by a signature covering every field captured at
 // construction, so a settings edit is picked up with no explicit invalidation.
@@ -461,6 +462,12 @@ export function languageModel(cfg: any = llmCfg(), opts: { forceNoThink?: boolea
     case 'anthropic': {
       const provider = createAnthropic({ fetch: debugFetch, ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}) });
       model = provider(id);
+      break;
+    }
+    case 'claude-agent': {
+      // Claude Code as a library. One model step per call; the AI SDK keeps
+      // the tool loop. Reasoning is read at construction (the sig carries it).
+      model = createClaudeAgentModel(id, { apiKey: cfg.apiKey || undefined, reasoning: cfg.reasoning === true });
       break;
     }
     case 'openai': {

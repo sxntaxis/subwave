@@ -219,3 +219,13 @@ export type FadeRefusalReason = (typeof FADE_REFUSAL_REASONS)[number];
  */
 export const STOP_SPEECH_REFUSAL_REASONS = ['no-speech', 'programme-paused', 'mixer-too-old'] as const;
 export type StopSpeechRefusalReason = (typeof STOP_SPEECH_REFUSAL_REASONS)[number];
+
+// MI v2.3 operator authority. Never accept listener text on this endpoint.
+export const musicSteerSchema = z.object({
+  kind: z.enum(['pivot', 'hold', 'lift', 'release']),
+  intent: z.string().trim().min(1).max(180),
+  scope: z.enum(['current-show', 'fixed-duration', 'station']).default('current-show'),
+  durationMinutes: z.number().int().min(1).max(180).optional(),
+  followingTracks: z.number().int().min(1).max(24).optional(),
+}).strict();
+export type MusicSteerBody = z.infer<typeof musicSteerSchema>;

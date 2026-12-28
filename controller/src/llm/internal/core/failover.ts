@@ -460,6 +460,7 @@ export async function withFailover<T>(
   pin?: 'primary' | 'fallback',
   signal?: AbortSignal,
   timeLeftMs?: () => number,
+  observer?: { failoverNotAttempted?(): void; failoverAttempted?(): void },
 ): Promise<T> {
   // Every real attempt reports to its leg's hold (hold.ts): a success clears
   // it, a refusal or repeated failure pauses further calls to that leg.
@@ -496,6 +497,7 @@ export async function withFailover<T>(
   };
   throwIfCancelled(signal);
   if (pin) {
+    try { observer?.failoverNotAttempted?.(); } catch { /* diagnostics are best-effort */ }
     const leg = pin === 'fallback' ? fallbackLeg(kind) : primaryLeg(kind);
     if (!leg) throw new Error(`withFailover: pinned leg "${pin}" is not configured`);
     checkHold(legHoldKey(leg));
@@ -580,6 +582,7 @@ export async function withFailover<T>(
     const tooLate = !backupWorthSending(timeLeft);
     if (tooLate) console.log(`[${kind}] primary LLM (${primary.label}) failed (${err?.name || 'error'}) — ${Math.round(timeLeft! / 1000)} s left for this call, too little to send it to ${backup!.label}`);
     if (!backup || isHeld(legHoldKey(backup)) || tooLate) {
+      try { observer?.failoverNotAttempted?.(); } catch { /* diagnostics are best-effort */ }
       logFailurePreview(kind, err, primary.label);
       recordFailure({ kind, started: primaryStarted, via: primaryVia, model: primary.label, error: err?.message, extra: failExtra(err) });
       throwIfCancelled(signal);
@@ -615,6 +618,7 @@ export async function withFailover<T>(
     const routing = noteRoutedToBackup(primary, backup, `primary ${reason}`);
     const backupStarted = Date.now();
     try {
+      try { observer?.failoverAttempted?.(); } catch { /* diagnostics are best-effort */ }
       const r = await runAttempt(backup, 'fallback', { afterPrimary: true });
       noteBackupResult(routing, true);
       recordSuccess({ kind, started: backupStarted, via: r.via, model: backup.label, sampling: r.sampling, usage: r.usage, contextPeakInput: r.contextPeakInput, perf: r.perf, warnings: r.warnings, extra: r.extra });

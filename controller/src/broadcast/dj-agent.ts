@@ -1,15 +1,17 @@
 // Run pick and request agents over the session. Disabled or failed agents fall back to the
 // stateless picker and link generator; both paths update the session.
 
+import type { JourneyWaypoint } from '../music/journey-binding.js';
 import { z } from 'zod';
+import { performance } from 'node:perf_hooks';
 import * as settings from '../settings.js';
 import { episodeUnderSteer, withSteer } from '../music/steer.js';
 import { steerClause } from '../schemas/steer.js';
 import * as session from './session.js';
-import * as picker from '../music/picker.js';
 import { resolveShowPlaylistPool, resolveExcludedPlaylistIds } from '../music/show-playlist.js';
-import * as library from '../music/library.js';
 import * as subsonic from '../music/subsonic.js';
+import * as picker from '../music/picker.js';
+import * as library from '../music/library.js';
 import * as dj from '../llm/dj.js';
 import { clockDaylight, energyForDaypart, getClockContext, getDateContext, getTimeContext } from '../context.js';
 import { linkClockAt, linkClockStampFor } from './queue/pure.js';
@@ -20,7 +22,7 @@ import type { AlexaVerifiedCandidate } from '../alexa/listener-features.js';
 import { dedicationSpeech } from '../alexa/dedications.js';
 import type { PickWhy } from '../music/pick-why.js';
 import { withTrace, logEvent, timePhase } from '../observability/events.js';
-import { beginPickerAudit, pickerAuditEnabled, type PickerAuditRecorder } from '../observability/picker-audit.js';
+import { beginPickerAudit, finishAgentPickerAudit, pickerAuditEnabled, type PickerAuditRecorder } from '../observability/picker-audit.js';
 import { artistRootKey, recencyWindowsForLibrary, type CandidateLike } from '../music/recency.js';
 import { hardRecentFor, pickFilters, showNoRepeatGuard, strictShowCatalogueSliced } from '../music/show-recency.js';
 import { excludesExplicit } from '../music/explicit-policy.js';
@@ -321,7 +323,7 @@ async function steerAwayCandidates<T>(
 ): Promise<Map<string, T>> {
   const found = new Map<string, T>();
   const seedId = seed?.id ?? null;
-  const journey = !!scope.audioWaypoint?.length;
+  const journey = !!scope.audioWaypoint?.values.length;
   if (!seedId && !journey) return found;
   const { tools, seen: fresh } = buildPickerTools(scope);
   // Read as the Shortlist reads its sources: only `execute` is called here.
@@ -364,7 +366,7 @@ async function steerAwayCandidates<T>(
 // Build the exact discovery scope used by a live next-track pick. Diagnostics
 // call this too, so a tool run sees the same recency, show and playlist policy
 // as the DJ rather than a convenient-but-different approximation.
-export async function livePickerScope(queue: any, { audioWaypoint = null, showAt = null, context = null, auditSeen }: { audioWaypoint?: number[] | null; showAt?: Date | null; context?: any; auditSeen?: Map<string, any> } = {}) {
+export async function livePickerScope(queue: any, { audioWaypoint = null, showAt = null, context = null, auditSeen }: { audioWaypoint?: JourneyWaypoint | null; showAt?: Date | null; context?: any; auditSeen?: Map<string, any> } = {}) {
   const preparedContext = context ? await prepareEpisodeContext(context) : null;
   // A steered playlist sets the prepared episode aside, with its brief.
   const { episodeSource, context: pickContext } = preparedContext
@@ -586,7 +588,7 @@ export function shortlistSignals(
 
 // A bench compares the same selection inputs without advancing a live run.
 export function selectionContextForPick(queue: any, ctx: any, { scope, wantLink = false, audioWaypoint = null, pickAnchor = null, predecessor, rankTarget = null, explore = false, useShortlist = true, showGenres = scope.genreLock }: {
-  scope: PickerScope; wantLink?: boolean; audioWaypoint?: number[] | null; pickAnchor?: any;
+  scope: PickerScope; wantLink?: boolean; audioWaypoint?: JourneyWaypoint | null; pickAnchor?: any;
   predecessor?: ReturnType<typeof predecessorContext>;
   rankTarget?: { bpm: number | null; key: string | null } | null; explore?: boolean; useShortlist?: boolean;
   // The show's genres, soft or strict — the same list buildShortlist plans from.
@@ -610,7 +612,7 @@ export function selectionContextForPick(queue: any, ctx: any, { scope, wantLink 
       energy: predecessor?.energy ?? undefined,
       pace: pickAnchor.paceMean ?? anchorRecord?.paceMean ?? undefined,
     } : null,
-    journeyActive: !!audioWaypoint?.length,
+    journeyActive: !!audioWaypoint?.values.length,
     link: wantLink ? 'A separate safe link may air for this pick.' : 'No link airs for this pick.',
     ...(ctx?.episodeEditorial ? { episodeEditorial: ctx.episodeEditorial } : {}),
     ...(recentTransitions ? { recentTransitions } : {}),
@@ -645,7 +647,7 @@ async function withJourneyCompanions(
 }
 
 export function shouldExplore({ inRun, audioWaypoint, strictPlaylist }: {
-  inRun: boolean; audioWaypoint?: number[] | null; strictPlaylist?: boolean;
+  inRun: boolean; audioWaypoint?: JourneyWaypoint | null; strictPlaylist?: boolean;
 }, random = Math.random): boolean {
   return !inRun && !audioWaypoint && !strictPlaylist && random() < EXPLORE_SEED_PROBABILITY;
 }
@@ -657,7 +659,7 @@ export function shouldExplore({ inRun, audioWaypoint, strictPlaylist }: {
 // `health` is written by reference: `modelFailed` means the slot was filled
 // WITHOUT the model (a Shortlist whose call failed takes its own top track), so
 // the caller counts a breaker failure even though a track was queued.
-interface SelectionRouteArgs { wantLink: boolean; audioWaypoint?: number[] | null; pickAnchor?: any; predecessor?: ReturnType<typeof predecessorContext>; showAt?: Date | null; rankTarget?: { bpm: number | null; key: string | null } | null; editorialLeanings: EditorialLeaningsContext; explore?: boolean; health?: { modelFailed: boolean }; slot?: PickSlot }
+interface SelectionRouteArgs { wantLink: boolean; audioWaypoint?: JourneyWaypoint | null; pickAnchor?: any; predecessor?: ReturnType<typeof predecessorContext>; showAt?: Date | null; rankTarget?: { bpm: number | null; key: string | null } | null; editorialLeanings: EditorialLeaningsContext; explore?: boolean; health?: { modelFailed: boolean }; slot?: PickSlot }
 
 // Every way out of the route closes its private audit record; finish() keeps the
 // first outcome, so a throw after a recorded rejection changes nothing.
@@ -930,7 +932,7 @@ async function runSelectionRoute(queue, ctx, { wantLink, audioWaypoint = null, p
   // review weighs more than one lane. This route's review gets the same
   // companions, controller-run and only when a review could use them; the
   // run's own `seen` stays as discovery left it for the guards and re-picks.
-  const reviewSeen = !useShortlist && audioWaypoint?.length && editorialLeanings.promptValue && !health.modelFailed
+  const reviewSeen = !useShortlist && audioWaypoint?.values.length && editorialLeanings.promptValue && !health.modelFailed
     ? await withJourneyCompanions(extras.seen, planningInputs(), (line) => queue.log('picker', line))
     : extras.seen;
   // A model that just failed the pick is not asked to review one: the review
@@ -1207,7 +1209,7 @@ async function runSelectionRoute(queue, ctx, { wantLink, audioWaypoint = null, p
       // the pick anchor, the predecessor the re-pick is told about, or during
       // a sonic journey from its waypoint.
       steer: (outsideRun) => steerAwayCandidates(scope, pickAnchor, extras.seen, outsideRun),
-      journey: !!scope.audioWaypoint?.length,
+      journey: !!scope.audioWaypoint?.values.length,
       log: line => queue.log('picker', line),
       logEvent,
     });
@@ -1327,6 +1329,9 @@ async function runSelectionRoute(queue, ctx, { wantLink, audioWaypoint = null, p
   const dissolve = wants('dissolve');
   const chop = wants('chop');
   const loop = wants('loop');
+  // Guards may repick from the model's seen set. Attribute only if the final
+  // candidate being committed was actually returned by v2 joint discovery.
+  audit.captureV2Selection(song.id);
   // Attach the link to the pick so it airs as the pick starts (back-announcing
   // the captured pick anchor), instead of immediately over the current track (#189).
   // Stamp `pickAnchor` as the link's intended back-announce target so the queue
@@ -1468,10 +1473,11 @@ async function runSelectionRoute(queue, ctx, { wantLink, audioWaypoint = null, p
     selectionPath: useShortlist ? 'shortlist' : 'agent',
     fallback: health.modelFailed,
   });
-  audit.finish({
-    outcome: decisionPath === 'agent_repaired' ? 'repaired' : decisionPath === 'agent_repick' ? 'repicked' : 'success',
+  finishAgentPickerAudit(audit, {
+    candidateIds: extras.seen.keys(),
     chosenId: song.id ?? null,
-    toolCalls: toolCalls.length,
+    outcome: decisionPath === 'agent_repaired' ? 'repaired' : decisionPath === 'agent_repick' ? 'repicked' : 'success',
+    toolCalls,
   });
   return true;
 }
@@ -1515,7 +1521,7 @@ interface PoolPickOptions { avoidArtist?: string | null; avoidAnchorArtist?: str
 // the private audit both need the queue's answer, which comes after the link.
 // null = the pool produced no pick (already logged and recorded).
 async function choosePoolPick(
-  queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null, audioWaypoint: number[] | null,
+  queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null, audioWaypoint: JourneyWaypoint | null,
   opts: PoolPickOptions, { pickAnchor, showAt }: { pickAnchor?: any; showAt: Date | null }, slot: PickSlot,
 ) {
   const audit = beginPickerAudit('pool', ctx?.activeShow?.id, showAt);
@@ -1578,7 +1584,7 @@ async function choosePoolPick(
 // means the pool truly held no other artist — the relaxation event says which
 // (#1187). Under `requireFreshArtist` (#2688) it means no artist outside the
 // spacing window.
-async function pickViaPool(queue, ctx, { wantLink, pickAnchor, showAt = null }: { wantLink: boolean; pickAnchor?: any; showAt?: Date | null }, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: PoolPickOptions = {}, slot: PickSlot = NO_SLOT): Promise<'queued' | 'empty' | 'collision' | 'stale'> {
+async function pickViaPool(queue, ctx, { wantLink, pickAnchor, showAt = null }: { wantLink: boolean; pickAnchor?: any; showAt?: Date | null }, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: JourneyWaypoint | null = null, opts: PoolPickOptions = {}, slot: PickSlot = NO_SLOT): Promise<'queued' | 'empty' | 'collision' | 'stale'> {
   // A DJ-mode mini-run (feature 4) anchors the pool re-rank to the run's
   // tempo/key target instead of the pick-cycle anchor. null → today's behaviour.
   // A sonic journey (Phase 2) additionally anchors the audio-KNN source to the
@@ -1898,7 +1904,7 @@ export async function runTrackEvent(queue, ctx, { wantLink, showAt = null, pickA
     // Gated on the waypoint itself, not inRun: on a run's final pick the run
     // state is already cleared (advanceRun) but the last waypoint — the
     // destination itself — is still the one to land on.
-    const journeyClause = !(audioWaypoint && audioWaypoint.length)
+    const journeyClause = !(audioWaypoint && audioWaypoint.values.length)
       ? ''
       : pickShow
         ? ' A sonic journey is active, heading somewhere inside this show: call tracksTowardJourney and lean toward one of its tracks that fits the show\'s brief — each carries the sound a step along the arc. The brief outranks the arc: never take a track the brief rules out to follow it, and "same energy" or "same era" is no reason to leave it. If nothing fits, pick via the library mood/genre/audio tools inside the brief. Never mention the journey on air.'

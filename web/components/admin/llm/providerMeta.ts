@@ -16,6 +16,7 @@ export interface ProviderMeta {
   blurb: string;
   // local: runs on a box you own, no key. self-hosted: your own
   // OpenAI-compatible server, key optional. cloud: hosted vendor, needs a key.
+  // agent: Claude Code on the controller, signed in through its own env.
   kind: ProviderKind;
   // Controller env var the key is read from — cloud providers only.
   envVar?: string;
@@ -114,6 +115,10 @@ export function providerStatus(
       return { label: 'local', tone: 'ok' };
     case 'self-hosted':
       return { label: 'self-host', tone: 'ok' };
+    case 'agent':
+      // Credentials live in the controller's env (ANTHROPIC_API_KEY or
+      // CLAUDE_CODE_OAUTH_TOKEN), which this page cannot see.
+      return { label: 'agent', tone: 'ok' };
     case 'cloud':
       if (!keyAware) return { label: 'needs key', tone: 'ok' };
       return meta.envVar && (env || {})[meta.envVar]

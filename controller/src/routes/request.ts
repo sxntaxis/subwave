@@ -48,6 +48,8 @@ function requestsPausedMessage(): string {
     ? 'The station is off air — requests reopen when it comes back.'
     : "The DJ's on autopilot — requests reopen when someone's tuned in.";
 }
+import { rememberListenerExpression } from '../broadcast/dj-agent/listener-expression.js';
+import { directorV3Enabled } from '../broadcast/dj-agent/music-direction.js';
 
 export const router = express.Router();
 
@@ -465,6 +467,7 @@ function withWaitNotice(ack: string | null | undefined, trackId: string | null |
   if (!trackId) return ack;
   const idx = queue.upcoming.map(i => i.track?.id).lastIndexOf(trackId);
   if (idx < 0) return ack;
+  if (queue.upcoming[idx]?.priorityLane === 'listener' && !queue.upcoming.some(i => i.block?.locked)) return ack;
   // The LAST block ahead of it is the one still playing when this request comes
   // round, so it is the one worth naming.
   const blockLabel = [...queue.upcoming.slice(0, idx)].reverse().find(i => i.block)?.block?.label ?? null;
@@ -559,6 +562,7 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
     entry.ack = ack || null;
     entry.track = track || null;
     entry.queuePosition = typeof queuePosition === 'number' ? queuePosition : null;
+    queue.finishListenerRequest(entry.id);
     recordOutcome(entry);
   };
   const failed = (message) => {
@@ -566,6 +570,7 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
     entry.outcome ||= 'no-match';
     entry.status = 'failed';
     entry.message = message;
+    queue.finishListenerRequest(entry.id);
     recordOutcome(entry);
   };
 
@@ -663,6 +668,7 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
     entry.committed = true;
     const pos = await queue.push({
       track: pick, requestId: entry.id, requestedBy: requester, dedication: entry.dedication || null, intent: 'more_like_this', introScript,
+      priorityLane: 'listener', humanRequestId: entry.id,
       introKind: 'dj-speak',
       // Voice it as whoever wrote it: render and air happen later and would
       // otherwise re-resolve the speaker off the wall clock.
@@ -1298,6 +1304,7 @@ async function resolveRequestCore(entry: ListenerRequestEntry, signal?: AbortSig
     requestedBy: requester,
     dedication: entry.dedication || null,
     intent: matched.intent,
+    priorityLane: 'listener', humanRequestId: entry.id,
     introScript,
     introKind: 'dj-speak',
     introPersona: generatedIntro.introPersona,
@@ -1868,7 +1875,16 @@ router.post('/request', validatePublicBody(listenerRequestSchema), async (req, r
     ack: null, track: null, queuePosition: null, message: null,
     createdAt: Date.now(),
   };
+  // This reservation happens before the async request resolver and before
+  // acknowledging HTTP 202. It fences already-running speculative AI picks.
+  try { queue.reserveListenerRequest(id); }
+  catch (err) {
+    queue.log('error', `human priority reservation failed: ${(err as Error).message}`);
+    return res.status(503).json({ success: false, message: 'Request line temporarily unavailable.' });
+  }
   requests.set(id, entry);
+  // Transient only: the model may interpret the words after this exact request airs.
+  if (directorV3Enabled()) rememberListenerExpression(id, text, entry.createdAt);
   lastByIp.set(ip, entry);
   queue.log('request', `${requester}: "${text}" (id ${id.slice(0, 8)})${stripped.injection ? ` [${stripped.injection} stripped]` : ''}`);
   webhooks.notify('request.received', { requestedBy: requester, text });
@@ -1881,6 +1897,7 @@ router.post('/request', validatePublicBody(listenerRequestSchema), async (req, r
     entry.outcome = 'error';
     entry.status = 'failed';
     entry.message = 'Something went wrong in the booth — try again.';
+    queue.finishListenerRequest(entry.id);
     recordOutcome(entry);
   });
 });

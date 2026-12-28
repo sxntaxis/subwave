@@ -253,7 +253,7 @@ router.get('/now-playing', async (req, res) => {
     // Read track identity AFTER any asynchronous context work. A weather fetch
     // may straddle a skip; capturing the song before that wait serves the old
     // track even though the controller already knows the new one.
-    const ctx = await getFullContext();
+    const ctx = await getFullContext(undefined, { cachedWeatherOnly: true });
     const nowPlaying = await queue.getNowPlaying();
     // Enrich with library tag/analysis data; getNowPlaying() stays a pure reader
     // of now-playing.json. An untagged track yields null and fields are omitted.
@@ -342,6 +342,9 @@ router.get('/now-playing', async (req, res) => {
       };
     }
     res.json({
+      // Authoritative epoch for client clock synchronization. Emitted at the
+      // response boundary, from the same clock as playbackTiming.startedAt.
+      serverTimeMs: Date.now(),
       nowPlaying,
       context: publicContext,
       dj: {
@@ -485,6 +488,10 @@ router.get('/dj', async (req, res) => {
 // Listener-facing week view: shows, the 7x24 grid and a persona index (plus
 // `soul` when privacy.publishPersonaSouls is on). No TTS config, no behaviour
 // dials, no admin-only fields.
+export function publicShowTopic(show: { topic: string; publicDescription?: string }): string {
+  return show.publicDescription?.trim() ? show.publicDescription : show.topic;
+}
+
 router.get('/schedule', async (req, res) => {
   try {
     await settings.load();
@@ -495,7 +502,9 @@ router.get('/schedule', async (req, res) => {
     const shows = (s.shows || []).map((show: any) => ({
       id: show.id,
       name: show.name,
-      topic: show.topic,
+      // Keep the public wire key stable. Internal prompt/selector consumers
+      // continue to see the unmodified `show.topic` from settings.resolveShow.
+      topic: publicShowTopic(show),
       // The listener blurb (#2358). '' = unset: clients show `topic` instead.
       description: show.description || '',
       // `mood` is the lead entry for older clients, derived and never stored (#929).

@@ -810,6 +810,16 @@ export type FadeRefusalReason = (typeof FADE_REFUSAL_REASONS)[number];
 export const STOP_SPEECH_REFUSAL_REASONS = ['no-speech', 'programme-paused', 'mixer-too-old'] as const;
 export type StopSpeechRefusalReason = (typeof STOP_SPEECH_REFUSAL_REASONS)[number];
 
+// MI v2.3 operator authority. Never accept listener text on this endpoint.
+export const musicSteerSchema = z.object({
+  kind: z.enum(['pivot', 'hold', 'lift', 'release']),
+  intent: z.string().trim().min(1).max(180),
+  scope: z.enum(['current-show', 'fixed-duration', 'station']).default('current-show'),
+  durationMinutes: z.number().int().min(1).max(180).optional(),
+  followingTracks: z.number().int().min(1).max(24).optional(),
+}).strict();
+export type MusicSteerBody = z.infer<typeof musicSteerSchema>;
+
 // ─── from controller/src/schemas/file-format.ts ──────────────────────────
 
 // The playing file's own format on the Dash (GET /now-playing/file).
@@ -3597,6 +3607,13 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderEntry[] = [
     id: 'anthropic', label: 'Anthropic', longLabel: 'Anthropic (Claude)', blurb: 'Claude · cloud',
     group: 'vendor', kind: 'cloud', envVar: 'ANTHROPIC_API_KEY', keyPlaceholder: 'sk-ant-...',
     exampleModel: 'claude-sonnet-4-5', cliLabel: 'Anthropic — Claude',
+  },
+  {
+    // Claude through the Claude Agent SDK (Claude Code as a library): chat
+    // only, no embeddings, and its own sign-in rather than an API key.
+    id: 'claude-agent', label: 'Claude Agent SDK', longLabel: 'Claude (Agent SDK, Claude Code login)', blurb: 'Claude · subscription',
+    group: 'vendor', kind: 'local', exampleModel: 'sonnet',
+    cliLabel: 'Claude Agent SDK — Claude Code login', cliHint: 'no API key — uses the Claude Code sign-in',
   },
   {
     id: 'openai', label: 'OpenAI', longLabel: 'OpenAI (GPT)', blurb: 'GPT · cloud',
@@ -6786,6 +6803,14 @@ function showObjectSchema(ctx: ShowSchemaContext) {
           .max(SHOW_TOPIC_MAX, `topic must be 0-${SHOW_TOPIC_MAX} chars`)
           .default(''),
       ),
+      // Listener-facing copy is separate from `topic`: prompts and selection
+      // continue to consume topic, while GET /schedule projects this field
+      // through the existing public `topic` key. A missing field preserves the
+      // pre-existing public/internal behavior on upgrades.
+      publicDescription: z.preprocess(
+        nullToUndefined,
+        z.string().trim().max(SHOW_TOPIC_MAX, `publicDescription must be 0-${SHOW_TOPIC_MAX} chars`).optional(),
+      ),
       personaId: z
         .string({ error: 'Pick a host persona' })
         .refine((v) => ctx.personaIds == null || ctx.personaIds.includes(v), 'must reference an existing persona'),
@@ -7093,7 +7118,7 @@ export function repairShowForLoad(
   personaIds: string[] | null,
 ): Record<string, unknown> {
   const host = typeof raw.personaId === 'string' ? raw.personaId : '';
-  return {
+  const repaired: Record<string, unknown> = {
     ...raw,
     id: typeof raw.id === 'string' && SHOW_ID_RE.test(raw.id) ? raw.id : undefined,
     name: typeof raw.name === 'string' ? raw.name.trim().slice(0, SHOW_NAME_MAX) : undefined,
@@ -7103,6 +7128,9 @@ export function repairShowForLoad(
     description: typeof raw.description === 'string'
       ? raw.description.trim().slice(0, SHOW_DESCRIPTION_MAX)
       : undefined,
+    ...(typeof raw.publicDescription === 'string'
+      ? { publicDescription: raw.publicDescription.slice(0, SHOW_TOPIC_MAX).trim() }
+      : {}),
     segmentSkill: typeof raw.segmentSkill === 'string' && raw.segmentSkill.trim() !== (typeof raw.preparationSkill === 'string' ? raw.preparationSkill.trim() : '')
       ? raw.segmentSkill.trim().slice(0, SHOW_SEGMENT_SKILL_MAX)
       : undefined,
@@ -7155,6 +7183,8 @@ export function repairShowForLoad(
     allowedJingles: repairShowStringList(raw.allowedJingles, IMAGING_ALLOWLIST_REPAIR),
     allowedBeds: repairShowStringList(raw.allowedBeds, IMAGING_ALLOWLIST_REPAIR),
   };
+  if (typeof raw.publicDescription !== 'string') delete repaired.publicDescription;
+  return repaired;
 }
 
 // ─── from controller/src/schemas/skill.ts ────────────────────────────────

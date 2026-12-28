@@ -42,6 +42,14 @@ export function effectiveFrequency(persona: unknown = getEffectivePersona()) {
   return FREQUENCIES[Math.min(i + 1, FREQUENCIES.length - 1)];
 }
 
+// Musical mixcraft is independent of speech and DJ persona behavior. The opt-in
+// guard preserves the exact v2.5.1 policy unless enabled; a music-only station
+// may request effects without increasing voice, ident or SFX frequency.
+// Keep the legacy djMode branch for existing installations.
+export function musicMixingEnabled(): boolean {
+  return process.env.SUBWAVE_MUSIC_MIXING_V1 === '1';
+}
+
 // Gate for the six DJ transition effects (TRANSITION_EFFECTS): on whenever the
 // on-air persona is in DJ mode. The per-effect operator switches
 // (settings/transition-effects.ts, #1565) narrow it and compose with it at the
@@ -51,7 +59,8 @@ export function effectiveFrequency(persona: unknown = getEffectivePersona()) {
 // pair-drain, stem blends and the transition stinger, which read djMode
 // directly.
 export function effectsActive(persona: unknown = getEffectivePersona()): boolean {
-  return !!(persona as { djMode?: unknown } | null | undefined)?.djMode;
+  return musicMixingEnabled()
+    || !!(persona as { djMode?: unknown } | null | undefined)?.djMode;
 }
 
 // True only when the effective persona's linkStyle is explicitly 'announce'.

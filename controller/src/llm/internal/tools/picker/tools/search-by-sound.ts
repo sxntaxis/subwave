@@ -13,10 +13,10 @@ import { definePickerTool } from '../defs.js';
 export default definePickerTool({
   name: 'searchBySound',
   available: ({ hasAudioEmbeddings }) => hasAudioEmbeddings && analyzer.textEmbeddingAvailable() !== false,
-  build: ({ collect, candidateLimit, emptyResult, knnExclude }) => tool({
+  build: ({ collectAsync, candidateLimit, emptyResult, knnExclude }) => tool({
     description: 'Describe a SOUND in words and get tracks whose actual audio matches — e.g. "dusty late-night jazz with brushed drums", "warm acoustic fingerpicking". For timbre/instrumentation/energy asks the mood vocab can\'t express; searchByLyrics matches THEMES instead.',
     // No k input, same rationale as the other similarity tools: wide fixed
-    // KNN (60), collect() caps to 8 fresh ones.
+    // KNN (60), collectAsync() caps to 8 fresh ones.
     inputSchema: z.object({
       query: z.string().min(3).describe('a description of how the music should sound'),
     }),
@@ -34,7 +34,7 @@ export default definePickerTool({
           return { error: 'sound search unavailable right now — use tracksByMood, searchByLyrics or similarSongs' };
         }
         const list = await library.tracksByAudioVectorAsync(vecs[0], candidateLimit(60), { excludeIds: knnExclude });
-        const out = collect(list, 8, { similarity: { kind: 'audio', reference: query.trim() } });
+        const out = await collectAsync(list, 8, { trajectoryExpansion: true, similarity: { kind: 'audio', reference: query.trim() } });
         return out.length ? out : emptyResult(list.length, 'nothing in the library sounds like that — choose from your other tool results this round');
       }
       catch (err) { return { error: (err as Error).message }; }

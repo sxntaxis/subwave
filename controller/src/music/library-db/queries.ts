@@ -437,6 +437,13 @@ export function genreCentroids(): GenreCentroid[] {
 }
 type CandidateFilterRow = {
   id: string;
+  album: string | null;
+  album_id: string | null;
+  artist_id: string | null;
+  lastfm_tags: string | null;
+  bpm: number | null;
+  musical_key: string | null;
+  loudness_lufs: number | null;
   title: string | null;
   artist: string | null;
   year: number | null;
@@ -453,11 +460,17 @@ type CandidateFilterRow = {
   duration_sec: number | null;
   explicit_status: ExplicitStatus | null;
 };
-
-// Whole-library projection for the Show-editor candidate diagnostic: the fields
-// the strict show locks use, none of the heavy analysis JSON.
+// Lean whole-library projection for show diagnostics and Director repertoire.
+// Includes exact album/artist identity and scalar statistics, no heavy analysis blobs.
 export function candidateFilterTracks(): Array<{
   id: string;
+  album: string | null;
+  albumId: string | null;
+  artistId: string | null;
+  lastfmTags: string[];
+  bpm: number | null;
+  musicalKey: string | null;
+  loudnessLufs: number | null;
   title: string | null;
   artist: string | null;
   year: number | null;
@@ -479,7 +492,7 @@ export function candidateFilterTracks(): Array<{
   // Carried, so a clean show's walk over this whole projection is no per-row read.
   explicitStatus: ExplicitStatus | null;
 }> {
-  const rows = requireDb().prepare(`SELECT id, title, artist, year, original_year,
+  const rows = requireDb().prepare(`SELECT id, title, artist, album, album_id, artist_id, lastfm_tags, bpm, musical_key, loudness_lufs, year, original_year,
     is_compilation, era_untrusted, genres, genre, moods, audio_moods, energy, duration_sec,
     vocal_ranges_json, ${SQL_TAIL_VOCAL_RANGES} AS tail_vocal_ranges_json, explicit_status
     FROM tracks`).all() as CandidateFilterRow[];
@@ -488,7 +501,7 @@ export function candidateFilterTracks(): Array<{
 
 // The same rows for a bounded set of ids (a pinned playlist), by primary key.
 export function candidateFilterTracksByIds(ids: readonly string[]): ReturnType<typeof candidateFilterTracks> {
-  const rows = requireDb().prepare(`SELECT id, title, artist, year, original_year,
+  const rows = requireDb().prepare(`SELECT id, title, artist, album, album_id, artist_id, lastfm_tags, bpm, musical_key, loudness_lufs, year, original_year,
     is_compilation, era_untrusted, genres, genre, moods, audio_moods, energy, duration_sec,
     vocal_ranges_json, ${SQL_TAIL_VOCAL_RANGES} AS tail_vocal_ranges_json, explicit_status
     FROM tracks WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids)) as CandidateFilterRow[];
@@ -498,6 +511,13 @@ export function candidateFilterTracksByIds(ids: readonly string[]): ReturnType<t
 function candidateFilterTrack(row: CandidateFilterRow): ReturnType<typeof candidateFilterTracks>[number] {
   return {
     id: row.id,
+    album: row.album ?? null,
+    albumId: row.album_id ?? null,
+    artistId: row.artist_id ?? null,
+    lastfmTags: row.lastfm_tags ? safeParseArray(row.lastfm_tags) : [],
+    bpm: row.bpm ?? null,
+    musicalKey: row.musical_key ?? null,
+    loudnessLufs: row.loudness_lufs ?? null,
     title: row.title ?? null,
     artist: row.artist ?? null,
     year: row.year ?? null,

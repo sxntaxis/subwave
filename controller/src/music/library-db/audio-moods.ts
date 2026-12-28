@@ -1,6 +1,8 @@
 // Zero-shot audio moods: labels from scoring CLAP audio vectors against the
 // mood vocabulary's prompts, plus the vocab hash that decides a re-score.
 
+import { acousticGeneration } from './acoustic-generation.mjs';
+import { pruneClap2Evidence } from '../clap2-generation-write.js';
 import { requireDb, SQL_HAS_MOODS } from './handle.js';
 import {
   idsMissingLabels,
@@ -31,6 +33,7 @@ import { touchGenreInputs } from './genre-inputs.js';
 export function setTrackAudioMoodScoresBulk(
   rows: Array<{ id: string; scores: Record<string, number> }>,
 ): void {
+  if (acousticGeneration(requireDb()).kind !== 'legacy') throw new Error('Legacy mood write after acoustic cutover');
   writeScoreMaps('audio_mood_scores_json', rows);
 }
 
@@ -72,6 +75,7 @@ export function pageAudioMoodScores(
 export function setTrackAudioMoodLabelsBulk(
   rows: Array<{ id: string; moods: string[] }>,
 ): void {
+  if (rows.length && acousticGeneration(requireDb()).kind !== 'legacy') throw new Error('Legacy mood write after acoustic cutover');
   writeLabels('audio_moods', rows.map(({ id, moods }) => ({ id, labels: moods })));
 }
 
@@ -234,8 +238,9 @@ export function setTrackEnergyBulk(rows: Array<{ id: string; energy: string }>):
   const d = requireDb();
   const stmt = d.prepare(`UPDATE tracks SET energy = ? WHERE id = ?`);
   d.transaction((rs: typeof rows) => {
+    if (acousticGeneration(d).kind !== 'legacy') throw new Error('Legacy audio energy write after acoustic cutover');
     for (const r of rs) stmt.run(r.energy, r.id);
-  })(rows);
+  }).immediate(rows);
 }
 
 // Hash the current audio_moods were scored with, or null. A mismatch re-scores.
@@ -244,6 +249,7 @@ export function getAudioMoodVocabHash(): string | null {
 }
 
 export function setAudioMoodVocabHash(hash: string): void {
+  if (acousticGeneration(requireDb()).kind !== 'legacy') throw new Error('Legacy mood stamp after acoustic cutover');
   writeStateHash('mood_vocab_hash', hash);
 }
 
@@ -322,6 +328,7 @@ export function pruneMissingTracks(liveIds: ReadonlySet<string>): number {
   const delBeatGrid = d.prepare('DELETE FROM whole_track_beat_grids WHERE track_id = ?');
   const delCues = stemBeatsCuesReady(d) ? d.prepare('DELETE FROM stem_beats_cues WHERE track_id = ?') : null;
   const runPrune = d.transaction((ids: string[]) => {
+    pruneClap2Evidence(d, ids);
     for (const id of ids) {
       delBeatGrid.run(id);
       delCues?.run(id);

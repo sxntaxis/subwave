@@ -29,7 +29,7 @@ const NOT_LITERAL_NOTE = 'Nothing matched this search word for word, so these ar
 
 export default definePickerTool({
   name: 'searchLibrary',
-  build: ({ collect, candidateLimit, emptyResult, knnExclude, scope, seen }) => {
+  build: ({ collectAsync, candidateLimit, emptyResult, knnExclude, scope, seen }) => {
     // The run's one look-up by the listener's own words (#2195). buildPickerTools
     // builds this closure once per run, so it is spent by the first call.
     let pendingAsk = requestedRecording(scope.requestText);
@@ -59,7 +59,7 @@ export default definePickerTool({
       // A parallel call in this round may have shown one already. That is the
       // model holding it, not the track being filtered.
       const unseen = exact.filter((song) => !seen.has(song.id));
-      const pinned = collect(unseen, ASK_CAP, { order: 'source' });
+      const pinned = await collectAsync(unseen, ASK_CAP, { order: 'source' });
       return { pinned, held: pinned.length ? pinned.filter((song) => scope.recentIds.has(song.id)).length : unseen.length };
     };
 
@@ -117,7 +117,7 @@ export default definePickerTool({
             if (artist && !abortSignal?.aborted) songs = (await subsonic.searchPage(artist.name, { songCount: PAGE, signal: abortSignal })).songs;
           }
           if (abortSignal?.aborted) return toolDeadlineResult('searchLibrary');
-          const out = [...pinned, ...collect(songs)];
+          const out = [...pinned, ...await collectAsync(songs)];
           if (out.length > 0) {
             const answer = heldNote ? { tracks: out, note: heldNote } : out;
             // One exact recording the listener asked to play ends the request
@@ -148,7 +148,7 @@ export default definePickerTool({
             await library.load();
             const vec = await embeddings.embedQueryText(query.trim(), library.embeddingIndexTextMode(), { abortSignal });
             if (vec) {
-              const sem = collect(await library.tracksByVectorAsync(vec, candidateLimit(20), { excludeIds: knnExclude }));
+              const sem = await collectAsync(await library.tracksByVectorAsync(vec, candidateLimit(20), { excludeIds: knnExclude }));
               const note = filteredNote ?? (scope.requestText ? NOT_LITERAL_NOTE : null);
               if (sem.length > 0) return note ? { tracks: sem, note, via: 'vibe' } : { tracks: sem, via: 'vibe' };
             }

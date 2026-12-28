@@ -10,7 +10,7 @@ import { definePickerTool } from '../defs.js';
 // (likes.operatorStarred, gated on likes.influenceDj).
 export default definePickerTool({
   name: 'starredSongs',
-  build: ({ collect, emptyResult }) => tool({
+  build: ({ collectAsync, emptyResult }) => tool({
     description: "The operator's starred / favourite songs — a safe, on-brand pick and the right fallback when a sharper tool came back empty. Takes no seed, so choose the one that fits the moment rather than the first returned.",
     inputSchema: z.object({}),
     execute: async () => {
@@ -18,7 +18,7 @@ export default definePickerTool({
         const starred = await subsonic.getStarred();
         await likes.load();
         const curated = likes.operatorStarred(starred, settings.get()?.likes);
-        const res = collect(curated);
+        const res = await collectAsync(curated);
         return res.length ? res : emptyResult(curated.length, 'no usable starred songs right now — choose from your other tool results this round');
       } catch (err) { return { error: (err as Error).message }; }
     },

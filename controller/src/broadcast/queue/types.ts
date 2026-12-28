@@ -167,7 +167,7 @@ export interface QueueItem {
   //
   // `index`/`size` are stamped from the PLAN, so they describe the block as it
   // was queued and do not shrink as it plays out ("3 of 11" stays "3 of 11").
-  block?: { id: string; label: string; index: number; size: number };
+  block?: { id: string; label: string; index: number; size: number; locked?: boolean };
   // One of a steer's opening tracks, keyed by that steer's start. PRIVATE:
   // identity for clearing them with the steer, never projected (snapshot()'s
   // field list does not name it), so to a listener it is an ordinary pick.
@@ -235,6 +235,10 @@ export interface QueueItem {
   // read linkPrev only). Absent on legacy snapshots and on links, which are
   // judged on linkPrev alone.
   linkSeen?: LinkRow[] | null;
+  /** MI v2.3 handoff source; absent is the legacy FIFO. */
+  priorityLane?: 'operator' | 'listener' | null;
+  /** Accepted request identity, not a listener name or untrusted message. */
+  humanRequestId?: string;
   // Epoch ms of the air moment this item's link was WRITTEN against — stamped
   // only when the generator actually handed the model a clock to speak
   // (queue/pure.ts linkClockAt), so an item with no stamp made no claim about
@@ -286,6 +290,8 @@ export interface QueueItem {
   // protocol records ready/failed against it, so queue membership is never
   // mistaken for resolution state.
   resolveProbeId?: string;
+  /** Private exact insertion identity for opt-in picker audit only. */
+  queueToken?: string;
   transitionSfx?: string;
   startedAt?: string;
   endedAt?: string;
@@ -350,16 +356,23 @@ export interface QueueItem {
   stemSeam?: boolean;
   // Outgoing music already committed an early ending into this clip/track.
   lengthPolicyCommitted?: boolean;
+  /** Internal verified clip-to-full-track continuation hint (not a second start). */
+  stemClipStarted?: boolean;
   stemCueInSec?: number;
 }
 
 export type PickTarget =
-  | { kind: 'current'; item: QueueItem }
-  | { kind: 'held-tail'; item: QueueItem };
+  | { kind: 'current'; item: QueueItem; authorityEpoch?: number }
+  | { kind: 'held-tail'; item: QueueItem; authorityEpoch?: number };
 
 // The `steer` marker on a single queued track. No steer is stored for it, so
 // nothing that tidies up after a stored steer may take it.
 export const STEER_ONCE_KEY = 'once';
+
+export interface QueueInsertionReceipt {
+  item: QueueItem;
+  token: string;
+}
 
 // One row in the rolling recent-plays sidecar (the picker's repeat window).
 export interface RecentPlay {

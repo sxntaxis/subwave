@@ -310,6 +310,9 @@ test('nullable context fields mean "unchecked", not "reject everything"', () => 
 test('a concrete empty persona roster rejects every host', () => {
   const s = showSchema({ personaIds: [], moodNames: null, themeIds: null, minTrackSeconds: null });
   assert.equal(s.safeParse(show()).success, false);
+  const shape = showSchema({ personaIds: null, moodNames: null, themeIds: null, minTrackSeconds: null });
+  assert.equal(shape.safeParse(show()).success, true);
+  assert.equal(shape.safeParse(show({ personaId: '' })).success, false);
 });
 
 test('the same over-cap input fails on both paths, one by throwing and one by capping', () => {

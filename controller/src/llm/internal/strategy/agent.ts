@@ -25,6 +25,8 @@ import { agentPlan } from './plan.js';
 import { createCommitGate } from './commit-gate.js';
 import { resolveMaxOutputTokens } from '../../../settings.js';
 import { recordAgentRetry } from '../telemetry/log.js';
+import type { PickerAgentDiagnosticsObserver } from '../../../observability/picker-audit.js';
+import { redactPrivateLyricSlate, redactLyricToolResult } from '../../../music/lyrics-privacy.js';
 
 // Loose views of an AI SDK ToolLoopAgent generate result — only the fields the
 // cascade reads. `AgentLike` is the minimal surface runDeadlined needs.
@@ -42,7 +44,14 @@ interface AgentGenerateResult {
   responseMessages?: ModelMessage[];
 }
 interface AgentLike {
-  generate(options: { messages: ModelMessage[]; abortSignal?: AbortSignal }): Promise<AgentGenerateResult>;
+  generate(options: {
+    messages: ModelMessage[];
+    abortSignal?: AbortSignal;
+    onLanguageModelCallStart?: (event: unknown) => void;
+    onLanguageModelCallEnd?: (event: unknown) => void;
+    onToolExecutionStart?: (event: unknown) => void;
+    onToolExecutionEnd?: (event: unknown) => void;
+  }): Promise<AgentGenerateResult>;
 }
 
 // The SDK throws before completing a step when a model declines a required
@@ -121,6 +130,7 @@ interface DjAgentOptions {
   // it would leave under MIN_BACKUP_BUDGET_MS (failover-policy.ts). Absent, or
   // on a call no backup can take, every leg gets `timeoutMs`, as before.
   timeLeftMs?: () => number;
+  diagnostics?: PickerAgentDiagnosticsObserver;
 }
 
 // Operator-overridable via settings.llm.maxOutputTokens (#712); 0 keeps this
@@ -164,12 +174,17 @@ function buildDoneTool(schema: z.ZodTypeAny) {
 // only `done` is active, guaranteeing a call before the step cap. `toolChoice`
 // is the leg's forced value ('required', or 'auto' when the operator downgrades
 // it for a crash-prone server, #570); the activeTools pinning holds either way.
-function gatedDiscoveryPrepareStep(discoveryToolNames: string[], toolChoice: 'required' | 'auto', commitAfter: number) {
+function gatedDiscoveryPrepareStep(discoveryToolNames: string[], toolChoice: 'required' | 'auto', commitAfter: number, flexible = false) {
   return async ({ stepNumber }: { stepNumber: number }) => {
     if (stepNumber >= commitAfter) {
       return { activeTools: ['done'], toolChoice };
     }
-    return { activeTools: discoveryToolNames, toolChoice };
+    // In high-context mode the DJ may finish after any meaningful discovery,
+    // rather than being compelled to waste all 16 rounds before it can choose.
+    // The first round still prohibits done (a pick must come from a real tool),
+    // and the last remains done-only for the existing recovery contract.
+    return { activeTools: flexible && stepNumber > 0
+      ? [...discoveryToolNames, 'done'] : discoveryToolNames, toolChoice };
   };
 }
 
@@ -216,23 +231,53 @@ function buildRecoveryAgent(leg: Leg, system: string, allTools: ToolSet | undefi
 // answered by then keeps the rest of the shared budget.
 interface FirstAnswerBudget { at: number; answered: () => boolean }
 
-function runDeadlinedCall<T>(deadlineAt: number | undefined, kind: string, label: string, fn: (signal?: AbortSignal) => Promise<T>, parentSignal?: AbortSignal, firstAnswer?: FirstAnswerBudget): Promise<T> {
+function notifyDiagnostic(callback: (() => void) | undefined): void {
+  try { callback?.(); } catch { /* diagnostics never affect generation */ }
+}
+
+function observeFailurePhase(
+  diagnostics: PickerAgentDiagnosticsObserver | undefined,
+  phase: 'completion_validation' | 'done_only_recovery' | 'terminal_collapse' | 'text_salvage',
+): void {
+  notifyDiagnostic(() => diagnostics?.failurePhaseObserved(phase));
+}
+
+function isOutputValidationFailure(error: unknown): boolean {
+  try {
+    const name = error && typeof error === 'object'
+      ? (error as { name?: unknown }).name
+      : undefined;
+    return name === 'ZodError' || name === 'AI_NoObjectGeneratedError'
+      || name === 'AI_NoOutputGeneratedError';
+  } catch {
+    return false;
+  }
+}
+
+function runDeadlinedCall<T>(deadlineAt: number | undefined, kind: string, label: string, fn: (signal?: AbortSignal) => Promise<T>, parentSignal?: AbortSignal, firstAnswer?: FirstAnswerBudget, diagnostics?: PickerAgentDiagnosticsObserver): Promise<T> {
+  const retryObserver = diagnostics ? {
+    retryNotAttempted: () => notifyDiagnostic(() => diagnostics.retryNotAttempted()),
+    retryAttempted: () => notifyDiagnostic(() => diagnostics.retryAttempted()),
+    retrySucceeded: () => notifyDiagnostic(() => diagnostics.retrySucceeded()),
+    retryExhausted: () => notifyDiagnostic(() => diagnostics.retryExhausted()),
+  } : undefined;
   const combine = (signal?: AbortSignal) => {
     if (!parentSignal) return signal;
     if (!signal) return parentSignal;
     return AbortSignal.any([parentSignal, signal]);
   };
   if (deadlineAt == null) {
-    return withTransientRetry(kind, () => fn(combine()), parentSignal);
+    return withTransientRetry(kind, () => fn(combine()), parentSignal, retryObserver);
   }
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) {
+    notifyDiagnostic(() => diagnostics?.retryNotAttempted());
     const err = new Error(`${kind} ${label} — no time left on the shared deadline`);
     err.name = 'AgentDeadlineError';
     return Promise.reject(err);
   }
   return withDeadline(remaining, `${kind} ${label}`, (signal) =>
-    withTransientRetry(kind, () => fn(combine(signal)), combine(signal)),
+    withTransientRetry(kind, () => fn(combine(signal)), combine(signal), retryObserver),
   firstAnswer ? { ms: firstAnswer.at - Date.now(), answered: firstAnswer.answered } : undefined);
 }
 
@@ -284,12 +329,28 @@ export function remainingDiscoverySteps(budget: number, carriedSteps: StepLike[]
 // finished carried into it.
 export const NATIVE_DEADLINE_SHARE = 0.5;
 
-async function runDeadlined(deadlineAt: number | undefined, kind: string, label: string, agent: AgentLike, messages: ModelMessage[], attempt?: ReturnType<typeof createAgentAttempt>, parentSignal?: AbortSignal, firstAnswer?: FirstAnswerBudget): Promise<AgentGenerateResult> {
+async function runDeadlined(deadlineAt: number | undefined, kind: string, label: string, agent: AgentLike, messages: ModelMessage[], attempt?: ReturnType<typeof createAgentAttempt>, parentSignal?: AbortSignal, firstAnswer?: FirstAnswerBudget, diagnostics?: PickerAgentDiagnosticsObserver): Promise<AgentGenerateResult> {
   try {
     return await runDeadlinedCall(deadlineAt, kind, label, (signal) => agent.generate({
       messages,
       ...(signal ? { abortSignal: signal } : {}),
-    }), parentSignal, firstAnswer);
+      ...(diagnostics ? {
+        onLanguageModelCallStart: () => notifyDiagnostic(() => diagnostics.providerGenerationStarted()),
+        onLanguageModelCallEnd: () => notifyDiagnostic(() => diagnostics.providerGenerationCompleted()),
+        onToolExecutionStart: () => notifyDiagnostic(() => diagnostics.toolStarted()),
+        onToolExecutionEnd: event => {
+          try {
+            const toolEvent = event as {
+              toolOutput?: { type?: unknown };
+              toolCall?: { toolName?: unknown };
+            } | null;
+            const outputType = toolEvent?.toolOutput?.type;
+            const comparator = toolEvent?.toolCall?.toolName === 'compareMusicalCandidates';
+            notifyDiagnostic(() => diagnostics.toolFinished(outputType === 'tool-result', comparator));
+          } catch { /* diagnostics never affect tool execution */ }
+        },
+      } : {}),
+    }), parentSignal, firstAnswer, diagnostics);
   } catch (err) {
     if (attempt && ToolChoiceViolationError.isInstance(err)) return attempt.declined(err);
     throw err;
@@ -311,6 +372,7 @@ export async function djAgent({
   abortSignal = undefined,
   timeLeftMs,
   telemetry = {},
+  diagnostics,
   // Caller acceptance check on the NATIVE path's object only — that branch
   // validates schema shape, not content, so a fabricated-but-well-formed answer
   // would otherwise sail through. A miss falls through to the done-tool path.
@@ -319,9 +381,32 @@ export async function djAgent({
   validate,
   settledWithoutTools,
 }: DjAgentOptions): Promise<{ object: unknown; steps: number; toolCalls: ToolCallSummary[]; extras?: unknown }> {
+  // The exact unredacted messages are still handed to the model. Only the
+  // persisted diagnostic copies are sanitized; autonomous paths are unchanged.
+  const recordingMessages = kind === 'djAgentRequest'
+    ? messages.map((m: any) => typeof m.content === 'string'
+      ? { ...m, content: redactPrivateLyricSlate(m.content) } : m)
+    : messages;
+  const recordingText = (s: string) => {
+    if (kind !== 'djAgentRequest') return s;
+    const masked = redactPrivateLyricSlate(s);
+    try {
+      const result = JSON.parse(masked);
+      if (result && typeof result === 'object' && !Array.isArray(result) && 'lyrical_reading' in result) {
+        result.lyrical_reading = '[PRIVATE LYRICAL INTERPRETATION REDACTED]';
+        return JSON.stringify(result, null, 2);
+      }
+    } catch { /* Non-JSON telemetry is still private-slate redacted. */ }
+    return masked;
+  };
+  const recordingCalls = (calls: ToolCallSummary[]): ToolCallSummary[] => kind === 'djAgentRequest'
+    ? calls.map(c => ({ ...c, result: redactLyricToolResult(c.result) })) : calls;
   return withFailover(
     kind,
-    (err) => ({ system, messages, ...failureDiagnostics(err) }),
+    (err) => ({
+      system, messages: recordingMessages,
+      ...failureDiagnostics(err, err?.__via ? err.__via !== 'ai-sdk:agent' : undefined),
+    }),
     async (leg: Leg) => {
       const built = buildTools ? buildTools() : { tools: staticTools, extras: undefined };
       const tools = built.tools;
@@ -330,7 +415,10 @@ export async function djAgent({
       const plan = agentPlan(leg.cfg, schema, toolCount);
       // The opt-in is the caller's; the budget is read off the LEG, so a
       // failover to a backup on a different provider re-resolves it.
-      const discoverySteps = runDiscoverySteps(leg.cfg, providerDiscoveryBudget);
+      const flexibleDiscovery = kind === 'djAgentPick'
+        && process.env.SUBWAVE_MI_EXPANDED_PICKER === '1'
+        && leg.cfg.provider === 'chatgpt-plan';
+      const discoverySteps = runDiscoverySteps(leg.cfg, providerDiscoveryBudget, flexibleDiscovery);
       const gatedMaxSteps = discoverySteps + 1;
       // Branches override before their await, so a failure record always
       // attributes to the path actually attempted.
@@ -372,7 +460,7 @@ export async function djAgent({
         if (plan === 'object-via-tool') {
           lastVia = 'ai-sdk:tool';
           const { object, perf, warnings } = await runDeadlinedCall(deadlineAt, kind, 'agent object',
-            (signal) => objectViaToolCall(leg, { system, prompt: undefined, messages, schema, temperature, maxOutputTokens, signal, meter }), abortSignal, firstAnswer);
+            (signal) => objectViaToolCall(leg, { system, prompt: undefined, messages, schema, temperature, maxOutputTokens, signal, meter }), abortSignal, firstAnswer, diagnostics);
           return {
             value: { object, steps: 0, toolCalls: [], extras },
             via: lastVia,
@@ -381,7 +469,7 @@ export async function djAgent({
             contextPeakInput,
             perf,
             warnings,
-            extra: { system, messages, toolCalls: [], steps: 0, response: JSON.stringify(object, null, 2), ...telemetry },
+            extra: { system, messages: recordingMessages, toolCalls: [], steps: 0, response: recordingText(JSON.stringify(object, null, 2)), ...telemetry },
           };
         }
 
@@ -431,7 +519,7 @@ export async function djAgent({
               // throw after every step was billed; nativeAttempt's callbacks
               // count each call as it ends and keep its trail.
             } as any);
-            const nr = await runDeadlined(nativeDeadlineAt, kind, 'native run', nativeAgent, messages, undefined, abortSignal, firstAnswer);
+            const nr = await runDeadlined(nativeDeadlineAt, kind, 'native run', nativeAgent, messages, undefined, abortSignal, firstAnswer, diagnostics);
             const nObj = nr.output;
             const nSteps = nr.steps?.length ?? 0;
             // Require a real discovery call: the cross-provider failure
@@ -457,19 +545,20 @@ export async function djAgent({
             if (nObj && (explored || settled) && accepted) {
               const toolCalls = flattenToolCalls(nr);
               return {
-                value: { object: nObj, steps: nSteps, toolCalls, extras },
+                value: { object: nObj, steps: nSteps, toolCalls: recordingCalls(toolCalls), extras },
                 via: lastVia,
                 sampling: samplingWithLocalKnobs(leg.cfg, { temperature }),
                 usage: meter.usage(),
                 contextPeakInput,
                 perf: perfOf(nr),
                 warnings: warningsOf(nr),
-                extra: { system, messages, toolCalls, steps: nSteps, response: JSON.stringify(nObj, null, 2), ...telemetry },
+                extra: { system, messages: recordingMessages, toolCalls: recordingCalls(toolCalls), steps: nSteps, response: recordingText(JSON.stringify(nObj, null, 2)), ...telemetry },
               };
             }
             if (nativeExactOf()) console.log(`[${kind}] native run stopped on an exact named recording`);
             else console.log(`[${kind}] native output produced no usable answer (explored=${explored}, accepted=${accepted}; ${describeNativeMiss(null, nativeAttempt.trail().steps, nativeCap)}) — falling back to done-tool`);
           } catch (e) {
+            if (isOutputValidationFailure(e)) observeFailurePhase(diagnostics, 'completion_validation');
             // The native leg's own cap is not the pick's deadline: while shared
             // time remains, the done-tool path runs with what native finished.
             const nativeCapHit = (e as Error)?.name === 'AgentDeadlineError'
@@ -537,7 +626,7 @@ export async function djAgent({
           : null;
         const prepareStep = gate
           ? gate.prepareStep
-          : useGatedDiscovery ? gatedDiscoveryPrepareStep(discoveryToolNames, forcedChoice, runDiscoveryBudget) : undefined;
+          : useGatedDiscovery ? gatedDiscoveryPrepareStep(discoveryToolNames, forcedChoice, runDiscoveryBudget, flexibleDiscovery) : undefined;
         // On a gated run the cap is DERIVED, not the caller's: exactly the
         // run's discovery budget + 1. Lower ends the loop before the forced
         // `done` step runs; higher hands the model extra `done` steps to
@@ -559,7 +648,7 @@ export async function djAgent({
           stopWhen: [isStepCount(effectiveMaxSteps), gate ? gate.stopWhen : hasToolCall('done'), ({ steps }: { steps: Array<{ toolResults?: Array<{ output?: unknown }> }> }) => exactRequestStop(steps)],
           temperature,
           maxOutputTokens,
-          timeout: { toolMs: TOOL_TIMEOUT_MS },
+          timeout: { toolMs: flexibleDiscovery ? 35_000 : TOOL_TIMEOUT_MS },
           // Suppress thinking on providers that reject forced tools mid-reasoning.
           ...llmCallOptions(leg.cfg, { forceNoThink: useDoneTool }),
           ...(useDoneTool ? { toolChoice: forcedChoice } : {}),
@@ -567,7 +656,13 @@ export async function djAgent({
           // On the done-tool path the schema lives on `done`, so no agent output.
           ...(schema && !useDoneTool ? { output: Output.object({ schema }) } : {}),
         } as any);
-        let result = await runDeadlined(deadlineAt, kind, 'agent run', agent, baseMessages, mainAttempt, abortSignal, firstAnswer);
+        let result: AgentGenerateResult;
+        try {
+          result = await runDeadlined(deadlineAt, kind, 'agent run', agent, baseMessages, mainAttempt, abortSignal, firstAnswer, diagnostics);
+        } catch (error) {
+          if (isOutputValidationFailure(error)) observeFailurePhase(diagnostics, 'completion_validation');
+          throw error;
+        }
         let steps = result.steps?.length ?? 0;
         // Only an accepted `done` is an answer. In ai@7 `staticToolCalls`
         // collects the calls of EVERY step, so on a stable-list run each early
@@ -626,8 +721,14 @@ export async function djAgent({
           // reject that as prefill (see endOnUserTurn).
           const recoveryMessages = endOnUserTurn(priorMessages.length ? [...baseMessages, ...priorMessages] : baseMessages);
           const recoveryAttempt = createAgentAttempt(meter);
-          result = await runDeadlined(deadlineAt, kind, 'agent recovery',
-            buildRecoveryAgent(leg, system, allTools, temperature, maxOutputTokens, forcedChoice, recoveryAttempt), recoveryMessages, recoveryAttempt, abortSignal, firstAnswer);
+          try {
+            result = await runDeadlined(deadlineAt, kind, 'agent recovery',
+              buildRecoveryAgent(leg, system, allTools, temperature, maxOutputTokens, forcedChoice, recoveryAttempt), recoveryMessages, recoveryAttempt, abortSignal, firstAnswer, diagnostics);
+          } catch (error) {
+            observeFailurePhase(diagnostics, isOutputValidationFailure(error)
+              ? 'completion_validation' : 'done_only_recovery');
+            throw error;
+          }
           steps = result.steps?.length ?? 0;
           captureTrail(result);
           noteIfDeclined('recovery', result);
@@ -647,13 +748,15 @@ export async function djAgent({
               const t = await runDeadlinedCall(deadlineAt, kind, 'agent terminal collapse',
                 (signal) => objectViaToolCall(leg, {
                   system, prompt, schema, temperature, maxOutputTokens, signal, meter,
-                }), abortSignal, firstAnswer);
+                }), abortSignal, firstAnswer, diagnostics);
               terminalObject = t.object;
               terminalPrompt = prompt;
               // A real model call the record should count.
               steps += 1;
             } catch (e) {
               if (isGenerationControlError(e) || isModelUnavailable(e)) throw e;
+              observeFailurePhase(diagnostics, isOutputValidationFailure(e)
+                ? 'completion_validation' : 'terminal_collapse');
               // Text salvage below still gets a shot, then the caller's pool
               // fallback, so log and carry on rather than throwing past both.
               const why = (e as Error)?.message || String(e);
@@ -702,6 +805,7 @@ export async function djAgent({
               object = schema!.parse(JSON.parse(leakedToolCallArgs(reply, 'done') ?? extractJson(reply)));
               lastVia = `${lastVia}:text`;
             } catch {
+              observeFailurePhase(diagnostics, 'text_salvage');
               const err = new Error('agent did not call the done tool before stopping') as AgentFailureError;
               err.text = declinedAttempts.length ? declinedAttempts.join('\n\n') : (result.text || '');
               err.finishReason = result.finishReason;
@@ -719,7 +823,7 @@ export async function djAgent({
         // Carried from the main run rather than re-read off `result`.
         const toolCalls = discoveryTrail;
         return {
-          value: { object, steps, toolCalls, extras },
+          value: { object, steps, toolCalls: recordingCalls(toolCalls), extras },
           via: lastVia,
           sampling: samplingWithLocalKnobs(leg.cfg, { temperature }),
           usage: meter.usage(),
@@ -729,9 +833,10 @@ export async function djAgent({
           // Full and untruncated. When the collapse answered, the flattened
           // prompt it saw rides along beside the original messages.
           extra: {
-            system, messages, toolCalls, steps,
-            ...(terminalPrompt ? { terminalPrompt } : {}),
-            response: schema ? JSON.stringify(object, null, 2) : String(object ?? ''),
+            system, messages: recordingMessages, toolCalls: recordingCalls(toolCalls), steps,
+            ...(terminalPrompt ? { terminalPrompt: kind === 'djAgentRequest'
+              ? '[PRIVATE REQUEST EVIDENCE OMITTED]' : terminalPrompt } : {}),
+            response: recordingText(schema ? JSON.stringify(object, null, 2) : String(object ?? '')),
             ...telemetry,
           },
         };
@@ -748,6 +853,10 @@ export async function djAgent({
     undefined,
     undefined,
     timeLeftMs,
+    diagnostics ? {
+      failoverNotAttempted: () => notifyDiagnostic(() => diagnostics.failoverNotAttempted()),
+      failoverAttempted: () => notifyDiagnostic(() => diagnostics.failoverAttempted()),
+    } : undefined,
   );
 }
 

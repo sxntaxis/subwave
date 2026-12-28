@@ -36,6 +36,9 @@ import frequentAlbums from './tools/frequent-albums.js';
 import moodPlaylistTracks from './tools/mood-playlist-tracks.js';
 import similarArtistTracks from './tools/similar-artist-tracks.js';
 import moodWildcard from './tools/mood-wildcard.js';
+import findByAudioTraits from './tools/find-by-audio-traits.js';
+import compareMusicalCandidates from './tools/compare-musical-candidates.js';
+import inspectRecentMusicalArc from './tools/inspect-recent-musical-arc.js';
 
 // Registration order — this is the order the model sees the tools in, so keep
 // it stable rather than alphabetising: it matches the historical object literal.
@@ -60,6 +63,9 @@ export const PICKER_TOOLS: readonly PickerToolModule[] = [
   showPoolTracks,
   episodeArtistTracks,
   tracksTowardJourney,
+  findByAudioTraits,
+  compareMusicalCandidates,
+  inspectRecentMusicalArc,
   identifyRequestedTrack,
   songsByEra,
   sonicSimilarTracks,
@@ -79,6 +85,13 @@ export function buildPickerTools(scope: Partial<PickerScope> = {}): { tools: Too
   const ctx = buildPickerContext(pickerScope(scope));
   const tools: ToolSet = {};
   for (const mod of PICKER_TOOLS) {
+    if (ctx.scope.continuitySlate && !['showPlaylistTracks', 'compareMusicalCandidates', 'inspectRecentMusicalArc'].includes(mod.name)) continue;
+    // Lyrical subject is a hard request-specific evidence boundary. Don't
+    // offer unrelated genre/mood tools as replacement candidates.
+    if (ctx.scope.lyricTheme?.mode === 'required' && mod.name !== 'searchByLyrics') continue;
+    // Preloaded candidate slate is already in the prompt. A second lyrical
+    // discovery call would return empty because those IDs are in seen.
+    if (ctx.scope.lyricTheme && ctx.seen.size > 0 && mod.name === 'searchByLyrics') continue;
     if (mod.available && !mod.available(ctx)) continue;
     tools[mod.name] = withToolDeadline(mod.name, mod.build(ctx));
   }

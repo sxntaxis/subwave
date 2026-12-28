@@ -105,7 +105,7 @@ export function planShortlistSources(
   const ownsDirection = ownsPickDirection(context.scope);
 
   if (context.scope.episodeSource) add('context', 'episodeArtistTracks');
-  if (context.scope.audioWaypoint?.length) add('context', 'tracksTowardJourney');
+  if (context.scope.audioWaypoint?.values.length) add('context', 'tracksTowardJourney');
   if (context.scope.playlistTracks?.length) add('context', 'showPlaylistTracks');
   const targeted: ShortlistSourceCall[] = shortlistSearchCalls(context.searches ?? [], availableSources);
   lanes.context.push(...targeted);
@@ -136,7 +136,7 @@ export function planShortlistSources(
 
   // Strict playlists and sonic journeys own the direction, so they do not
   // spend a pass on an unfocused diversity source.
-  const diversity = (context.scope.playlistLock || context.scope.audioWaypoint?.length
+  const diversity = (context.scope.playlistLock || context.scope.audioWaypoint?.values.length
     ? []
     : rotated(
       ['deepCuts', 'starredSongs', 'recentlyAdded', 'randomSongs', 'frequentAlbums',
@@ -392,7 +392,7 @@ export const JOURNEY_COMPANION_PASSES = SHORTLIST_PASSES_DEFAULT - 1;
 export async function journeyCompanions(
   context: Omit<ShortlistPlanningContext, 'discoveryPasses' | 'searches' | 'explore' | 'rotationSeed' | 'transitionTarget'>,
 ): Promise<{ candidates: PickerCandidate[]; sourceRuns: ShortlistSourceRun[] }> {
-  if (!context.scope.audioWaypoint?.length) return { candidates: [], sourceRuns: [] };
+  if (!context.scope.audioWaypoint?.values.length) return { candidates: [], sourceRuns: [] };
   const { tools, seen } = buildPickerTools(context.scope);
   const sources = new Set(Object.keys(tools));
   sources.delete('tracksTowardJourney');

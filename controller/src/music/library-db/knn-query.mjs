@@ -13,7 +13,7 @@ export const VEC_KNN_MAX_K = 4096;
  * @param {Buffer} buf
  * @param {number} k
  * @param {string|null} excludeId
- * @param {'track_vectors'|'track_audio_vectors'} table
+ * @param {'track_vectors'|'track_audio_vectors'|'clap2_identity_vectors'} table
  * @param {ReadonlySet<string>|null|undefined} excludeIds
  * @returns {Array<{id: string, similarity: number}>}
  */

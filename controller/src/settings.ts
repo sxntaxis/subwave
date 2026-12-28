@@ -273,7 +273,7 @@ export {
   effectiveMaxTrackSec,
   effectiveTrackLengthLimits,
   effectiveMinTrackSec,
-  effectsActive,
+  effectsActive, musicMixingEnabled,
   getEffectivePersona,
   getOnAirRoster,
   activeSteer,

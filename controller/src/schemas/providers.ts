@@ -128,6 +128,13 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderEntry[] = [
     exampleModel: 'claude-sonnet-4-5', cliLabel: 'Anthropic — Claude',
   },
   {
+    // Claude through the Claude Agent SDK (Claude Code as a library): chat
+    // only, no embeddings, and its own sign-in rather than an API key.
+    id: 'claude-agent', label: 'Claude Agent SDK', longLabel: 'Claude (Agent SDK, Claude Code login)', blurb: 'Claude · subscription',
+    group: 'vendor', kind: 'local', exampleModel: 'sonnet',
+    cliLabel: 'Claude Agent SDK — Claude Code login', cliHint: 'no API key — uses the Claude Code sign-in',
+  },
+  {
     id: 'openai', label: 'OpenAI', longLabel: 'OpenAI (GPT)', blurb: 'GPT · cloud',
     group: 'vendor', kind: 'cloud', envVar: 'OPENAI_API_KEY', keyPlaceholder: 'sk-...',
     exampleModel: 'gpt-4o-mini', cliLabel: 'OpenAI — GPT',

@@ -420,12 +420,12 @@ export function djFavourites(cfg: DjFavouritesConfig): TopLikedEntry[] {
 // part of pickSystem: the list changes as likes land, and re-rendering it there
 // would break the byte-stable prefix prompt caching keys on. Returns '' when not
 // opted in or nothing is liked, so the event turn stays byte-identical.
-export function favouritesClause(cfg: DjFavouritesConfig): string {
+export function favouritesClause(cfg: DjFavouritesConfig, asBookmark = false): string {
   const favs = djFavourites(cfg);
   if (!favs.length) return '';
-  return ` Listener favourites — the most-liked tracks on this station recently: ${favs
-    .map((f) => `"${f.track.title}" by ${f.track.artist || 'unknown'} (${f.count})`)
-    .join('; ')}. Treat these as a strong preference signal when they fit the moment — but keep variety, never loop the same favourites back-to-back.`;
+  const listed = favs.map(f => `"${f.track.title}" by ${f.track.artist || 'unknown'} (${f.count})`).join('; ');
+  if (asBookmark) return ` Recently saved songs (bookmarks/interest, not transition ratings): ${listed}. Treat as weak discovery context, never as proof of approval of a segue, movement or genre. Show and human direction take precedence.`;
+  return ` Listener favourites — the most-liked tracks on this station recently: ${listed}. Treat these as a strong preference signal when they fit the moment — but keep variety, never loop the same favourites back-to-back.`;
 }
 
 // The starred list as OPERATOR curation. A listener like is mirrored to a

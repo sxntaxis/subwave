@@ -57,6 +57,13 @@ export async function djObject({
     kind,
     (err) => ({ user: prompt, ...failureDiagnostics(err), ...telemetry }),
     async (l) => {
+      // A request-scoped budget can expire while the provider is unwinding.
+      // Do not start a backup-leg generation after its abort signal fired.
+      if (signal?.aborted) {
+        const error = new Error('structured request call aborted after its deadline');
+        error.name = 'AgentDeadlineError';
+        throw error;
+      }
       let lastErr;
       // Log the actual branch on failure so /stats identifies the broken output path.
       let lastVia;

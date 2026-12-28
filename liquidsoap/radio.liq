@@ -538,6 +538,12 @@ end
 # bundle (outgoing source, lead, incoming entry).
 
 dj_queue = request.queue(id="dj_queue")
+# MI v2.3: music-only human authority above the speculative DJ FIFO. These
+# sources share the EXACT cue, crossfade and metadata path below; no cut/skip.
+# A request already popped into cross() cannot be revoked; the controller
+# reports that physical boundary as an explicit late exception.
+listener_priority_queue = request.queue(id="listener_priority_queue")
+operator_priority_queue = request.queue(id="operator_priority_queue")
 jingle_now_queue = request.queue(id="jingle_now_queue")
 
 take_next = take_handoff("next.txt")
@@ -564,6 +570,33 @@ end
 thread.run(every=1.0, handoff_poll("next.txt", poll_queue))
 
 take_jingle_now = take_handoff("jingle-now.txt")
+# Each priority channel has its own atomic handoff, eliminating competition for
+# next.txt. The corresponding telnet commands below expose pending removal.
+def poll_listener_priority() =
+  if file.exists("#{state_dir}/listener-priority-next.txt") then
+    contents = string.trim(file.contents("#{state_dir}/listener-priority-next.txt"))
+    file.remove("#{state_dir}/listener-priority-next.txt")
+    if contents != "" then
+      log("Queueing listener priority music handoff")
+      ignore(listener_priority_queue.push(request.create(contents)))
+    end
+  end
+end
+thread.run(every=0.5, poll_listener_priority)
+
+def poll_operator_priority() =
+  if file.exists("#{state_dir}/operator-priority-next.txt") then
+    contents = string.trim(file.contents("#{state_dir}/operator-priority-next.txt"))
+    file.remove("#{state_dir}/operator-priority-next.txt")
+    if contents != "" then
+      log("Queueing operator priority music handoff")
+      ignore(operator_priority_queue.push(request.create(contents)))
+    end
+  end
+end
+thread.run(every=0.5, poll_operator_priority)
+
+
 def poll_jingle_now() =
   contents = take_jingle_now()
   if contents != "" then
@@ -842,7 +875,7 @@ end
 music = fallback(
   id="music",
   track_sensitive=true,
-  [dj_queue, auto_slot]
+  [operator_priority_queue, listener_priority_queue, dj_queue, auto_slot]
 )
 
 # HARD TRACK-LENGTH CAP (#447) — the controller stamps liq_cue_out on autonomous
@@ -3517,6 +3550,12 @@ def on_meta(m) =
   album = m["album"]
   filename = m["filename"]
   subsonic_id = m["subsonic_id"]
+  is_clip = m["subwave_clip"] == "1"
+  token_candidate = m["subwave_queue_token"]
+  # The controller strictly validates 32 lowercase hex characters before
+  # attribution. Preserve the source annotation only on full-track metadata;
+  # clips and malformed values cannot attribute an accepted queue item.
+  queue_token = if is_clip then "" else token_candidate end
   # A live mic's hold is on air until the next item's metadata arrives.
   mic_hold_on_air := false
   mic_hold_skip_id := ""
@@ -3597,7 +3636,7 @@ def on_meta(m) =
     bed_on_air := false
     pause_talk_on_air := false
     jingle_now_on_air := false
-    log("on_meta: title=#{title} | artist=#{artist} | album=#{album} | id=#{subsonic_id}")
+    log("on_meta: music metadata received")
     ts = int_of_float(time())
     overlay_music_timestamp := ts
     # json.stringify, not interpolation: titles with embedded quotes or
@@ -3607,6 +3646,8 @@ def on_meta(m) =
       artist = artist,
       album = album,
       subsonic_id = subsonic_id,
+      subwave_queue_token = if queue_token == "" then null else queue_token end,
+      subwave_clip = is_clip,
       filename = filename,
       requestId = m["rid"],
       timestamp = ts,
@@ -4384,5 +4425,45 @@ server.register(
     if mic_over_on_air() then log("Live mic over the music closed") end
     mic_over_until := 0.
     "OK"
+  end
+)
+
+# Versioned feature probe: a controller using music-priority lanes must see
+# exactly this response before enabling the new handoff path.
+server.register(
+  "music_priority_version",
+  description="Music priority handoff contract version",
+  usage="music_priority_version",
+  fun(_) -> "1"
+)
+
+server.register(
+  "listener_priority_queue_remove",
+  description="Remove an unstarted listener priority request by RID",
+  usage="listener_priority_queue_remove <rid>",
+  fun(arg) -> begin
+    rid = string.trim(arg)
+    q = listener_priority_queue.queue()
+    matches = list.filter(fun(r) -> "#{request.id(r)}" == rid, q)
+    if list.length(matches) == 0 then "NOT_FOUND" else
+      list.iter(fun(r) -> listener_priority_queue.remove(r), matches)
+      list.iter(fun(r) -> request.destroy(r), matches)
+      "OK"
+    end
+  end
+)
+server.register(
+  "operator_priority_queue_remove",
+  description="Remove an unstarted operator priority request by RID",
+  usage="operator_priority_queue_remove <rid>",
+  fun(arg) -> begin
+    rid = string.trim(arg)
+    q = operator_priority_queue.queue()
+    matches = list.filter(fun(r) -> "#{request.id(r)}" == rid, q)
+    if list.length(matches) == 0 then "NOT_FOUND" else
+      list.iter(fun(r) -> operator_priority_queue.remove(r), matches)
+      list.iter(fun(r) -> request.destroy(r), matches)
+      "OK"
+    end
   end
 )

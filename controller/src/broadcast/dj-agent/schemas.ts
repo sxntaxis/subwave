@@ -10,10 +10,12 @@ import * as session from '../session.js';
 import * as dj from '../../llm/dj.js';
 import { modelTolerant } from '../../llm/sdk.js';
 import { autoVoiceAllowed } from '../voice-policy.js';
+import { musicalDirectionEnabled, musicalDirectorV2Enabled, directorV3Enabled } from './music-direction.js';
 import { SEED_NOT_A_PICK_CLAUSE } from '../../util/pick-seed.js';
 import { instruction } from '../../llm/dj.js';
 import { MUSICAL_REASON_UNAVAILABLE, EDITORIAL_LEANINGS_FIELDS, type AgenticLeaningsOption } from './leanings-review.js';
 import { pickNoteLanguage, pickNoteLanguageClause, type PickNoteLanguage } from './pick-reason-language.js';
+import { DIRECTION_TEXT_LIMITS } from './music-direction-core.js';
 
 // Plain .nullable() fields, deliberately — GLM's malformed spellings of
 // "nothing" (the string "null", an omitted key, a double-JSON-encoded object)
@@ -29,7 +31,7 @@ export const PICK_SCHEMA = z.object({
   // a model cornered into committing with an empty tool result answered with it,
   // the run was discarded, and the slot fell to the pool picker. One shared
   // wording, in util/pick-seed.ts; don't inline a second copy here.
-  id: z.string().describe(`the exact song id returned by one of the discovery tools — never invent or compose ids. ${SEED_NOT_A_PICK_CLAUSE}`),
+  id: z.string().describe(`the exact song id returned by a discovery tool OR the preloaded lyrical evidence slate — never invent or compose ids. ${SEED_NOT_A_PICK_CLAUSE}`),
   reason: z.string().describe('internal scratchpad only — max 12 words, never shown to the listener; do not justify, just note what makes THIS pick a fresh step (a shift in energy/era/texture, or an artist genuinely new to the rotation), not a vibe label you would recycle pick after pick (e.g. "warmer, driving energy", never a repeated "mellow reflective step"). Default to actual flow; never mention Musical Leanings here. Only call a pick a "new artist" when it has no "artist_play_count"/"artist_last_played_days_ago"; "unaired" means this song is new to the station, not that its artist is. If the artist shows recent or frequent plays, describe the real reason instead (energy shift, texture, flow)'),
   // The standard Agentic discovery schema omits these diagnostic fields. They
   // remain in the base contract for callers that explicitly request them, and
@@ -65,7 +67,33 @@ export const PICK_SCHEMA_NO_FX = PICK_SCHEMA.extend({
 // so selection context cannot become DJ copy. Keep this wrapper because
 // constrained re-picks extend the plain schema before tolerance is applied.
 export function pickSchemaBase() {
-  return settings.effectsActive() ? PICK_SCHEMA : PICK_SCHEMA_NO_FX;
+  const model = settings.effectsActive() ? PICK_SCHEMA : PICK_SCHEMA_NO_FX;
+  if (!musicalDirectionEnabled()) return model;
+  // Nullable rather than optional: the strict Responses tool schema requires
+  // a stable required-key list. No direction is a valid cheap/obvious pick.
+  const directionModel = model.extend({
+    direction: z.object({
+      movement: z.string().max(DIRECTION_TEXT_LIMITS.movement).describe('compact musical chapter or movement, not a song list'),
+      destination: z.string().max(DIRECTION_TEXT_LIMITS.destination).describe('sonic territory to approach over the next 15–40 minutes'),
+      next: z.string().max(DIRECTION_TEXT_LIMITS.next).describe('one feasible gradual musical step, minimizing abrupt contrast'),
+      horizonMinutes: z.number().int().min(15).max(40),
+      energy: z.enum(['build','release','hold']).nullable().describe('Lift (build), hold or release; gradual long-range energy progression, not a BPM command'),
+    }).nullable().describe(directorV3Enabled()
+      ? 'Always null. The independent Director, not the track picker, owns movement seeding.'
+      : musicalDirectorV2Enabled()
+      ? 'Suggest only when there is no active movement and no human steering; otherwise null. The active show may end before the horizon.'
+      : 'Suggest only when there is no active movement or a human reroute demands replanning; otherwise null. Never override admin steering.'),
+  });
+  if (!musicalDirectorV2Enabled()) return directionModel;
+  return directionModel.extend({
+    development: z.object({
+      decision: z.enum(['continue','resolve','reroute']).describe('continue an established movement, resolve it deliberately, or reroute without overriding human authority'),
+      next: z.string().max(DIRECTION_TEXT_LIMITS.next).describe('the newly useful next musical step after this specific candidate airs'),
+      alternate: z.string().max(DIRECTION_TEXT_LIMITS.alternate).describe('a credible alternative future direction that remains available, not a predetermined track'),
+    }).nullable().describe(directorV3Enabled()
+      ? 'Always null. Independent Director reviews, never track picks, own continue/resolve/reroute.'
+      : 'Only for an existing autonomous movement, and only after considering at least two plausible continuations. Null otherwise. Human steering always wins.'),
+  });
 }
 
 export function pickSchema() {
@@ -207,8 +235,20 @@ export function requestSchema() {
     // and repickRequestFromSeen's comment records the same id-copied-from-the-
     // session-turn signature. requestSystem() says it in prose; the field
     // description is what travels to every provider as the output contract.
-    id: z.string().nullable().describe(`the exact song id returned by one of the discovery tools — never invent or compose ids. ${SEED_NOT_A_PICK_CLAUSE} Null ONLY when kind is "chat"`),
+    id: z.string().nullable().describe(`the exact song id returned by a discovery tool OR the preloaded lyrical evidence slate — never invent or compose ids. ${SEED_NOT_A_PICK_CLAUSE} Null ONLY when kind is "chat"`),
     ack: z.string().describe('short on-air acknowledgement of the listener, in character — max 20 words; no "thank you for listening" or self-intros'),
+    // The request DJ performs semantic intent recognition IN its existing
+    // selection call. The controller automatically retrieves lyric evidence
+    // and requires a grounded second pass before queueing a thematic choice.
+    lyrical_mode: z.enum(['required', 'supporting', 'none'])
+      .describe('Classify lyrical SUBJECT MATTER, not sound. Required for words/story/theme requests (including indirect and figurative language); supporting for mixed sonic+lyrical requests; none for artist/title, genre, mood, ambience, sound-only and chat.'),
+    lyrical_subject: z.string().nullable()
+      .describe('Concise subject addressed by the lyrics, if requested; null when lyrical_mode is none. Do not guess song titles.'),
+    lyrical_concepts: z.array(z.string())
+      .describe('Up to six varied, subject-specific search concepts YOU formulate for any lyrical request: synonyms, related expressions, relevant metaphors and multilingual terms. Never require a hard-coded dictionary. These are retrieval hints, not proof.'),
+    lyrical_basis: z.enum(['central', 'contextual', 'incidental', 'unsupported', 'not_applicable'])
+      .describe('For a lyric-evidence slate, independently judge whether the actual quoted lyrical passages make the topic central, meaningfully contextual, incidental, or unsupported. Metadata, genre and vector similarity are NOT lyrical proof. For other requests use not_applicable.'),
+    lyrical_reading: z.string().describe('A specific short PRIVATE interpretation of what the candidate lyrics express and how they address the request; no lyric quotations. For non-lyrical requests use empty string.'),
   });
   // `kind` is REQUIRED and non-nullable, so coerceModelPayload deliberately
   // leaves it alone when the model omits it ("modelTolerant's fallbacks handle
@@ -216,7 +256,7 @@ export function requestSchema() {
   // pre-existing, already-safe behaviour from before this field existed. Same
   // precedent as REQUEST_SCHEMA_TOLERANT (llm/internal/prompts/request.ts) and
   // skills/_agent.ts's `segment`.
-  const tolerant = { objectFallbacks: { kind: 'track' } };
+  const tolerant = { objectFallbacks: { kind: 'track', lyrical_mode: 'none', lyrical_subject: null, lyrical_concepts: [], lyrical_basis: 'not_applicable', lyrical_reading: '' } };
   // Station voice off (settings.tts.enabled): no spoken intro can air, so the
   // field leaves the contract entirely rather than being written and dropped —
   // the request-path counterpart of runTrackEvent forcing wantLink=false, on
@@ -389,12 +429,20 @@ export function pickSystem(
   // budget was for. promptDiscoverySteps() takes the MINIMUM across the legs
   // that could run, because this prompt is built before failover picks one and
   // over-promising is the more expensive way to be wrong.
-  const rounds = dj.promptDiscoverySteps();
+  const expandedPicker = process.env.SUBWAVE_MI_EXPANDED_PICKER === '1';
+  const rounds = dj.promptDiscoverySteps(expandedPicker);
+  const trajectoryEditorial = process.env.SUBWAVE_MUSIC_DIRECTION_V1 === '1'
+    && process.env.SUBWAVE_MUSIC_DIRECTOR_V2 === '1'
+    && process.env.SUBWAVE_MUSIC_TRAJECTORY_V1 === '1';
+  const musicEvidence = process.env.SUBWAVE_MUSIC_EVIDENCE_V2 === '1'
+    ? `\n\n${instruction('picker', 'music-evidence-v2')}`
+      + (expandedPicker
+        ? `\n\n${instruction('picker', trajectoryEditorial ? 'music-evidence-expanded-trajectory' : 'music-evidence-expanded')}` : '') : '';
   const findingCandidates = nativeShortlist
     ? 'The controller has already built a Track Shortlist under the station guards. Choose exactly one supplied id; do not request or invent candidates.'
     : rounds > 1
-      ? instruction('picker', 'finding-candidates-multi', { rounds })
-      : instruction('picker', 'finding-candidates');
+      ? instruction('picker', trajectoryEditorial ? 'finding-candidates-multi-trajectory' : 'finding-candidates-multi', { rounds })
+      : instruction('picker', trajectoryEditorial ? 'finding-candidates-trajectory' : 'finding-candidates');
   // Order is for prompt caching (subwave-brain #30). Providers cache a byte-
   // identical prefix of the request, and the system prompt sits ahead of the
   // messages (where the tool definitions fall varies: Anthropic sends them
@@ -414,7 +462,7 @@ ${dj.PICKER_CRITERIA}${nativeShortlist ? '' : `\n\n${instruction('picker', 'simi
 
 ${instruction('picker', nativeShortlist ? 'shortlist-listener-text' : 'listener-requests', { listenerText: LISTENER_TEXT_CLAUSE })}
 
-${findingCandidates}
+${findingCandidates}${musicEvidence}
 
 ${pickerPersonaLine(persona)}${djModeLine}${dj.effectsGuidance()}${pickNoteLanguageClause(noteLanguage === undefined ? pickNoteLanguage(persona) : noteLanguage, nativeShortlist ? '"musicalReason"' : 'the "reason" field')}${showLine}${musicLean}${playlistLean}${editorialLeaningsPrompt}`;
 }

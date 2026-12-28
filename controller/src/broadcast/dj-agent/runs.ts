@@ -7,6 +7,7 @@ import * as library from '../../music/library.js';
 import * as mix from '../../music/mix.js';
 import * as journey from '../../music/journey.js';
 import { journeyDestinationIds, type JourneyShow } from '../../music/journey-destination.js';
+import { validJourneyWaypoint, type JourneyWaypoint } from '../../music/journey-binding.js';
 import { shiftOnsetMs } from '../../music/silence-trim.js';
 import { energyForDaypart } from '../../context.js';
 
@@ -31,7 +32,7 @@ interface RunState {
   key: string | null;
   remaining: number;
   showKey: string;
-  waypoints?: number[][];
+  waypoints?: JourneyWaypoint[];
   step?: number;
 }
 let runState: RunState | null = null;
@@ -46,7 +47,7 @@ let lastPickShowKey: string | null = null;
 // caller can say so in the booth.
 interface RunStep {
   rankTarget: { bpm: number | null; key: string | null } | null;
-  audioWaypoint: number[] | null;
+  audioWaypoint: JourneyWaypoint | null;
   endedForShow?: boolean;
 }
 
@@ -69,11 +70,15 @@ const JOURNEY_DEST_PROBE_LIMIT = JOURNEY_DEST_SAMPLE * 25;
 
 // Consume the next waypoint from a run (clamped to the last one), advancing the
 // step cursor. null when the run carries no journey.
-function takeWaypoint(rs: RunState): number[] | null {
+function takeWaypoint(rs: RunState): JourneyWaypoint | null {
   if (!rs.waypoints || rs.waypoints.length === 0) return null;
   const idx = Math.min(rs.step ?? 0, rs.waypoints.length - 1);
   rs.step = idx + 1;
-  return rs.waypoints[idx];
+  const waypoint = rs.waypoints[idx];
+  if (!validJourneyWaypoint(waypoint, journey.currentJourneyBinding())) {
+    delete rs.waypoints; delete rs.step; return null;
+  }
+  return waypoint;
 }
 
 // Overlay a sonic journey on a freshly-started run. The destination is the

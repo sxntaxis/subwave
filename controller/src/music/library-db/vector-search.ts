@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
-import { getDbNonce, requireDb } from './handle.js';
+import { getDb, getDbNonce, requireDb } from './handle.js';
+import { acousticGeneration, sameAcousticGeneration } from './acoustic-generation.mjs';
 import type { KnnHit, KnnOpts } from './vectors.js';
 
 interface Pending {
@@ -7,6 +8,7 @@ interface Pending {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   nonce: string;
+  acoustic: ReturnType<typeof acousticGeneration> | null;
 }
 
 let worker: Worker | null = null;
@@ -39,7 +41,10 @@ function searchWorker(): Worker {
     pending.delete(message.id);
     clearTimeout(job.timer);
     if (message.error) job.reject(new Error(message.error));
-    else job.resolve(job.nonce === getDbNonce() ? message.hits ?? [] : []);
+    else {
+      const db = getDb();
+      job.resolve(db && job.nonce === getDbNonce() && (!job.acoustic || sameAcousticGeneration(job.acoustic, acousticGeneration(db))) ? message.hits ?? [] : []);
+    }
     if (!pending.size) next.unref();
   });
   next.on('error', error => { if (worker === next) closeVectorSearch(error instanceof Error ? error : new Error(String(error))); });
@@ -54,16 +59,19 @@ export function searchKnnAsync(
   k: number,
   opts: KnnOpts = {},
 ): Promise<KnnHit[]> {
-  const path = requireDb().name;
+  const db = requireDb();
+  const path = db.name;
+  const acoustic = table === 'track_audio_vectors' ? acousticGeneration(db) : null;
+  if (acoustic && (!acoustic.table || (acoustic.kind !== 'legacy' && typeof query !== 'string'))) return Promise.resolve([]);
   if (pending.size >= 32) return Promise.reject(new Error('Vector search is busy'));
   const next = searchWorker();
   next.ref();
   return new Promise((resolve, reject) => {
     const id = ++sequence;
     const timer = setTimeout(() => closeVectorSearch(), 45_000);
-    pending.set(id, { resolve, reject, timer, nonce: getDbNonce() });
+    pending.set(id, { resolve, reject, timer, nonce: getDbNonce(), acoustic });
     next.postMessage({
-      id, path, table, k,
+      id, path, table, k, acoustic,
       seed: typeof query === 'string' ? query : null,
       vector: typeof query === 'string' ? null : Array.from(query),
       excludeIds: [...opts.excludeIds ?? []],

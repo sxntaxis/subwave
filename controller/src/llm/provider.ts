@@ -41,3 +41,4 @@ export type { EmbeddingCfg, EmbeddingTextPrefixes } from './internal/provider/em
 export { planModels, planSession } from './internal/provider/chatgpt-plan.js';
 
 export { sentAwayFromVendor } from './internal/provider/capabilities.js';
+export { createClaudeAgentModel, CLAUDE_AGENT_MODELS } from './internal/provider/claude-agent-model.js';

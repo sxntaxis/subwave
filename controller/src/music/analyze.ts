@@ -26,6 +26,8 @@ import {
   SYSTEMIC_FAILURE_RUN,
   tailVocalBackfillAvailable,
 } from './analyze-capability.js';
+import { acousticGeneration } from './library-db/acoustic-generation.mjs';
+import { clap2MissingIds, createClap2AnalysisRuntime } from './clap2-analysis-runtime.js';
 import { probeListenerCount } from '../broadcast/listeners.js';
 import { sweepKeepLastFromDisk } from '../broadcast/pick-stems.js';
 import {
@@ -47,6 +49,8 @@ export interface AnalyzeOptions {
   // Widen to tracks with bpm/key but no CLAP vector; defaults from
   // ANALYZE_AUDIO_EMBEDDING.
   audioBackfill?: boolean;
+  // Only a trusted change source may supply these IDs. No broad freshness scan.
+  clap2ChangedIds?: readonly string[];
   // Widen to tracks with vocal_ranges_json NULL. Demucs is expensive and opt-in;
   // defaults from ANALYZE_VOCAL_ACTIVITY / settings.audio.vocalActivity.
   vocalBackfill?: boolean;
@@ -434,6 +438,15 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     return { available: false, backend: 'none', analyzed: 0, failed: 0, scope: 0, audioEmbedded: 0, vocalAnalyzed: 0 };
   }
   const backend = analyzer.backendLabel();
+  const acoustic = acousticGeneration(db.requireDb());
+  const legacy = acoustic.kind === 'legacy';
+  const clap2Wanted = acoustic.kind === 'clap2' && (opts.audioBackfill ?? audioBackfillDefault());
+  const clap2Run = clap2Wanted ? createClap2AnalysisRuntime(db.requireDb()) : null;
+  if (clap2Wanted && !clap2Run) logEvent('warning', 'CLAP2 incremental source/encoder configuration unavailable; no legacy fallback');
+  if (clap2Run) {
+    const revisions = await clap2Run.reconcile();
+    logEvent(revisions.deferred || revisions.missingFromSource ? 'warning' : 'info', `CLAP2 source revisions: ${JSON.stringify(revisions)}`);
+  }
   logEvent('info', `Audio engine: ${backend}`);
 
   // Resolved up front so a --re-analyze not redoing vocal preserves existing
@@ -509,7 +522,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   const audioWanted = opts.audioBackfill ?? audioBackfillDefault();
   const audioDecision = backfillDecision({
     dimension: 'audio',
-    wanted: audioWanted,
+    wanted: legacy && audioWanted,
     capable: analyzer.audioEmbeddingAvailable(),
     error: analyzer.audioEmbeddingError(),
     backend,
@@ -525,6 +538,22 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   } else if (audioDecision.notice && !reAnalyzeScope && !plan) {
     // Warn on a broken model (operator-clearable), info when it was never built.
     logEvent(analyzer.audioEmbeddingError() ? 'warning' : 'info', audioDecision.notice);
+  }
+
+  const clap2Selected = new Set<string>();
+  if (clap2Run && !reAnalyzeScope) {
+    const scoped = fixedScope ? new Set(fixedScope) : null;
+    const changed = (opts.clap2ChangedIds ?? []).filter(id => (!scoped || scoped.has(id)) && db.getTrack(id));
+    const candidates = [...new Set([...changed, ...clap2MissingIds(db.requireDb(), fixedScope, cap)])];
+    const seen = new Set(ids);
+    for (const id of candidates) {
+      if (!seen.has(id)) {
+        if (cap && ids.length >= cap) continue;
+        ids = [...ids, id];
+        seen.add(id);
+      }
+      clap2Selected.add(id);
+    }
   }
 
   // Vocal backfill: same idea, same two gates, for tracks missing vocal-activity
@@ -702,6 +731,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     }
     pendingFailureStamps = [];
   };
+  let clap2Deferred = 0;
   let audioEmbedded = 0;
   let vocalAnalyzed = 0;
   // Only the quiet-clock state lives here, so it carries across tracks.
@@ -740,6 +770,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     kind: 'analyzed';
     audioEmbedded: boolean;
     vocalAnalyzed: boolean;
+    clap2OnlyDeferred?: boolean;
   };
 
   const allocateStems = (id: string): string | undefined => {
@@ -917,7 +948,11 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     const want = planned.get(id);
     const embeddingOnly = want
       ? want.embeddingOnly
-      : analysisModeForTrack(id, fullAnalysisIds, audioBackfill) === 'embedding-only';
+      : analysisModeForTrack(id, fullAnalysisIds, audioBackfill || clap2Selected.has(id)) === 'embedding-only';
+    if (embeddingOnly && clap2Selected.has(id) && clap2Run) {
+      const result = await clap2Run(id);
+      return { kind: 'analyzed', audioEmbedded: result === 'stored', vocalAnalyzed: false, clap2OnlyDeferred: result !== 'stored' };
+    }
     let localPath: string | null = null;
     let localComplete: boolean | undefined;
 
@@ -939,7 +974,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
       // embed:true lazy-loads CLAP on the backend; omitted when audio is off so
       // it keeps its env-driven default.
       // A planned track says CLAP on or off explicitly (false = no CLAP for it).
-      const embed = want ? want.clap : audioBackfill ? true : undefined;
+      const embed = !legacy ? false : want ? want.clap : audioBackfill ? true : undefined;
       const vocalWantedHere = want ? want.vocal : vocalBackfill;
       // Lyric-first vocal ranges (#1125), before spending a Demucs separation.
       const lyricVocal = await lyricVocalFor(id, vocalWantedHere);
@@ -1029,7 +1064,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
         }
       }
       let storedAudio = false;
-      if (a.audioEmbedding && a.audioEmbedding.length === db.AUDIO_EMBEDDING_DIM) {
+      if (legacy && a.audioEmbedding && a.audioEmbedding.length === db.AUDIO_EMBEDDING_DIM) {
         try {
           db.upsertTrackAudioVector(id, a.audioEmbedding);
           if (!audioMetaStamped) {
@@ -1040,6 +1075,11 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
         } catch (err: any) {
           console.error(`[analyze] ${id} audio-vector write failed: ${err?.message || err}`);
         }
+      }
+      if (clap2Selected.has(id) && clap2Run) {
+        const result = await clap2Run(id);
+        storedAudio = result === 'stored';
+        if (!storedAudio) clap2Deferred += 1;
       }
       return { kind: 'analyzed', audioEmbedded: storedAudio, vocalAnalyzed: storedVocal };
     } finally {
@@ -1055,12 +1095,16 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   ): Promise<void> => {
     if (outcome.status === 'fulfilled') {
       if (outcome.value.kind === 'analyzed') {
-        analyzed += 1;
+        if (outcome.value.clap2OnlyDeferred) {
+          clap2Deferred += 1;
+        } else analyzed += 1;
         if (outcome.value.audioEmbedded) audioEmbedded += 1;
         if (outcome.value.vocalAnalyzed) vocalAnalyzed += 1;
         // A success proves the buffered failures were about their files.
-        flushFailureStamps();
-        consecutiveFailures = 0;
+        if (!outcome.value.clap2OnlyDeferred) {
+          flushFailureStamps();
+          consecutiveFailures = 0;
+        }
       }
     } else {
       failed += 1;
@@ -1100,8 +1144,10 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   const requestedConcurrency = wholeFileLane
     ? Math.min(config.analyzer.wholeFileConcurrency, analyzer.wholeFileConcurrency() ?? config.analyzer.wholeFileConcurrency)
     : config.analyzer.concurrency;
-  const effectiveConcurrency = backend === 'sidecar' ? requestedConcurrency : 1;
-  if (backend === 'local' && requestedConcurrency > 1) {
+  const effectiveConcurrency = backend === 'sidecar' && !clap2Run ? requestedConcurrency : 1;
+  if (clap2Run && requestedConcurrency > 1) {
+    logEvent('info', 'CLAP2 incremental jobs are single-flight; analysis pass runs serially');
+  } else if (backend === 'local' && requestedConcurrency > 1) {
     logEvent(
       'info',
       `ANALYZE_CONCURRENCY=${requestedConcurrency} applies to HTTP sidecars; local ANALYZE_PYTHON remains single-flight`,
@@ -1111,11 +1157,12 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   if (effectiveConcurrency === 1) {
     // One-ahead prefetch, rejections settled immediately so none floats as an
     // unhandled rejection during the compute window.
-    let inflight: Prefetch | null = prefetch(ids[0]);
+    const prefetchFor = (id: string) => clap2Selected.has(id) && !fullAnalysisIds.has(id) ? null : prefetch(id);
+    let inflight: Prefetch | null = prefetchFor(ids[0]);
     for (let i = 0; i < ids.length; i++) {
       await waitForQuiet(quietGate, { done: i, total: ids.length });
       const current = inflight;
-      inflight = i + 1 < ids.length ? prefetch(ids[i + 1]) : null;
+      inflight = i + 1 < ids.length ? prefetchFor(ids[i + 1]) : null;
       let outcome: DispatchOutcome<TrackWorkResult>;
       try {
         outcome = { status: 'fulfilled', value: await runTrack(ids[i], current ?? undefined) };
@@ -1196,6 +1243,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     );
   }
 
+  if (clap2Deferred) logEvent('warning', `CLAP2: ${clap2Deferred} incremental jobs deferred; acoustic evidence not published`);
   logEvent(
     'success',
     `Audio analysed — ${analyzed.toLocaleString('en-GB')} tracks` +

@@ -5,7 +5,7 @@ import { definePickerTool } from '../defs.js';
 
 export default definePickerTool({
   name: 'recentByArtist',
-  build: ({ collect, candidateLimit, emptyResult }) => tool({
+  build: ({ collectAsync, candidateLimit, emptyResult }) => tool({
     description: 'A named artist\'s newest releases in the library, latest first; use for "latest"/"newest" asks (topSongsByArtist ranks by popularity). [] when the artist isn\'t in the library. Newest in the library, not necessarily their newest release: never call it their newest song on air.',
     inputSchema: z.object({ artist: z.string() }),
     // Strict locks need a wider shelf; collect keeps release order through the
@@ -13,8 +13,8 @@ export default definePickerTool({
     execute: async ({ artist }) => {
       try {
         const list = await subsonic.getRecentSongsByArtist(artist, { albums: candidateLimit(2), count: candidateLimit(6) });
-        // Single-artist by design — opt out of collect()'s per-artist cap.
-        const out = collect(list, 8, { maxPerArtist: Infinity, order: 'source' });
+        // Single-artist by design — opt out of collectAsync()'s per-artist cap.
+        const out = await collectAsync(list, 8, { maxPerArtist: Infinity, order: 'source' });
         return out.length ? out : emptyResult(list.length, 'that artist has no releases in the library — choose from your other tool results this round');
       }
       catch (err) { return { error: (err as Error).message }; }

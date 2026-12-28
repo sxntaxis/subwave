@@ -84,7 +84,7 @@ export function createAudibleLyricsClock(): AudibleLyricsClock {
       // A normal browser callback can arrive between decoder ticks: don't
       // classify each small stationary sample as a stall.
       if (!playing || (monoAdvance >= 600 && mediaAdvance < 0.04)) stalled = true;
-      else if (mediaAdvance >= 0.04) stalled = false;
+      else if (mediaAdvance > 0) stalled = false;
       let position = Math.max(0, anchorPosition! + (media - anchorMedia) * 1000);
       // Distinguish server metadata correction from a *real* decoder stall.
       // If 2s elapsed on the monotonic clock but only 0s of audio was consumed,
@@ -95,7 +95,9 @@ export function createAudibleLyricsClock(): AudibleLyricsClock {
       const mediaLag = anchorMono === null ? 0 : Math.max(0,
         monoMs - anchorMono - (media - anchorMedia) * 1000);
       const error = station === null ? null : station - position;
-      if (error !== null && mediaAdvance >= 0.04 && playing && !stalled) {
+      // RAF samples usually advance by 16ms. Requiring >=40ms per sample
+      // prevented timestamp correction at normal frame rates indefinitely.
+      if (error !== null && mediaAdvance > 0 && playing && !stalled) {
         const residual = error - mediaLag;
         // Up to 0.85 seconds of metadata correction per healthy audio second.
         // This is deliberately bounded; decoded sound is never skipped/seeked.

@@ -31,6 +31,8 @@ export interface PlayerAudio {
    *  the shell that renders the element attaches it, and it must use this
    *  rather than audioRef so the hook sees a remount (see usePlayer). */
   attachAudio: (el: HTMLAudioElement | null) => void;
+  /** The mounted <audio> element (state, so consumers re-render on a remount). */
+  audioElement: HTMLAudioElement | null;
   tunedIn: boolean;
   status: PlayerStatus;
   volume: number;
@@ -100,6 +102,7 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   const feed = useStationFeed({ leadTrimMs });
   const {
     audioRef,
+    audioElement,
     attachAudio,
     tunedIn,
     playbackState,
@@ -220,10 +223,10 @@ export function PlayerCoreProvider({ children }: { children: ReactNode }) {
   const { latencyMs, quality } = signal;
   const audioValue = useMemo<PlayerAudio>(
     () => ({
-      audioRef, attachAudio, tunedIn, status, volume, muted, idleStopped, offline,
+      audioRef, audioElement, attachAudio, tunedIn, status, volume, muted, idleStopped, offline,
       signal: { latencyMs, quality },
     }),
-    [audioRef, attachAudio, tunedIn, status, volume, muted, idleStopped, offline, latencyMs, quality],
+    [audioRef, audioElement, attachAudio, tunedIn, status, volume, muted, idleStopped, offline, latencyMs, quality],
   );
 
   return (

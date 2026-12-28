@@ -32,6 +32,8 @@ export interface Player {
    *  it keeps audioRef on the live node AND tells the hook when that node is replaced
    *  so the media listeners re-attach (#1232). Stable identity. */
   attachAudio: (el: HTMLAudioElement | null) => void;
+  /** The mounted <audio> element, mirrored into state so lyrics can read its media clock. */
+  audioElement: HTMLAudioElement | null;
   tunedIn: boolean;
   playbackState: MediaSessionPlaybackState;
   status: PlayerStatus;
@@ -445,5 +447,5 @@ export function usePlayer({ initialVolume = 1, opusEnabled = null, bufferSeconds
     }
   };
 
-  return { audioRef, attachAudio, tunedIn, playbackState, status, volume, setVolume, tune, play, pause, stop, toggleMute, muted: volume === 0, idleStopped };
+  return { audioRef, audioElement: audioEl, attachAudio, tunedIn, playbackState, status, volume, setVolume, tune, play, pause, stop, toggleMute, muted: volume === 0, idleStopped };
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 // Subsonic API client for Navidrome. Salt+token auth, never plaintext.
 
+import { normalizeNavidromeLyrics, type DisplayLyrics } from './lyrics-display.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { extname, isAbsolute, resolve, sep } from 'node:path';
@@ -830,6 +831,16 @@ export async function getLyrics(songId, { signal }: { signal?: AbortSignal } = {
     if (signal?.aborted) throw err;
     return '';
   }
+}
+
+// Full Navidrome lyric document for the current-airing listener view.
+// Keep provider credentials on the controller. Errors propagate to the endpoint
+// as unavailability, never as a misleading empty transcript.
+export async function getDisplayLyrics(songId: string): Promise<DisplayLyrics | null> {
+  // OpenSubsonic songLyrics v2 is opt-in; v1 sources still return their
+  // existing line/plain payload. Never fabricate cues when absent.
+  const raw = await call('getLyricsBySongId', { id: songId, enhanced: 'true' });
+  return normalizeNavidromeLyrics(songId, raw);
 }
 
 // Timed lyrics, preserving the per-line offsets getLyrics() drops (#1125) —

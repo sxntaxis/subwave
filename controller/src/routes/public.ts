@@ -9,6 +9,7 @@ import * as subsonic from '../music/subsonic.js';
 import { fetchCover } from '../music/cover-art.js';
 import { cachedCoverUsable, coverCacheable, coverCacheControl, COVER_MISSING_HEADER } from '../music/cover-policy.js';
 import { QueueTimeoutError } from '../util/fifo-limiter.js';
+import { getDisplayLyricsCached } from '../music/display-lyrics-cache.js';
 import * as library from '../music/library.js';
 import * as blocklist from '../music/blocklist.js';
 import * as settings from '../settings.js';
@@ -214,6 +215,35 @@ router.get('/persona-avatar/:id', async (req, res) => {
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'public, max-age=60');
     res.send(TRANSPARENT_PNG);
+  }
+});
+
+// Word-timed display lyrics (sxntax skin) for the current airing only; upstream's line-level GET /lyrics/current is untouched. Never expose a general Navidrome song lookup to
+// the public frontend: a stale ID must not retrieve a different library track.
+router.get('/lyrics/display', requireStationAuth, async (req, res) => {
+  const songId = typeof req.query.songId === 'string' ? req.query.songId : '';
+  if (!/^[\w-]{1,64}$/.test(songId)) return res.status(400).json({ error: 'invalid song' });
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const current = await queue.getNowPlaying();
+    if (!current?.subsonic_id || current.subsonic_id !== songId) {
+      return res.status(409).json({ error: 'song is not currently on air' });
+    }
+    const document = await getDisplayLyricsCached(
+      songId,
+      () => subsonic.getDisplayLyrics(songId),
+    );
+    // The upstream request can finish after a transition. Recheck before
+    // delivering text, rather than publishing an already-departed recording.
+    const stillCurrent = await queue.getNowPlaying();
+    if (stillCurrent?.subsonic_id !== songId) {
+      return res.status(409).json({ error: 'song is no longer on air' });
+    }
+    return res.json({ songId, document });
+  } catch (err) {
+    // Don't log the lyric document, credentials, or provider request URL.
+    queue.log('warn', `/lyrics/display unavailable: ${err instanceof Error ? err.name : 'Error'}`);
+    return res.status(503).json({ error: 'lyrics temporarily unavailable' });
   }
 });
 

@@ -28,6 +28,8 @@ export default defineConfig([
     'public/sw.js',
     // Vendored Liquid Glass (components/liquid-glass/README.md): kept verbatim.
     'components/liquid-glass/**',
+    // Vendored YouLyPlus renderer (components/skins/sxntax/lyrics/vendor/): kept verbatim.
+    'components/skins/sxntax/lyrics/vendor/**',
   ]),
 
   // Strict styling rules — scoped to TypeScript files only so PR1 lands with

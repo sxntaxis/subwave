@@ -1,7 +1,9 @@
-/** Deliver an already persisted semantic decision without starting an inference run. */
+/** SubWave client for Maestro metadata and certified evidence. */
 import { createConnection } from 'node:net';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { envStr } from '../../util/env.js';
 import { SEMANTIC_MOOD_IDS } from './contract-v2.js';
 
 export const MaestroDecision = z.object({
@@ -45,6 +47,19 @@ export class MaestroRequestError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
   }
+}
+
+export function usesMaestroSemanticBackend(): boolean {
+  const backend = envStr('SUBWAVE_SEMANTIC_BACKEND', 'coyote');
+  if (backend === 'coyote') return false;
+  if (backend !== 'maestro-luna') throw new Error(`unknown semantic backend: ${backend}`);
+  return true;
+}
+
+export function configuredMaestroSocket(): string {
+  const socket = envStr('SUBWAVE_MAESTRO_SOCKET_PATH', '');
+  if (!isAbsolute(socket)) throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro socket is not configured');
+  return socket;
 }
 
 async function request(socketPath: string, operation: string, payload: Record<string, unknown>,
@@ -106,6 +121,10 @@ export async function handOffMaestroDecision(socketPath: string, decision: z.inf
 
 export async function resolveMaestroTrack(socketPath: string, locator: Record<string, unknown>) {
   return Track.parse(await request(socketPath, 'track.resolve', { track: locator }));
+}
+
+export function readMaestroDiscogs400(socketPath: string, ids: string[], timeoutMs: number): Promise<unknown> {
+  return request(socketPath, 'discogs400.read', { ids }, timeoutMs);
 }
 
 export async function readMaestroMood(socketPath: string, locator: Record<string, unknown>) {

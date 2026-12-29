@@ -1484,6 +1484,15 @@ files. SubWave updates its mirror only after confirmation. Retry an uncertain
 request with the same `Idempotency-Key`; start a new operation after a
 confirmed rollback. The default Coyote mode retains both existing routes.
 
+The optional `SUBWAVE_DISCOGS400_CONTEXT=1` finalist comparison also uses
+the selected backend. With `maestro-luna`, `discogs400.read` requires an
+approved v2 catalogue and pinned generation on the Maestro socket.
+Only complete profiles certified for the current file and exact Navidrome
+alias feed the same five-window context and predecessor comparison. If
+Maestro has no usable evidence, the picker keeps its base comparison.
+There is no Coyote fallback in Maestro mode. The default uses the existing
+Coyote IPC request with the same 1.5-second deadline.
+
 The isolated path covers basic arrivals without a prepared bundle. Qualifying
 production evidence refresh for later revisions, richer evidence, the provider
 credential mount, and the other Coyote maintenance callers is separate. Do not

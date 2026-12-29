@@ -10,6 +10,7 @@ import { SemanticInputTrackSchema, sha256Text, stableJson, type SemanticTrackRes
 import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch, type LunaInvoke } from './luna-codex.js';
 import {
   handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, readMaestroArrivalFacts, resolveMaestroTrack,
+  usesMaestroSemanticBackend,
 } from './maestro-handoff.js';
 
 const Sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -238,13 +239,6 @@ export function openLunaProducer(options: {
     }
   }
   return { batch, close: () => db.close() };
-}
-
-export function usesMaestroSemanticBackend(): boolean {
-  const backend = envStr('SUBWAVE_SEMANTIC_BACKEND', 'coyote');
-  if (backend === 'coyote') return false;
-  if (backend !== 'maestro-luna') throw new Error(`unknown semantic backend: ${backend}`);
-  return true;
 }
 
 export function configuredLunaProducer() {

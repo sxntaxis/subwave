@@ -12,6 +12,7 @@ import {
   applyEraYearEvent, applyLikeChange, applyTagEvent, libraryKeys,
 } from './queries';
 import {
+  AdminResponseError,
   adminJson,
   useQueryErrorToast,
   type AdminFetch,
@@ -488,20 +489,27 @@ export function LibraryProvider({
 
   const cancelEdit = useCallback(() => { setEditingId(null); }, []);
 
+  const manualRequest = useRef<{ body: string; id: string } | null>(null);
   const saveManualTag = useCallback(async (
     track: Track, moods: string[], energy: string | null, applyToAlbum: boolean,
   ) => {
     setManualBusy(track.id);
+    const body = JSON.stringify({ id: track.id, moods, energy, applyToAlbum });
+    const request = manualRequest.current?.body === body ? manualRequest.current : {
+      body, id: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
+    };
+    manualRequest.current = request;
     try {
       const j = await adminJson<{ ok?: boolean; updated?: number; cleared?: boolean }>(
         adminFetch,
         '/library/manual-tag',
         {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: track.id, moods, energy, applyToAlbum }),
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': request.id },
+          body,
         },
       );
+      if (manualRequest.current === request) manualRequest.current = null;
       const cleared = !!j.cleared;
       const n = j.updated ?? 1;
       const scope = applyToAlbum ? `${n} album track${n === 1 ? '' : 's'}` : 'track';
@@ -511,6 +519,8 @@ export function LibraryProvider({
       applyTagEvent(qc, { track, moods, energy, cleared, applyToAlbum, source: 'manual' });
       reloadCoverage();
     } catch (err) {
+      if (err instanceof AdminResponseError && err.status >= 400 && err.status < 500 &&
+          manualRequest.current === request) manualRequest.current = null;
       notify.err(errorMessage(err));
     } finally {
       setManualBusy(null);

@@ -47,7 +47,8 @@ export class MaestroRequestError extends Error {
   }
 }
 
-async function request(socketPath: string, operation: string, payload: Record<string, unknown>): Promise<unknown> {
+async function request(socketPath: string, operation: string, payload: Record<string, unknown>,
+                       timeoutMs = 10_000): Promise<unknown> {
   const requestId = randomUUID();
   const frame = `${JSON.stringify({ version: 1, requestId, op: operation, ...payload })}\n`;
   if (Buffer.byteLength(frame) > MAX_MESSAGE_BYTES) throw new Error('Maestro request exceeds 1 MiB');
@@ -55,7 +56,7 @@ async function request(socketPath: string, operation: string, payload: Record<st
   connection.once('connect', () => connection.write(frame));
   const timeout = setTimeout(() => connection.destroy(
     new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro IPC deadline exceeded'),
-  ), 10_000);
+  ), timeoutMs);
   let received = Buffer.alloc(0);
   try {
     for await (const chunk of connection) {
@@ -112,6 +113,13 @@ export async function readMaestroMood(socketPath: string, locator: Record<string
     coyoteTrackId: z.string().min(1), path: z.string(), resolutionAuthority: z.string(),
     moods: z.array(z.enum(SEMANTIC_MOOD_IDS)),
   }).parse(await request(socketPath, 'mood.read', { track: locator }));
+}
+
+export async function setMaestroManualMoods(socketPath: string, batchId: string,
+                                            tracks: Record<string, unknown>[], moods: string[]) {
+  return z.object({
+    jobId: z.string().min(1), updated: z.number().int().nonnegative(),
+  }).parse(await request(socketPath, 'mood.manual_set', { batchId, tracks, moods }, 300_000));
 }
 
 export const MaestroArrivalFacts = z.object({

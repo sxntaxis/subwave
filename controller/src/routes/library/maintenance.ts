@@ -20,9 +20,9 @@ import * as settings from '../../settings.js';
 import * as embeddings from '../../music/embeddings.js';
 import { resolveEraYear } from '../../music/show-filter.js';
 import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
-import { persistCanonicalSemanticResult, readEditorialMoods, retagSemanticTrack } from '../../music/tag-library/semantic.js';
+import { randomUUID } from 'node:crypto';
+import { persistCanonicalSemanticResult, readEditorialMoods, retagSemanticTrack, writeEditorialMoods } from '../../music/tag-library/semantic.js';
 import { LunaError } from '../../music/semantic/luna-codex.js';
-import { usesMaestroSemanticBackend } from '../../music/semantic/luna-producer.js';
 import { MaestroRequestError } from '../../music/semantic/maestro-handoff.js';
 import * as coyote from '../../coyote/client.js';
 import { queue } from '../../broadcast/queue.js';
@@ -69,7 +69,8 @@ function editorialHttpStatus(err: unknown): number {
   if (!(err instanceof coyote.CoyoteError || err instanceof MaestroRequestError)) return 500;
   if (err.code === 'INVALID_REQUEST' || err.code === 'INVALID_MOOD' || err.code === 'INVALID_LOCATOR') return 400;
   if (err.code === 'IDENTITY_NOT_FOUND' || err.code === 'IDENTITY_AMBIGUOUS' || err.code === 'IDENTITY_DUPLICATE' || err.code === 'FORMAT_LIMITED') return 422;
-  if (err.code === 'MEDIA_UNVERIFIED') return 409;
+  if (['MEDIA_UNVERIFIED', 'EDITORIAL_ROLLED_BACK', 'EDITORIAL_STALE', 'EDITORIAL_BUSY'].includes(err.code)) return 409;
+  if (['EDITORIAL_UNAVAILABLE', 'EDITORIAL_RECOVERY_REQUIRED'].includes(err.code)) return 503;
   if (err.code === 'COYOTE_UNAVAILABLE' || err.code === 'COYOTE_TIMEOUT' || err.code === 'MAESTRO_UNAVAILABLE') return 503;
   return 500;
 }
@@ -706,12 +707,6 @@ router.post(
     const clearing = moods.length === 0;
 
     try {
-      if (usesMaestroSemanticBackend()) {
-        return res.status(503).json({
-          error: 'Manual MOOD editing is unavailable until Maestro album writes are qualified.',
-          code: 'MAESTRO_MANUAL_TAG_UNAVAILABLE',
-        });
-      }
       await library.load();
 
       // Subsonic first (carries albumId), library-db row as fallback.
@@ -730,9 +725,9 @@ router.post(
         if (!targets.length) return res.status(404).json({ error: 'album has no tracks' });
       }
 
-      // Coyote is the durable backend. It resolves + preflights the entire batch,
-      // journals the operation, writes MOOD safely, and rolls back partial writes.
-      const durable = await coyote.manualSetMoods(targets.map(coyote.locatorFromSong), moods);
+      const batchId = req.get('Idempotency-Key') ?? randomUUID();
+      // Update the SubWave mirror only after the entire durable batch commits.
+      const durable = await writeEditorialMoods(batchId, targets.map(t => coyote.locatorFromSong(t)), moods);
 
       for (const t of targets) {
         // An album sibling may be new to library-db; the row has to exist first.
@@ -778,7 +773,10 @@ router.post(
       });
     } catch (err) {
       queue.log('error', `/library/manual-tag failed: ${(err as Error).message}`);
-      res.status(editorialHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+      res.status(editorialHttpStatus(err)).json({
+        error: (err as Error).message,
+        code: err instanceof coyote.CoyoteError || err instanceof MaestroRequestError ? err.code : undefined,
+      });
     }
   },
 );

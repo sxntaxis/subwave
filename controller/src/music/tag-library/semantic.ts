@@ -9,7 +9,7 @@ import { isAbsolute } from 'node:path';
 import { envStr } from '../../util/env.js';
 import { configuredLunaProducer, usesMaestroSemanticBackend } from '../semantic/luna-producer.js';
 import { LunaError } from '../semantic/luna-codex.js';
-import { MaestroRequestError, readMaestroMood } from '../semantic/maestro-handoff.js';
+import { MaestroRequestError, readMaestroMood, setMaestroManualMoods } from '../semantic/maestro-handoff.js';
 
 export const SEMANTIC_PROVIDER_CALL_CAP = 110;
 
@@ -73,9 +73,19 @@ export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator) {
 
 export async function readEditorialMoods(locator: coyote.CoyoteTrackLocator) {
   if (!usesMaestroSemanticBackend()) return coyote.readMood(locator);
+  return readMaestroMood(editorialSocket(), { ...locator });
+}
+
+function editorialSocket(): string {
   const socket = envStr('SUBWAVE_MAESTRO_SOCKET_PATH', '');
   if (!isAbsolute(socket)) throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro socket is not configured');
-  return readMaestroMood(socket, { ...locator });
+  return socket;
+}
+
+export async function writeEditorialMoods(batchId: string, locators: coyote.CoyoteTrackLocator[], moods: string[]) {
+  if (!usesMaestroSemanticBackend()) return coyote.manualSetMoods(locators, moods);
+  const stable = locators.map(({ navidromeId, pathHint, recordingMbid }) => ({ navidromeId, pathHint, recordingMbid }));
+  return setMaestroManualMoods(editorialSocket(), batchId, stable, moods);
 }
 
 export async function runBoundedWorkers<T>(

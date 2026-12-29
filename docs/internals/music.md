@@ -1476,10 +1476,13 @@ completed materialization.
 
 In this mode, `/library/reconcile-track` reads the certified physical MOOD
 from Maestro before it updates SubWave's mirror. If the file is unavailable
-or differs from its certified revision, it leaves the mirror intact. Manual
-MOOD edits return `MAESTRO_MANUAL_TAG_UNAVAILABLE` until Maestro can qualify
-the single-track and album write contract; they never fall back to Coyote
-in Maestro mode. The default Coyote mode retains both existing routes.
+or differs from its certified revision, it leaves the mirror intact.
+`/library/manual-tag` sends the full resolved set to Maestro when the socket
+has manual writes enabled. Maestro stages and journals the batch, then
+commits every file revision together in its ledger or restores the published
+files. SubWave updates its mirror only after confirmation. Retry an uncertain
+request with the same `Idempotency-Key`; start a new operation after a
+confirmed rollback. The default Coyote mode retains both existing routes.
 
 The isolated path covers basic arrivals without a prepared bundle. Qualifying
 production evidence refresh for later revisions, richer evidence, the provider

@@ -24,6 +24,8 @@ export const MaestroDecision = z.object({
 
 const Track = z.object({
   track_id: z.string(),
+  current_path: z.string(),
+  resolution: z.string(),
   file_sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
 const PatchReceipt = z.object({
@@ -70,9 +72,7 @@ export async function handOffMaestroDecision(socketPath: string, decision: z.inf
   if (decision.outcome === 'UNRESOLVED_INSUFFICIENT_EVIDENCE') {
     return { state: 'UNRESOLVED_NO_PATCH' } as const;
   }
-  const track = Track.parse(await request(socketPath, 'track.resolve', {
-    track: { coyoteTrackId: decision.coyoteTrackId },
-  }));
+  const track = await resolveMaestroTrack(socketPath, { coyoteTrackId: decision.coyoteTrackId });
   if (track.track_id !== decision.coyoteTrackId) throw new Error('Maestro returned a different track ID');
   // The server owns the revision check so a retry of an already accepted
   // decision is still idempotent after its own patch changed the file hash.
@@ -86,4 +86,8 @@ export async function handOffMaestroDecision(socketPath: string, decision: z.inf
   }));
   if (receipt.patchId !== patchId) throw new Error('Maestro returned a different patch ID');
   return receipt;
+}
+
+export async function resolveMaestroTrack(socketPath: string, locator: Record<string, unknown>) {
+  return Track.parse(await request(socketPath, 'track.resolve', { track: locator }));
 }

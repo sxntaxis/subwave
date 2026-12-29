@@ -440,13 +440,19 @@ export function LibraryProvider({
   const retagTrack = useCallback(async (track: Track) => {
     setRetagging(track.id);
     try {
-      const j = await adminJson<{ moods?: string[]; energy?: string | null; untaggable?: boolean }>(
+      const j = await adminJson<{
+        moods?: string[]; energy?: string | null; untaggable?: boolean; pendingMaterialization?: boolean;
+      }>(
         adminFetch, '/library/retag', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(track),
         },
       );
+      if (j.pendingMaterialization) {
+        notify.info(`decision saved for “${track.title}” · waiting for Maestro to write the tags`);
+        return;
+      }
       flash(track.id);
       if (j.untaggable) {
         // No usable mood (#2283): the server left the track untagged, so it stays

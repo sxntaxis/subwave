@@ -20,7 +20,8 @@ import * as settings from '../../settings.js';
 import * as embeddings from '../../music/embeddings.js';
 import { resolveEraYear } from '../../music/show-filter.js';
 import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
-import { persistCanonicalSemanticResult } from '../../music/tag-library/semantic.js';
+import { persistCanonicalSemanticResult, retagSemanticTrack } from '../../music/tag-library/semantic.js';
+import { LunaError } from '../../music/semantic/luna-codex.js';
 import * as coyote from '../../coyote/client.js';
 import { queue } from '../../broadcast/queue.js';
 import {
@@ -488,7 +489,7 @@ router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
 });
 
 // Single-track refresh: resolve metadata → refresh SubWave runtime enrichment →
-// re-embed → ask Coyote for the frozen semantic decision and durable MOOD write.
+// re-embed → run the configured frozen semantic backend and request MOOD materialization.
 // Enrichment/embedding remain best-effort runtime work.
 router.post('/library/retag', requireAdmin, async (req, res) => {
   const id = req.body?.id;
@@ -497,7 +498,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     await library.load();
     let song = req.body || {};
     // The GUI row is presentation data and may omit Navidrome's path/MBID.
-    // Fetch exactly this song once so Coyote receives identity hints from the
+    // Fetch exactly this song once so the semantic backend receives identity hints from the
     // media server rather than treating browser metadata as file authority.
     let navSong: LibrarySong | null = null;
     try { navSong = await subsonic.getSong(id); } catch {}
@@ -641,9 +642,16 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       }
     }
 
-    // Coyote owns the durable semantic decision + file write. SubWave keeps
-    // its runtime-only energy and mirrors durable moods only after commit.
-    const semantic = await coyote.semanticRetag(coyote.locatorFromSong(navSong ?? song));
+    const locator = coyote.locatorFromSong(navSong ?? song);
+    const { semantic, maestro } = await retagSemanticTrack(locator);
+    if (maestro && ['PENDING', 'PREPARED', 'HANDOFF_PENDING'].includes(semantic.writerStatus ?? '')) {
+      const current = library.get(id);
+      return res.status(202).json({
+        id, moods: current?.moods ?? [], energy: current?.energy ?? null, taggedAt: current?.taggedAt,
+        outcome: semantic.outcome, resultId: semantic.resultId, reused: semantic.reused,
+        pendingMaterialization: true, writerStatus: semantic.writerStatus,
+      });
+    }
     if (!semantic.applied) {
       const status = ['SUBWAVE_UNAVAILABLE', 'PROVIDER_AUTH_FAILURE', 'SEMANTIC_PROCESSING_FAILURE'].includes(semantic.outcome) ? 503 : 422;
       return res.status(status).json({
@@ -652,6 +660,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
         moods: semantic.moods,
         resultId: semantic.resultId,
         reused: semantic.reused,
+        ...(maestro && { writerStatus: semantic.writerStatus }),
       });
     }
     library.set(id, {
@@ -670,6 +679,9 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     res.json({ id, moods: tagged?.moods ?? [], energy: tagged?.energy ?? null, taggedAt: tagged?.taggedAt, outcome: semantic.outcome, resultId: semantic.resultId, proposalId: semantic.proposalId, reused: semantic.reused });
   } catch (err) {
     queue.log('error', `/library/retag failed: ${(err as Error).message}`);
+    if (err instanceof LunaError) {
+      return res.status(err.code === 'LUNA_USAGE_LIMIT' ? 429 : 503).json({ error: err.message, code: err.code });
+    }
     res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
   }
 });

@@ -1431,6 +1431,44 @@ So a bar is a loudness reading, not a sample peak, which is what `scale: "loudne
 
 ## Scheduled tagging (#2282)
 
+### Isolated Maestro/Luna qualification
+
+`SUBWAVE_SEMANTIC_BACKEND=maestro-luna` selects the SubWave producer for both
+scheduled semantic tagging and Retag. The default remains `coyote`. The
+Maestro mode has no fallback to the Coyote socket or to the older OpenRouter
+classifier. It requires `SUBWAVE_MAESTRO_SOCKET_PATH`, `SUBWAVE_LUNA_CODEX_PATH`
+and `SUBWAVE_LUNA_EVIDENCE_PATH` as absolute paths, plus
+`SUBWAVE_LUNA_EVIDENCE_SHA256` for the evidence file's exact bytes.
+
+The evidence bundle contains
+`{ renderer: "semantic-evidence-renderer-2.1.1", tracks: [...] }`. Each entry
+contains `id` (canonical Maestro/Coyote track ID), `sourceSha256` (the certified
+file revision the evidence was rendered against), `identity` (`ACCEPTED` or
+`BLOCKED_IDENTITY_CONFLICT`), and `rendered` (the original canonical Python
+JSON string for one rendered track, including its `id`). Preserve those bytes:
+they are part of the legacy v1.22 Luna fingerprint and prompt. The bundle is a
+private, trusted handoff from the evidence renderer. The controller does not
+infer that a snapshot is current merely because the track ID exists. Missing,
+unaccepted, or stale evidence is not recomputed using presentation metadata
+or sent to the provider.
+
+The producer writes results, execution reservations and explicit cohort
+budgets to `STATE_DIR/maestro-luna/luna-decisions.sqlite3`. Each accepted
+result is persisted before its Maestro patch; an unavailable socket or a
+restart does not require another inference call for the same result. No
+evidence is not permission to erase existing MOOD. `SEMANTIC_NONE` is an
+explicit empty-MOOD patch. Retag answers `202` and retains the prior mirror if
+the new decision is durable but file materialization has not completed; a
+later retry consults the same Maestro patch receipt before updating the mirror.
+The scheduled path also leaves pending results for replay, separate from
+completed materialization.
+
+The candidate has an opt-in compute/delivery path for certified prepared
+evidence. Qualifying the production evidence producer, its refresh and parity
+for new arrivals, the provider credential mount, and the other Coyote
+maintenance callers is separate from the isolated producer test. Do not
+enable the mode on the live station based on fixture results.
+
 `settings.tagger.auto` starts a tagger run once a station day at a set time, so new music reaches the air without an operator pressing Start. It is off by default (an absent block reads as `mode: 'off'`, so an upgrade changes nothing), and an off schedule costs one settings read per tick and one read of its own record per process: no Navidrome call, no listener probe.
 
 - **One tick, one policy.** `broadcast/tag-schedule.ts` is one `node-cron` task in `startScheduler()` at `4-59/5 * * * *`, clear of the `*/5` janitors, the `:02` cleanup, `:23` backup, `:41` real-path tick and the 04:17 / 04:47 nightly jobs. Every decision is the pure `scheduleGate` in `music/tag-schedule-policy.ts`, asked cheapest first: is the day owed (`scheduleDue`, on the station clock: see "Only a run the station owed is caught up" below), is a run already going (`tagger.running`, the one single-flight slot), are any steps on, is Navidrome scanning, is there work (`pendingWork`), and do Quiet times hold the start. The gate names the input it needs next (`need-counts`, `need-listeners`) rather than taking callbacks, so the tick reads Navidrome only on a due day and probes Icecast only with Quiet times on. The tick asks the gate again after each await with a fresh `running`, and starts the run on the last answer with no await in between: `spawnChild` sets `tagger.running` synchronously, so a manual Start pressed during the tick's reads can never make a second tagger. What each answer writes to the record and says in the booth log is the policy's too (`restartRecovery`, `lapsedHold`, `holdStep`, `skippedStep`, `startingStep`, `startFailedStep`, `scheduledRunEnded`): the tick logs and saves each step as it comes, and decides nothing.

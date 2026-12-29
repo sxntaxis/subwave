@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { SEMANTIC_MOODS, sha256Text, stableJson } from '../src/music/semantic/contract-v2.js';
+import { LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch } from '../src/music/semantic/luna-codex.js';
+import { openLunaProducer } from '../src/music/semantic/luna-producer.js';
+import { createTempDir, removeTempDir } from './test-utils/temp-dir.js';
+
+const SOURCE = 'a'.repeat(64);
+const inputs = (id: string) => ({
+  id, rendered: stableJson({ id, title: 'Café', artist: 'Fixture', album: 'Synthetic',
+    year: 2026, genres: [], evidence: 'Synthetic evidence for contract tests.' }),
+});
+const warm = (id: string) => ({
+  id, e: 'S', m: Object.fromEntries(SEMANTIC_MOODS.map(mood => [mood, mood === 'Warm' ? ['Y', 'M'] : ['N']])),
+  b: ['N', 'N', 'N'],
+});
+const byId = (id: string) => ({ navidromeId: id });
+
+test('Luna provenance matches Python canonical input and run fingerprints', () => {
+  const provenance = lunaProvenance(inputs('track-a'));
+  assert.equal(provenance.semantic_input_sha256, 'f74398e804ec413b448c27c12cc96735ccdfadbb9bc86b8e132511c8f79d013c');
+  assert.equal(provenance.semantic_run_fingerprint, 'b032823b2c0f31e18ce69ec855649c5ddc4dd849e625a489d78033eafdbcd5f6');
+  assert.equal(provenance.model, 'gpt-5.6-luna');
+  assert.equal(provenance.provider, 'codex-chatgpt');
+});
+
+test('Luna rejects reorder and invalid Bittersweet, then rescues only missing IDs', async () => {
+  const requested: string[][] = [];
+  const result = await runLunaBatch([inputs('B'), inputs('A')], async batch => {
+    requested.push(batch.map(row => row.id));
+    if (requested.length === 1) return [warm('A'), warm('B')];
+    if (batch.length === 1) return [warm('A')];
+    const invalid = warm('A');
+    invalid.m.Bittersweet = ['Y', 'M'];
+    return [warm('B'), invalid];
+  });
+  assert.deepEqual(requested, [['B', 'A'], ['B', 'A'], ['B', 'A'], ['A']]);
+  assert.equal(result.codexTurns, 4);
+  assert.equal(result.integrityRetries, 1);
+  assert.equal(result.rescueTurns, 1);
+  assert.deepEqual([...result.results.keys()], ['B', 'A']);
+});
+
+function fixture(directory: string, ids: string[]) {
+  const evidencePath = join(directory, 'evidence.json');
+  const artifact = JSON.stringify({
+    renderer: 'semantic-evidence-renderer-2.1.1',
+    tracks: ids.map(id => ({ ...inputs(id), sourceSha256: SOURCE, identity: 'ACCEPTED' })),
+  });
+  writeFileSync(evidencePath, artifact);
+  return {
+    socketPath: join(directory, 'maestro.sock'), evidencePath, evidenceSha256: sha256Text(artifact),
+    directory, executable: join(directory, 'fixture-codex'),
+  };
+}
+
+test('real child transport pins Codex flags and replays a durable decision after restart', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-child-'));
+  t.after(() => removeTempDir(directory));
+  const options = fixture(directory, ['track-a']);
+  writeFileSync(options.executable, `#!/usr/bin/env node
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+assert.deepEqual(args.slice(0, 12), [
+  'exec','--ephemeral','--json','--skip-git-repo-check','--ignore-user-config','--ignore-rules',
+  '--sandbox','read-only','--model','gpt-5.6-luna','-c','model_reasoning_effort="low"'
+]);
+const schema = JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema')+1], 'utf8'));
+assert.equal(schema.properties.results.maxItems, 1);
+const prompt = fs.readFileSync(0, 'utf8');
+const offset = prompt.indexOf('\\n\\nINPUT TRACKS:\\n');
+assert.ok(offset > 0);
+assert.equal(JSON.parse(prompt.slice(offset + '\\n\\nINPUT TRACKS:\\n'.length))[0].title, 'Café');
+fs.writeFileSync(args[args.indexOf('--output-last-message')+1], JSON.stringify({results: [${JSON.stringify(warm('track-a'))}]}));
+console.log(JSON.stringify({type: 'thread.started'}));
+`, { mode: 0o700 });
+  let revision = SOURCE;
+  const resolve = async () => ({ track_id: 'track-a', current_path: '/fixture/track-a.flac',
+    resolution: 'navidrome_alias', file_sha256: revision });
+  let durableId = '';
+  const producer = openLunaProducer(options, {
+    resolve,
+    handoff: async (_, decision) => {
+      durableId = decision.id;
+      throw new Error('simulated socket disconnect');
+    },
+  });
+  try {
+    const first = await producer.batch([byId('nav-a')], { id: 'run', limit: 1 });
+    assert.equal(first.codexTurns, 1);
+    assert.equal(first.tracks[0].writerStatus, 'HANDOFF_PENDING');
+  } finally {
+    producer.close();
+  }
+  const restarted = openLunaProducer(options, {
+    resolve,
+    invoke: async () => assert.fail('cached decision was recomputed'),
+    handoff: async (_, decision) => {
+      assert.equal(decision.id, durableId);
+      assert.deepEqual(decision.moods, ['warm']);
+      assert.equal(decision.sourceSha256, SOURCE);
+      return { patchId: `subwave:${decision.id}`, state: 'MATERIALIZED' };
+    },
+  });
+  try {
+    revision = 'b'.repeat(64);
+    const retry = await restarted.batch([byId('nav-a')], { id: 'run', limit: 1 });
+    assert.equal(retry.codexTurns, 0);
+    assert.equal(retry.tracks[0].reused, true);
+    assert.equal(retry.tracks[0].applied, true);
+  } finally {
+    restarted.close();
+  }
+});
+
+test('a quota pause retains accepted rows, with no second call against an exhausted durable budget', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-budget-'));
+  t.after(() => removeTempDir(directory));
+  const options = fixture(directory, ['A', 'B']);
+  const resolve = async (_: string, locator: Record<string, unknown>) => ({
+    track_id: String(locator.navidromeId), current_path: '/fixture.flac',
+    resolution: 'navidrome_alias', file_sha256: SOURCE,
+  });
+  let calls = 0;
+  const producer = openLunaProducer(options, {
+    resolve,
+    invoke: async () => {
+      if (++calls === 2) throw new LunaError('LUNA_USAGE_LIMIT', 'quota');
+      const invalid = warm('B');
+      invalid.m.Bittersweet = ['Y', 'M'];
+      return [warm('A'), invalid];
+    },
+    handoff: async (_, decision) => ({ patchId: `subwave:${decision.id}`, state: 'PENDING' }),
+  });
+  try {
+    await assert.rejects(producer.batch([byId('A'), byId('B')], { id: 'cohort', limit: 2 }), { code: 'LUNA_USAGE_LIMIT' });
+    const replay = await producer.batch([byId('A')], { id: 'cohort', limit: 2 });
+    assert.equal(replay.codexTurns, 0);
+    assert.equal(replay.tracks[0].writerStatus, 'PENDING');
+    await assert.rejects(producer.batch([byId('B')], { id: 'cohort', limit: 2 }), { code: 'LUNA_PROVIDER_BUDGET_EXHAUSTED' });
+    assert.equal(calls, 2);
+  } finally {
+    producer.close();
+  }
+});
+
+test('the production transport distinguishes quota exits from malformed replies', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-quota-'));
+  t.after(() => removeTempDir(directory));
+  const executable = join(directory, 'fixture-codex');
+  writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "usage limit reached" >&2\nexit 1\n', { mode: 0o700 });
+  await assert.rejects(makeCodexInvoke(executable, directory)([inputs('A')]), { code: 'LUNA_USAGE_LIMIT' });
+});
+
+test('missing or stale renderer evidence never reaches Codex or Maestro writes', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-stale-'));
+  t.after(() => removeTempDir(directory));
+  const options = fixture(directory, ['stale']);
+  const producer = openLunaProducer(options, {
+    resolve: async (_, locator) => ({
+      track_id: String(locator.navidromeId), file_sha256: 'b'.repeat(64),
+      current_path: '/fixture.flac', resolution: 'navidrome_alias',
+    }),
+    invoke: async () => assert.fail('unverified evidence reached the provider'),
+    handoff: async () => assert.fail('unverified evidence reached Maestro writes'),
+  });
+  try {
+    const result = await producer.batch([byId('stale'), byId('missing')]);
+    assert.equal(result.codexTurns, 0);
+    assert.deepEqual(result.tracks.map(track => track.outcome), ['LUNA_EVIDENCE_STALE', 'LUNA_EVIDENCE_UNAVAILABLE']);
+  } finally {
+    producer.close();
+  }
+});

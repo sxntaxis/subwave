@@ -19,6 +19,56 @@ const warm = (id: string) => ({
 });
 const byId = (id: string) => ({ navidromeId: id });
 
+test('certified revision refresh keeps pending and materialized replay and protects manual edits', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-revision-'));
+  t.after(() => removeTempDir(directory));
+  let revision = SOURCE;
+  let state: 'ABSENT' | 'PENDING' | 'MATERIALIZED' | 'STALE' | 'MANUAL_PROTECTED' = 'ABSENT';
+  let current = false;
+  let calls = 0;
+  let reads = 0;
+  const options = { socketPath: join(directory, 'socket'), directory, executable: '/fixture',
+    automaticArrivalEvidence: true };
+  const deps = {
+    resolve: async () => ({ track_id: 'A', current_path: '/fixture.flac',
+      resolution: 'navidrome_alias', file_sha256: revision }),
+    revision: async (_socket: string, id: string, hash: string) => {
+      reads++;
+      return { id, sourceSha256: hash, claimId: 'claim', title: `Title ${hash[0]}`,
+        artist: 'Artist', album: 'Album', year: '2026' };
+    },
+    status: async () => ({ state, current }),
+    invoke: async () => { calls++; return [warm('A')]; },
+    handoff: async (_socket: string, decision: { id: string }) => {
+      if (state === 'ABSENT') state = 'PENDING';
+      return { patchId: `subwave:${decision.id}`, state: state === 'MATERIALIZED' ? 'MATERIALIZED' as const : 'PENDING' as const };
+    },
+  };
+  let producer = openLunaProducer(options, deps);
+  assert.equal((await producer.batch([byId('nav')])).tracks[0].writerStatus, 'PENDING');
+  revision = 'b'.repeat(64);
+  assert.equal((await producer.batch([byId('nav')])).tracks[0].writerStatus, 'PENDING');
+  assert.equal(calls, 1);
+  state = 'MATERIALIZED'; current = true;
+  assert.equal((await producer.batch([byId('nav')])).tracks[0].reused, true);
+  assert.equal(calls, 1);
+  current = false;
+  const updated = await producer.batch([byId('nav')]);
+  assert.equal(updated.codexTurns, 1);
+  assert.equal(calls, 2);
+  assert.equal(reads, 4);
+  producer.close();
+  state = 'MANUAL_PROTECTED';
+  producer = openLunaProducer(options, deps);
+  try {
+    const protectedResult = await producer.batch([byId('nav')]);
+    assert.equal(protectedResult.tracks[0].outcome, 'LUNA_MANUAL_PROTECTED');
+    assert.equal(calls, 2);
+  } finally {
+    producer.close();
+  }
+});
+
 test('Luna provenance matches Python canonical input and run fingerprints', () => {
   const provenance = lunaProvenance(inputs('track-a'));
   assert.equal(provenance.semantic_input_sha256, 'f74398e804ec413b448c27c12cc96735ccdfadbb9bc86b8e132511c8f79d013c');

@@ -1461,7 +1461,15 @@ agree. SubWave renders the frozen `PROMPT_BASIC` common core from the file's
 title, artist, album and year. It asserts no verified lyrics, measured audio
 or historical catalog match. It keeps those facts and the claim ID with the
 arrival revision so replay after its own MOOD write does not recompute the
-decision. Later revisions need separately certified evidence.
+decision. For later revisions of an admitted track, Maestro independently
+checks the active ledger hash and file bytes before providing basic facts;
+SubWave stores facts by track and revision. An older pending patch is
+replayed before any new decision. A materialized decision is reused while
+its written revision remains current; a later certified revision can create
+a new decision. Manual MOOD actions in Maestro conservatively protect the
+track against subsequent semantic writes, including Retag, until a separately
+qualified override mechanism exists. Historical tracks without a committed
+NEW Inbox claim still need a separately certified bundle.
 
 The producer writes results, execution reservations and explicit cohort
 budgets to `STATE_DIR/maestro-luna/luna-decisions.sqlite3`. Each accepted

@@ -9,8 +9,8 @@ import { envStr } from '../../util/env.js';
 import { SemanticInputTrackSchema, sha256Text, stableJson, type SemanticTrackResult } from './contract-v2.js';
 import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch, type LunaInvoke } from './luna-codex.js';
 import {
-  handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, readMaestroArrivalFacts, resolveMaestroTrack,
-  usesMaestroSemanticBackend,
+  handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, maestroDecisionStatus, readMaestroRevisionFacts,
+  resolveMaestroTrack, usesMaestroSemanticBackend,
 } from './maestro-handoff.js';
 
 const Sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -56,6 +56,10 @@ function openStore(directory: string) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, result TEXT NOT NULL, raw TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS arrival_evidence (track_id TEXT PRIMARY KEY, facts TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS revision_evidence (
+      sequence INTEGER PRIMARY KEY, track_id TEXT NOT NULL, source_sha256 TEXT NOT NULL, facts TEXT NOT NULL,
+      UNIQUE(track_id, source_sha256)
+    );
     CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS provider_budgets (id TEXT PRIMARY KEY, cap INTEGER NOT NULL, used INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS provider_turns (
@@ -105,6 +109,8 @@ export function openLunaProducer(options: {
   resolve?: typeof resolveMaestroTrack;
   handoff?: typeof handOffMaestroDecision;
   invoke?: LunaInvoke;
+  status?: typeof maestroDecisionStatus;
+  revision?: typeof readMaestroRevisionFacts;
 } = {}) {
   if (options.evidencePath && !options.evidenceSha256) throw new Error('Luna evidence bundle requires a SHA-256');
   const evidence = options.evidencePath ? loadEvidence(options.evidencePath, options.evidenceSha256!) : new Map<string, Entry>();
@@ -112,10 +118,14 @@ export function openLunaProducer(options: {
   const resolve = dependencies.resolve ?? resolveMaestroTrack;
   const deliver = dependencies.handoff ?? handOffMaestroDecision;
   const invoke = dependencies.invoke ?? makeCodexInvoke(options.executable, options.directory);
+  const statusOf = dependencies.status ?? maestroDecisionStatus;
+  const readRevision = dependencies.revision ?? readMaestroRevisionFacts;
   const get = db.prepare('SELECT result FROM decisions WHERE id=?');
   const save = db.prepare('INSERT INTO decisions VALUES (?,?,?)');
   const getArrival = db.prepare('SELECT facts FROM arrival_evidence WHERE track_id=?');
-  const saveArrival = db.prepare('INSERT OR IGNORE INTO arrival_evidence VALUES (?,?)');
+  const latestRevision = db.prepare('SELECT facts FROM revision_evidence WHERE track_id=? ORDER BY sequence DESC LIMIT 1');
+  const getRevision = db.prepare('SELECT facts FROM revision_evidence WHERE track_id=? AND source_sha256=?');
+  const saveRevision = db.prepare('INSERT OR IGNORE INTO revision_evidence(track_id,source_sha256,facts) VALUES (?,?,?)');
   const claim = db.prepare(`INSERT INTO claims VALUES (?,?,?)
     ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires WHERE claims.expires<=?`);
   const release = db.prepare('DELETE FROM claims WHERE owner=?');
@@ -136,18 +146,27 @@ export function openLunaProducer(options: {
     return row ? MaestroDecision.parse(JSON.parse(row.result)) : undefined;
   }
 
-  async function inputFor(track: Resolved): Promise<Entry | undefined> {
+  function previousInput(track: Resolved): Entry | undefined {
     const pinned = evidence.get(track.track_id);
-    if (pinned || !options.automaticArrivalEvidence) return pinned;
-    const read = () => (getArrival.get(track.track_id) as { facts: string } | undefined)?.facts;
-    let stored = read();
-    if (!stored) {
-      const facts = await readMaestroArrivalFacts(options.socketPath, track.track_id, track.file_sha256);
-      if (!facts) return undefined;
-      saveArrival.run(track.track_id, JSON.stringify(facts));
-      stored = read();
+    if (pinned) return pinned;
+    const legacy = (getArrival.get(track.track_id) as { facts: string } | undefined)?.facts;
+    if (legacy) {
+      const facts = MaestroArrivalFacts.parse(JSON.parse(legacy));
+      saveRevision.run(facts.id, facts.sourceSha256, legacy);
     }
-    return renderArrival(MaestroArrivalFacts.parse(JSON.parse(stored!)));
+    const row = latestRevision.get(track.track_id) as { facts: string } | undefined;
+    return row ? renderArrival(MaestroArrivalFacts.parse(JSON.parse(row.facts))) : undefined;
+  }
+
+  async function currentInput(track: Resolved): Promise<Entry | undefined> {
+    if (!options.automaticArrivalEvidence) return undefined;
+    const row = getRevision.get(track.track_id, track.file_sha256) as { facts: string } | undefined;
+    if (row) return renderArrival(MaestroArrivalFacts.parse(JSON.parse(row.facts)));
+    const facts = await readRevision(options.socketPath, track.track_id, track.file_sha256);
+    if (!facts) return undefined;
+    saveRevision.run(facts.id, facts.sourceSha256, JSON.stringify(facts));
+    const stored = getRevision.get(track.track_id, track.file_sha256) as { facts: string };
+    return renderArrival(MaestroArrivalFacts.parse(JSON.parse(stored.facts)));
   }
 
   async function batch(locators: Locator[], budget?: Budget, signal?: AbortSignal) {
@@ -164,7 +183,26 @@ export function openLunaProducer(options: {
     });
     try {
       for (const track of tracks) {
-        const input = await inputFor(track);
+        let input = previousInput(track);
+        if (options.automaticArrivalEvidence && input) {
+          const oldKey = sha256Text(`${lunaProvenance(input).semantic_run_fingerprint}:${input.sourceSha256}`);
+          const prior = decision(oldKey);
+          if (prior) {
+            const status = await statusOf(options.socketPath, prior);
+            if (status.state === 'MANUAL_PROTECTED') {
+              results.set(track.track_id, { ...base(track), outcome: 'LUNA_MANUAL_PROTECTED' });
+              continue;
+            }
+            if (!evidence.has(track.track_id) && input.sourceSha256 !== track.file_sha256 &&
+                !(['PENDING', 'PREPARED'].includes(status.state) || (status.state === 'MATERIALIZED' && status.current))) {
+              input = await currentInput(track);
+            }
+          } else if (!evidence.has(track.track_id) && input.sourceSha256 !== track.file_sha256) {
+            input = await currentInput(track);
+          }
+        } else if (!input) {
+          input = await currentInput(track);
+        }
         if (!input || input.identity !== 'ACCEPTED') {
           results.set(track.track_id, { ...base(track), outcome: input?.identity ?? 'LUNA_EVIDENCE_UNAVAILABLE' });
           continue;
@@ -175,6 +213,13 @@ export function openLunaProducer(options: {
         if (!prior && input.sourceSha256 !== track.file_sha256) {
           results.set(track.track_id, { ...base(track), outcome: 'LUNA_EVIDENCE_STALE' });
           continue;
+        }
+        if (!prior && options.automaticArrivalEvidence && !evidence.has(track.track_id)) {
+          const facts = await readRevision(options.socketPath, track.track_id, track.file_sha256);
+          if (!facts || stableJson(renderArrival(facts)) !== stableJson(input)) {
+            results.set(track.track_id, { ...base(track), outcome: 'LUNA_EVIDENCE_STALE' });
+            continue;
+          }
         }
         if (!prior) {
           const now = Date.now();
@@ -217,13 +262,27 @@ export function openLunaProducer(options: {
           results.set(track.track_id, { ...base(track), provider_calls: provider.codexTurns });
           continue;
         }
+        if (options.automaticArrivalEvidence) {
+          const status = await statusOf(options.socketPath, value);
+          if (status.state === 'MANUAL_PROTECTED') {
+            results.set(track.track_id, { ...base(track), outcome: 'LUNA_MANUAL_PROTECTED' });
+            continue;
+          }
+        }
         const result = {
           ...base(track), outcome: value.outcome, moods: value.moods, resultId: value.id,
           reused: !!prior, provider_calls: prior ? 0 : provider.codexTurns,
         };
         try {
           const receipt = await deliver(options.socketPath, value);
-          results.set(track.track_id, { ...result, applied: receipt.state === 'MATERIALIZED', writerStatus: receipt.state });
+          const status = options.automaticArrivalEvidence ? await statusOf(options.socketPath, value) : null;
+          if (status?.state === 'MANUAL_PROTECTED') {
+            results.set(track.track_id, { ...base(track), outcome: 'LUNA_MANUAL_PROTECTED' });
+          } else if (status?.state === 'MATERIALIZED' && !status.current) {
+            results.set(track.track_id, { ...result, applied: false, writerStatus: 'STALE' });
+          } else {
+            results.set(track.track_id, { ...result, applied: receipt.state === 'MATERIALIZED', writerStatus: receipt.state });
+          }
         } catch {
           // Never discard or recompute a decided result on a handoff error.
           results.set(track.track_id, { ...result, writerStatus: 'HANDOFF_PENDING' });

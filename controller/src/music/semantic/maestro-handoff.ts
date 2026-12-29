@@ -160,3 +160,22 @@ export async function readMaestroArrivalFacts(socketPath: string, trackId: strin
   }
   return facts;
 }
+
+export async function readMaestroRevisionFacts(socketPath: string, trackId: string, sourceSha256: string) {
+  const facts = MaestroArrivalFacts.nullable().parse(await request(
+    socketPath, 'revision.evidence', { trackId, sourceSha256 },
+  ));
+  if (facts && (facts.id !== trackId || facts.sourceSha256 !== sourceSha256)) {
+    throw new Error('Maestro revision evidence does not match the resolved track');
+  }
+  return facts;
+}
+
+export async function maestroDecisionStatus(socketPath: string, decision: z.infer<typeof MaestroDecision>) {
+  return z.object({
+    state: z.enum(['ABSENT', 'PENDING', 'PREPARED', 'MATERIALIZED', 'STALE', 'ROLLED_BACK', 'MANUAL_PROTECTED']),
+    current: z.boolean(),
+  }).parse(await request(socketPath, 'metadata.status', {
+    patchId: `subwave:${decision.id}`, trackId: decision.coyoteTrackId,
+  }));
+}

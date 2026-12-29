@@ -6,9 +6,11 @@ import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { config } from '../../config.js';
 import { envStr } from '../../util/env.js';
-import { SemanticInputTrackSchema, sha256Text, type SemanticTrackResult } from './contract-v2.js';
+import { SemanticInputTrackSchema, sha256Text, stableJson, type SemanticTrackResult } from './contract-v2.js';
 import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch, type LunaInvoke } from './luna-codex.js';
-import { handOffMaestroDecision, MaestroDecision, resolveMaestroTrack } from './maestro-handoff.js';
+import {
+  handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, readMaestroArrivalFacts, resolveMaestroTrack,
+} from './maestro-handoff.js';
 
 const Sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const RenderedInput = SemanticInputTrackSchema.extend({ evidence: z.string() });
@@ -24,7 +26,7 @@ const Bundle = z.object({
 type Locator = { navidromeId: string; pathHint?: string | null; recordingMbid?: string | null };
 type Budget = { id: string; limit: number };
 type Decision = z.infer<typeof MaestroDecision>;
-type Entry = z.infer<typeof Bundle>['tracks'][number];
+type Entry = z.infer<typeof Bundle>['tracks'][number] & { arrivalClaimId?: string };
 type Resolved = Awaited<ReturnType<typeof resolveMaestroTrack>>;
 type Prepared = { track: Resolved; input: Entry; key: string; prior?: Decision };
 
@@ -52,6 +54,7 @@ function openStore(directory: string) {
   db.pragma('synchronous = FULL');
   db.exec(`
     CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, result TEXT NOT NULL, raw TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS arrival_evidence (track_id TEXT PRIMARY KEY, facts TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS provider_budgets (id TEXT PRIMARY KEY, cap INTEGER NOT NULL, used INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS provider_turns (
@@ -75,20 +78,43 @@ function loadEvidence(path: string, expected: string) {
   return evidence;
 }
 
+function renderArrival(facts: z.infer<typeof MaestroArrivalFacts>): Entry {
+  const { id, title, artist, album, year } = facts;
+  // The frozen renderer's common core, with no historical, provider, or
+  // measured evidence asserted for a first admission.
+  const evidence = [
+    '[Common core — historical facts compacted]',
+    'identity_status=MAESTRO_CANONICAL_ARRIVAL',
+    'identity_confidence=UNKNOWN',
+    'reconciliation=UNKNOWN',
+    'readiness=PROMPT_BASIC',
+    `artist=${artist}`, `title=${title}`, `album=${album}`, `year=${year}`, 'genres=',
+    'lyrics_status=UNKNOWN,text_available=False,instrumental_state=UNKNOWN,source=UNKNOWN,confidence=UNKNOWN',
+  ].join('\n');
+  return {
+    id, sourceSha256: facts.sourceSha256, arrivalClaimId: facts.claimId, identity: 'ACCEPTED',
+    rendered: stableJson({ id, title, artist, album, year, genres: [], evidence }),
+  };
+}
+
 export function openLunaProducer(options: {
-  socketPath: string; evidencePath: string; evidenceSha256: string; directory: string; executable: string;
+  socketPath: string; evidencePath?: string; evidenceSha256?: string; directory: string; executable: string;
+  automaticArrivalEvidence?: boolean;
 }, dependencies: {
   resolve?: typeof resolveMaestroTrack;
   handoff?: typeof handOffMaestroDecision;
   invoke?: LunaInvoke;
 } = {}) {
-  const evidence = loadEvidence(options.evidencePath, options.evidenceSha256);
+  if (options.evidencePath && !options.evidenceSha256) throw new Error('Luna evidence bundle requires a SHA-256');
+  const evidence = options.evidencePath ? loadEvidence(options.evidencePath, options.evidenceSha256!) : new Map<string, Entry>();
   const db = openStore(options.directory);
   const resolve = dependencies.resolve ?? resolveMaestroTrack;
   const deliver = dependencies.handoff ?? handOffMaestroDecision;
   const invoke = dependencies.invoke ?? makeCodexInvoke(options.executable, options.directory);
   const get = db.prepare('SELECT result FROM decisions WHERE id=?');
   const save = db.prepare('INSERT INTO decisions VALUES (?,?,?)');
+  const getArrival = db.prepare('SELECT facts FROM arrival_evidence WHERE track_id=?');
+  const saveArrival = db.prepare('INSERT OR IGNORE INTO arrival_evidence VALUES (?,?)');
   const claim = db.prepare(`INSERT INTO claims VALUES (?,?,?)
     ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires WHERE claims.expires<=?`);
   const release = db.prepare('DELETE FROM claims WHERE owner=?');
@@ -109,6 +135,20 @@ export function openLunaProducer(options: {
     return row ? MaestroDecision.parse(JSON.parse(row.result)) : undefined;
   }
 
+  async function inputFor(track: Resolved): Promise<Entry | undefined> {
+    const pinned = evidence.get(track.track_id);
+    if (pinned || !options.automaticArrivalEvidence) return pinned;
+    const read = () => (getArrival.get(track.track_id) as { facts: string } | undefined)?.facts;
+    let stored = read();
+    if (!stored) {
+      const facts = await readMaestroArrivalFacts(options.socketPath, track.track_id, track.file_sha256);
+      if (!facts) return undefined;
+      saveArrival.run(track.track_id, JSON.stringify(facts));
+      stored = read();
+    }
+    return renderArrival(MaestroArrivalFacts.parse(JSON.parse(stored!)));
+  }
+
   async function batch(locators: Locator[], budget?: Budget, signal?: AbortSignal) {
     if (!locators.length || locators.length > 24) throw new Error('Luna requires 1–24 locators per batch');
     const tracks = await Promise.all(locators.map(locator => resolve(options.socketPath, locator)));
@@ -123,7 +163,7 @@ export function openLunaProducer(options: {
     });
     try {
       for (const track of tracks) {
-        const input = evidence.get(track.track_id);
+        const input = await inputFor(track);
         if (!input || input.identity !== 'ACCEPTED') {
           results.set(track.track_id, { ...base(track), outcome: input?.identity ?? 'LUNA_EVIDENCE_UNAVAILABLE' });
           continue;
@@ -161,7 +201,12 @@ export function openLunaProducer(options: {
         const item = fresh.get(raw.id)!;
         const value: Decision = {
           id: item.key, coyoteTrackId: raw.id, sourceSha256: item.input.sourceSha256,
-          ...decodeLuna(raw), provenance: lunaProvenance(item.input),
+          ...decodeLuna(raw), provenance: {
+            ...lunaProvenance(item.input),
+            ...(item.input.arrivalClaimId && {
+              evidence_kind: 'MAESTRO_ARRIVAL_BASIC', admission_claim_id: item.input.arrivalClaimId,
+            }),
+          },
         };
         save.run(item.key, JSON.stringify(value), JSON.stringify(raw));
       });
@@ -203,9 +248,10 @@ export function configuredLunaProducer() {
   const evidencePath = envStr('SUBWAVE_LUNA_EVIDENCE_PATH', '');
   const evidenceSha256 = envStr('SUBWAVE_LUNA_EVIDENCE_SHA256', '');
   const executable = envStr('SUBWAVE_LUNA_CODEX_PATH', '');
-  if (![socketPath, evidencePath, executable].every(isAbsolute) || !Sha256.safeParse(evidenceSha256).success) {
-    throw new Error('maestro-luna requires absolute socket, evidence and Codex paths plus the evidence SHA-256');
+  if (![socketPath, executable].every(isAbsolute) || ((evidencePath || evidenceSha256) &&
+      (!isAbsolute(evidencePath) || !Sha256.safeParse(evidenceSha256).success))) {
+    throw new Error('maestro-luna requires absolute socket and Codex paths; optional bundles require an absolute path and SHA-256');
   }
   return openLunaProducer({ socketPath, evidencePath, evidenceSha256, executable,
-    directory: join(config.stateDir, 'maestro-luna') });
+    automaticArrivalEvidence: true, directory: join(config.stateDir, 'maestro-luna') });
 }

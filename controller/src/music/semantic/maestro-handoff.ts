@@ -91,3 +91,23 @@ export async function handOffMaestroDecision(socketPath: string, decision: z.inf
 export async function resolveMaestroTrack(socketPath: string, locator: Record<string, unknown>) {
   return Track.parse(await request(socketPath, 'track.resolve', { track: locator }));
 }
+
+export const MaestroArrivalFacts = z.object({
+  id: z.string().min(1),
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  claimId: z.string().min(1),
+  title: z.string(),
+  artist: z.string(),
+  album: z.string(),
+  year: z.string().regex(/^(?:[0-9]{4}|\?)$/),
+}).strict();
+
+export async function readMaestroArrivalFacts(socketPath: string, trackId: string, sourceSha256: string) {
+  const facts = MaestroArrivalFacts.nullable().parse(await request(
+    socketPath, 'arrival.evidence', { trackId, sourceSha256 },
+  ));
+  if (facts && (facts.id !== trackId || facts.sourceSha256 !== sourceSha256)) {
+    throw new Error('Maestro arrival evidence does not match the resolved track revision');
+  }
+  return facts;
+}

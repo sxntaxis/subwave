@@ -1436,11 +1436,12 @@ So a bar is a loudness reading, not a sample peak, which is what `scale: "loudne
 `SUBWAVE_SEMANTIC_BACKEND=maestro-luna` selects the SubWave producer for both
 scheduled semantic tagging and Retag. The default remains `coyote`. The
 Maestro mode has no fallback to the Coyote socket or to the older OpenRouter
-classifier. It requires `SUBWAVE_MAESTRO_SOCKET_PATH`, `SUBWAVE_LUNA_CODEX_PATH`
-and `SUBWAVE_LUNA_EVIDENCE_PATH` as absolute paths, plus
-`SUBWAVE_LUNA_EVIDENCE_SHA256` for the evidence file's exact bytes.
+classifier. It requires absolute `SUBWAVE_MAESTRO_SOCKET_PATH` and
+`SUBWAVE_LUNA_CODEX_PATH`. An optional historical bundle takes an absolute
+`SUBWAVE_LUNA_EVIDENCE_PATH` plus `SUBWAVE_LUNA_EVIDENCE_SHA256` for its exact
+bytes.
 
-The evidence bundle contains
+The optional evidence bundle contains
 `{ renderer: "semantic-evidence-renderer-2.1.1", tracks: [...] }`. Each entry
 contains `id` (canonical Maestro/Coyote track ID), `sourceSha256` (the certified
 file revision the evidence was rendered against), `identity` (`ACCEPTED` or
@@ -1451,6 +1452,16 @@ private, trusted handoff from the evidence renderer. The controller does not
 infer that a snapshot is current merely because the track ID exists. Missing,
 unaccepted, or stale evidence is not recomputed using presentation metadata
 or sent to the provider.
+
+For an ID absent from the bundle, SubWave asks Maestro for certified arrival
+facts. `maestro-metadata-api` must be given the read-only media roots using
+`--arrival-library-root`. It only returns facts for an active track whose
+current certified SHA-256, physical bytes and committed `NEW` Inbox claim
+agree. SubWave renders the frozen `PROMPT_BASIC` common core from the file's
+title, artist, album and year. It asserts no verified lyrics, measured audio
+or historical catalog match. It keeps those facts and the claim ID with the
+arrival revision so replay after its own MOOD write does not recompute the
+decision. Later revisions need separately certified evidence.
 
 The producer writes results, execution reservations and explicit cohort
 budgets to `STATE_DIR/maestro-luna/luna-decisions.sqlite3`. Each accepted
@@ -1463,10 +1474,9 @@ later retry consults the same Maestro patch receipt before updating the mirror.
 The scheduled path also leaves pending results for replay, separate from
 completed materialization.
 
-The candidate has an opt-in compute/delivery path for certified prepared
-evidence. Qualifying the production evidence producer, its refresh and parity
-for new arrivals, the provider credential mount, and the other Coyote
-maintenance callers is separate from the isolated producer test. Do not
+The isolated path covers basic arrivals without a prepared bundle. Qualifying
+production evidence refresh for later revisions, richer evidence, the provider
+credential mount, and the other Coyote maintenance callers is separate. Do not
 enable the mode on the live station based on fixture results.
 
 `settings.tagger.auto` starts a tagger run once a station day at a set time, so new music reaches the air without an operator pressing Start. It is off by default (an absent block reads as `mode: 'off'`, so an upgrade changes nothing), and an off schedule costs one settings read per tick and one read of its own record per process: no Navidrome call, no listener probe.

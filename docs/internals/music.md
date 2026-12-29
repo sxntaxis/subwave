@@ -1455,7 +1455,7 @@ or sent to the provider.
 
 For an ID absent from the bundle, SubWave asks Maestro for certified arrival
 facts. `maestro-metadata-api` must be given the read-only media roots using
-`--arrival-library-root`. It only returns facts for an active track whose
+`--media-root`. It only returns facts for an active track whose
 current certified SHA-256, physical bytes and committed `NEW` Inbox claim
 agree. SubWave renders the frozen `PROMPT_BASIC` common core from the file's
 title, artist, album and year. It asserts no verified lyrics, measured audio
@@ -1473,6 +1473,13 @@ the new decision is durable but file materialization has not completed; a
 later retry consults the same Maestro patch receipt before updating the mirror.
 The scheduled path also leaves pending results for replay, separate from
 completed materialization.
+
+In this mode, `/library/reconcile-track` reads the certified physical MOOD
+from Maestro before it updates SubWave's mirror. If the file is unavailable
+or differs from its certified revision, it leaves the mirror intact. Manual
+MOOD edits return `MAESTRO_MANUAL_TAG_UNAVAILABLE` until Maestro can qualify
+the single-track and album write contract; they never fall back to Coyote
+in Maestro mode. The default Coyote mode retains both existing routes.
 
 The isolated path covers basic arrivals without a prepared bundle. Qualifying
 production evidence refresh for later revisions, richer evidence, the provider

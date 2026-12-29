@@ -20,8 +20,10 @@ import * as settings from '../../settings.js';
 import * as embeddings from '../../music/embeddings.js';
 import { resolveEraYear } from '../../music/show-filter.js';
 import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
-import { persistCanonicalSemanticResult, retagSemanticTrack } from '../../music/tag-library/semantic.js';
+import { persistCanonicalSemanticResult, readEditorialMoods, retagSemanticTrack } from '../../music/tag-library/semantic.js';
 import { LunaError } from '../../music/semantic/luna-codex.js';
+import { usesMaestroSemanticBackend } from '../../music/semantic/luna-producer.js';
+import { MaestroRequestError } from '../../music/semantic/maestro-handoff.js';
 import * as coyote from '../../coyote/client.js';
 import { queue } from '../../broadcast/queue.js';
 import {
@@ -63,11 +65,12 @@ interface LibrarySong {
   duration?: number | null;
 }
 
-function coyoteHttpStatus(err: unknown): number {
-  if (!(err instanceof coyote.CoyoteError)) return 500;
+function editorialHttpStatus(err: unknown): number {
+  if (!(err instanceof coyote.CoyoteError || err instanceof MaestroRequestError)) return 500;
   if (err.code === 'INVALID_REQUEST' || err.code === 'INVALID_MOOD' || err.code === 'INVALID_LOCATOR') return 400;
   if (err.code === 'IDENTITY_NOT_FOUND' || err.code === 'IDENTITY_AMBIGUOUS' || err.code === 'IDENTITY_DUPLICATE' || err.code === 'FORMAT_LIMITED') return 422;
-  if (err.code === 'COYOTE_UNAVAILABLE' || err.code === 'COYOTE_TIMEOUT') return 503;
+  if (err.code === 'MEDIA_UNVERIFIED') return 409;
+  if (err.code === 'COYOTE_UNAVAILABLE' || err.code === 'COYOTE_TIMEOUT' || err.code === 'MAESTRO_UNAVAILABLE') return 503;
   return 500;
 }
 
@@ -452,9 +455,7 @@ router.post('/library/reset', requireAdmin, async (_req, res) => {
   }
 });
 
-// Refresh exactly one Navidrome row and mirror its durable editorial MOOD
-// from Coyote. Recovery/external-change path only: normal GUI edits call Coyote
-// directly before updating this runtime cache.
+// Refresh exactly one Navidrome row from the active metadata authority.
 router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
   const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
   if (!id) return res.status(400).json({ error: 'id is required' });
@@ -464,7 +465,7 @@ router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
     await library.load();
     const song = await subsonic.getSong(id);
     if (!song) return res.status(404).json({ error: `Navidrome track not found: ${id}` });
-    const durable = await coyote.readMood(coyote.locatorFromSong(song));
+    const durable = await readEditorialMoods(coyote.locatorFromSong(song));
     const before = db.getTrack(id);
     db.upsertTrackMeta(id, {
       title: song.title,
@@ -484,7 +485,10 @@ router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
     res.json({ ok: true, id, metadataChanged, durableMoodChanged, moods: durable.moods, coyoteTrackId: durable.coyoteTrackId, durationMs: Date.now() - started });
   } catch (err) {
     queue.log('error', `/library/reconcile-track failed: ${(err as Error).message}`);
-    res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+    res.status(editorialHttpStatus(err)).json({
+      error: (err as Error).message,
+      code: err instanceof coyote.CoyoteError || err instanceof MaestroRequestError ? err.code : undefined,
+    });
   }
 });
 
@@ -682,7 +686,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     if (err instanceof LunaError) {
       return res.status(err.code === 'LUNA_USAGE_LIMIT' ? 429 : 503).json({ error: err.message, code: err.code });
     }
-    res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+    res.status(editorialHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
   }
 });
 
@@ -702,6 +706,12 @@ router.post(
     const clearing = moods.length === 0;
 
     try {
+      if (usesMaestroSemanticBackend()) {
+        return res.status(503).json({
+          error: 'Manual MOOD editing is unavailable until Maestro album writes are qualified.',
+          code: 'MAESTRO_MANUAL_TAG_UNAVAILABLE',
+        });
+      }
       await library.load();
 
       // Subsonic first (carries albumId), library-db row as fallback.
@@ -768,7 +778,7 @@ router.post(
       });
     } catch (err) {
       queue.log('error', `/library/manual-tag failed: ${(err as Error).message}`);
-      res.status(coyoteHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+      res.status(editorialHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
     }
   },
 );

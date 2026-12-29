@@ -41,13 +41,21 @@ const Envelope = z.object({
 });
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 
+export class MaestroRequestError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
 async function request(socketPath: string, operation: string, payload: Record<string, unknown>): Promise<unknown> {
   const requestId = randomUUID();
   const frame = `${JSON.stringify({ version: 1, requestId, op: operation, ...payload })}\n`;
   if (Buffer.byteLength(frame) > MAX_MESSAGE_BYTES) throw new Error('Maestro request exceeds 1 MiB');
   const connection = createConnection({ path: socketPath });
   connection.once('connect', () => connection.write(frame));
-  const timeout = setTimeout(() => connection.destroy(new Error('Maestro IPC deadline exceeded')), 10_000);
+  const timeout = setTimeout(() => connection.destroy(
+    new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro IPC deadline exceeded'),
+  ), 10_000);
   let received = Buffer.alloc(0);
   try {
     for await (const chunk of connection) {
@@ -57,10 +65,17 @@ async function request(socketPath: string, operation: string, payload: Record<st
       if (newline < 0) continue;
       const reply = Envelope.parse(JSON.parse(received.subarray(0, newline).toString('utf8')));
       if (reply.requestId !== requestId) throw new Error('Maestro response request ID mismatch');
-      if (!reply.ok) throw new Error(reply.error ? `${reply.error.code}: ${reply.error.message}` : 'Maestro request failed');
+      if (!reply.ok) throw new MaestroRequestError(
+        reply.error?.code ?? 'MAESTRO_ERROR', reply.error?.message ?? 'Maestro request failed',
+      );
       return reply.result;
     }
-    throw new Error('Maestro closed the socket before sending a response');
+    throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro closed the socket before sending a response');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && ['ENOENT', 'ECONNREFUSED', 'EACCES', 'ECONNRESET'].includes(String(error.code))) {
+      throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro IPC unavailable');
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
     connection.destroy();
@@ -90,6 +105,13 @@ export async function handOffMaestroDecision(socketPath: string, decision: z.inf
 
 export async function resolveMaestroTrack(socketPath: string, locator: Record<string, unknown>) {
   return Track.parse(await request(socketPath, 'track.resolve', { track: locator }));
+}
+
+export async function readMaestroMood(socketPath: string, locator: Record<string, unknown>) {
+  return z.object({
+    coyoteTrackId: z.string().min(1), path: z.string(), resolutionAuthority: z.string(),
+    moods: z.array(z.enum(SEMANTIC_MOOD_IDS)),
+  }).parse(await request(socketPath, 'mood.read', { track: locator }));
 }
 
 export const MaestroArrivalFacts = z.object({

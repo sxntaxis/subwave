@@ -5,8 +5,11 @@ import type { WalkedSongLocator } from './flags.js';
 import { reportProgress } from '../tagger-progress.js';
 import { logEvent } from './log.js';
 import { config } from '../../config.js';
-import { configuredLunaProducer } from '../semantic/luna-producer.js';
+import { isAbsolute } from 'node:path';
+import { envStr } from '../../util/env.js';
+import { configuredLunaProducer, usesMaestroSemanticBackend } from '../semantic/luna-producer.js';
 import { LunaError } from '../semantic/luna-codex.js';
+import { MaestroRequestError, readMaestroMood } from '../semantic/maestro-handoff.js';
 
 export const SEMANTIC_PROVIDER_CALL_CAP = 110;
 
@@ -66,6 +69,13 @@ export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator) {
   } finally {
     producer.close();
   }
+}
+
+export async function readEditorialMoods(locator: coyote.CoyoteTrackLocator) {
+  if (!usesMaestroSemanticBackend()) return coyote.readMood(locator);
+  const socket = envStr('SUBWAVE_MAESTRO_SOCKET_PATH', '');
+  if (!isAbsolute(socket)) throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro socket is not configured');
+  return readMaestroMood(socket, { ...locator });
 }
 
 export async function runBoundedWorkers<T>(

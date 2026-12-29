@@ -240,10 +240,15 @@ export function openLunaProducer(options: {
   return { batch, close: () => db.close() };
 }
 
-export function configuredLunaProducer() {
+export function usesMaestroSemanticBackend(): boolean {
   const backend = envStr('SUBWAVE_SEMANTIC_BACKEND', 'coyote');
-  if (backend === 'coyote') return null;
+  if (backend === 'coyote') return false;
   if (backend !== 'maestro-luna') throw new Error(`unknown semantic backend: ${backend}`);
+  return true;
+}
+
+export function configuredLunaProducer() {
+  if (!usesMaestroSemanticBackend()) return null;
   const socketPath = envStr('SUBWAVE_MAESTRO_SOCKET_PATH', '');
   const evidencePath = envStr('SUBWAVE_LUNA_EVIDENCE_PATH', '');
   const evidenceSha256 = envStr('SUBWAVE_LUNA_EVIDENCE_SHA256', '');

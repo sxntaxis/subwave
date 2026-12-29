@@ -17,6 +17,7 @@
     "test:llm": "tsx scripts/run-tests.ts llm-pure.test.ts",
     "test:connect": "tsx scripts/run-tests.ts connect-catalog.test.ts",
     "test": "tsx scripts/run-tests.ts",
+    "maestro:handoff": "tsx src/music/semantic/maestro-handoff-cli.ts",
     "bench:lookups": "tsx scripts/library-lookup-scale.bench.ts",
     "bench:admin": "tsx scripts/admin-library-scale.bench.ts",
     "bench:observatory": "tsx scripts/observatory-scale.bench.ts",

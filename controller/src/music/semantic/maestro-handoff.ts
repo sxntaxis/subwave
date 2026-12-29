@@ -1,0 +1,89 @@
+/** Deliver an already persisted semantic decision without starting an inference run. */
+import { createConnection } from 'node:net';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { SEMANTIC_MOOD_IDS } from './contract-v2.js';
+
+export const MaestroDecision = z.object({
+  id: z.string().min(1).max(248),
+  coyoteTrackId: z.string().min(1),
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  outcome: z.enum(['SEMANTIC_LABELS', 'SEMANTIC_NONE', 'UNRESOLVED_INSUFFICIENT_EVIDENCE']),
+  moods: z.array(z.enum(SEMANTIC_MOOD_IDS)),
+  provenance: z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    semantic_run_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  }).passthrough(),
+}).superRefine((decision, context) => {
+  if ((decision.outcome === 'SEMANTIC_LABELS') !== (decision.moods.length > 0) ||
+      new Set(decision.moods).size !== decision.moods.length) {
+    context.addIssue({ code: 'custom', path: ['moods'], message: 'moods do not match the durable outcome' });
+  }
+});
+
+const Track = z.object({
+  track_id: z.string(),
+  file_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const PatchReceipt = z.object({
+  patchId: z.string(),
+  state: z.enum(['PENDING', 'PREPARED', 'MATERIALIZED', 'STALE', 'ROLLED_BACK']),
+});
+const Envelope = z.object({
+  version: z.literal(1),
+  requestId: z.string(),
+  ok: z.boolean(),
+  result: z.unknown().optional(),
+  error: z.object({ code: z.string(), message: z.string() }).optional(),
+});
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+
+async function request(socketPath: string, operation: string, payload: Record<string, unknown>): Promise<unknown> {
+  const requestId = randomUUID();
+  const frame = `${JSON.stringify({ version: 1, requestId, op: operation, ...payload })}\n`;
+  if (Buffer.byteLength(frame) > MAX_MESSAGE_BYTES) throw new Error('Maestro request exceeds 1 MiB');
+  const connection = createConnection({ path: socketPath });
+  connection.once('connect', () => connection.write(frame));
+  const timeout = setTimeout(() => connection.destroy(new Error('Maestro IPC deadline exceeded')), 10_000);
+  let received = Buffer.alloc(0);
+  try {
+    for await (const chunk of connection) {
+      received = Buffer.concat([received, chunk]);
+      if (received.length > MAX_MESSAGE_BYTES) throw new Error('Maestro response exceeds 1 MiB');
+      const newline = received.indexOf(0x0a);
+      if (newline < 0) continue;
+      const reply = Envelope.parse(JSON.parse(received.subarray(0, newline).toString('utf8')));
+      if (reply.requestId !== requestId) throw new Error('Maestro response request ID mismatch');
+      if (!reply.ok) throw new Error(reply.error ? `${reply.error.code}: ${reply.error.message}` : 'Maestro request failed');
+      return reply.result;
+    }
+    throw new Error('Maestro closed the socket before sending a response');
+  } finally {
+    clearTimeout(timeout);
+    connection.destroy();
+  }
+}
+
+export async function handOffMaestroDecision(socketPath: string, decision: z.infer<typeof MaestroDecision>) {
+  // Missing evidence is not a decision to erase existing tags.
+  if (decision.outcome === 'UNRESOLVED_INSUFFICIENT_EVIDENCE') {
+    return { state: 'UNRESOLVED_NO_PATCH' } as const;
+  }
+  const track = Track.parse(await request(socketPath, 'track.resolve', {
+    track: { coyoteTrackId: decision.coyoteTrackId },
+  }));
+  if (track.track_id !== decision.coyoteTrackId) throw new Error('Maestro returned a different track ID');
+  // The server owns the revision check so a retry of an already accepted
+  // decision is still idempotent after its own patch changed the file hash.
+  const patchId = `subwave:${decision.id}`;
+  const receipt = PatchReceipt.parse(await request(socketPath, 'metadata.patch', {
+    patchId,
+    trackId: track.track_id,
+    sourceSha256: decision.sourceSha256,
+    fields: { MOOD: decision.moods },
+    provenance: { ...decision.provenance, result_id: decision.id, outcome: decision.outcome },
+  }));
+  if (receipt.patchId !== patchId) throw new Error('Maestro returned a different patch ID');
+  return receipt;
+}

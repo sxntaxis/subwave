@@ -10,6 +10,7 @@ import {
 } from './contract-v2.js';
 import { validateSemanticContract } from './canonical-contract.js';
 import { assertFrozenPrompt, PROMPT_STATIC } from './prompt-v2.js';
+import { envEnum } from '../../util/env.js';
 
 export class LunaError extends Error {
   constructor(readonly code: string, message: string) {
@@ -72,8 +73,20 @@ function outputSchema(count: number) {
     properties: { results: { type: 'array', items: row, minItems: count, maxItems: count } } };
 }
 
+/** The mood-by-AI switch. Off by default: postponed, and nothing may reach Codex.
+ * Set MAESTRO_MOOD_AI=on to enable it. Every automatic, retry, scheduled and retag path
+ * reaches Codex only through makeCodexInvoke, which checks this first. */
+export const MOOD_AI_ENV = 'MAESTRO_MOOD_AI';
+export function moodAiEnabled(): boolean {
+  return envEnum(MOOD_AI_ENV, ['on', 'off'] as const, 'off') === 'on';
+}
+export function assertMoodAi(): void {
+  if (!moodAiEnabled()) throw new LunaError('MOOD_AI_POSTPONED', `mood por IA postergado (${MOOD_AI_ENV} no está en on)`);
+}
+
 export function makeCodexInvoke(executable: string, stateDirectory: string): LunaInvoke {
   return async (items, signal) => {
+    assertMoodAi();
     assertFrozenPrompt();
     const work = await mkdtemp(join(stateDirectory, 'luna-turn-'));
     const schema = join(work, 'schema.json');

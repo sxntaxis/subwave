@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { config } from '../../config.js';
 import { envStr } from '../../util/env.js';
 import { SemanticInputTrackSchema, sha256Text, stableJson, type SemanticTrackResult } from './contract-v2.js';
-import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch, type LunaInvoke } from './luna-codex.js';
+import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, moodAiEnabled, runLunaBatch, type LunaInvoke } from './luna-codex.js';
 import {
   handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, maestroDecisionStatus, maestroManualEpoch, readMaestroRevisionFacts,
   resolveMaestroTrack, usesMaestroSemanticBackend,
@@ -349,6 +349,7 @@ export function openLunaProducer(options: {
 
 export function configuredLunaProducer() {
   if (!usesMaestroSemanticBackend()) return null;
+  if (!moodAiEnabled()) return null; // postponed: no producer, so no Codex path
   const socketPath = envStr('SUBWAVE_MAESTRO_SOCKET_PATH', '');
   const evidencePath = envStr('SUBWAVE_LUNA_EVIDENCE_PATH', '');
   const evidenceSha256 = envStr('SUBWAVE_LUNA_EVIDENCE_SHA256', '');

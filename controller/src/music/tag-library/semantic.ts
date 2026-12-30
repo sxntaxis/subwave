@@ -6,6 +6,7 @@ import { reportProgress } from '../tagger-progress.js';
 import { logEvent } from './log.js';
 import { config } from '../../config.js';
 import { configuredLunaProducer } from '../semantic/luna-producer.js';
+import { assertMoodAi, moodAiEnabled } from '../semantic/luna-codex.js';
 import { LunaError } from '../semantic/luna-codex.js';
 import {
   configuredMaestroSocket, readMaestroMood, setMaestroManualMoods, usesMaestroSemanticBackend,
@@ -61,6 +62,7 @@ export function persistCanonicalSemanticResult(id: string, result: CanonicalSema
 }
 
 export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator, operation: string) {
+  assertMoodAi(); // postponed: no Retag reaches Coyote or Codex while off
   const producer = configuredLunaProducer();
   if (!producer) return { semantic: await coyote.semanticRetag(locator), maestro: false };
   try {
@@ -117,6 +119,9 @@ export async function semanticTagIds(
     total: ids.length,
     semantic: { labels: 0, none: 0, unresolved: 0, reused: 0, providerGenerations: 0, failures: 0 },
   });
+
+  // Postponed: while the mood-by-AI switch is off, no cohort is sent anywhere.
+  if (!moodAiEnabled()) return stats;
 
   if (new Set(ids).size !== ids.length) {
     throw new Error('SEMANTIC_DUPLICATE_TRACK: cohort contains duplicate track IDs');

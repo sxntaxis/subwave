@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SEMANTIC_MOODS, sha256Text, stableJson } from '../src/music/semantic/contract-v2.js';
 import { LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch } from '../src/music/semantic/luna-codex.js';
+import { configuredLunaProducer } from '../src/music/semantic/luna-producer.js';
 import { openLunaProducer, renderArrival } from '../src/music/semantic/luna-producer.js';
 import { createTempDir, removeTempDir } from './test-utils/temp-dir.js';
+
+// The mood-by-AI switch is off by default; the transport tests below exercise the real
+// child transport, so they switch it on for this file only. The off-by-default test restores it.
+process.env.MAESTRO_MOOD_AI = 'on';
 
 const SOURCE = 'a'.repeat(64);
 const inputs = (id: string) => ({
@@ -267,5 +272,24 @@ test('missing or stale renderer evidence never reaches Codex or Maestro writes',
     assert.deepEqual(result.tracks.map(track => track.outcome), ['LUNA_EVIDENCE_STALE', 'LUNA_EVIDENCE_UNAVAILABLE']);
   } finally {
     producer.close();
+  }
+});
+
+test('mood by AI is off by default: the transport refuses before any child process starts', async t => {
+  const previous = process.env.MAESTRO_MOOD_AI;
+  delete process.env.MAESTRO_MOOD_AI;
+  const directory = createTempDir(join(tmpdir(), 'luna-off-'));
+  t.after(() => { removeTempDir(directory); if (previous === undefined) delete process.env.MAESTRO_MOOD_AI; else process.env.MAESTRO_MOOD_AI = previous; });
+  const marker = join(directory, 'spawned');
+  const executable = join(directory, 'must-not-run');
+  writeFileSync(executable, `#!/bin/sh\necho spawned > ${marker}\n`, { mode: 0o700 });
+  await assert.rejects(makeCodexInvoke(executable, directory)([inputs('A')]), { code: 'MOOD_AI_POSTPONED' });
+  assert.equal(existsSync(marker), false);
+  // With the switch off the configured producer does not exist, so no Codex path opens.
+  process.env.SUBWAVE_SEMANTIC_BACKEND = 'maestro-luna';
+  try {
+    assert.equal(configuredLunaProducer(), null);
+  } finally {
+    delete process.env.SUBWAVE_SEMANTIC_BACKEND;
   }
 });

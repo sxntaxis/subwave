@@ -1493,6 +1493,14 @@ later retry consults the same Maestro patch receipt before updating the mirror.
 The scheduled path also leaves pending results for replay, separate from
 completed materialization.
 
+For new decisions, provenance separately records `requested_model` and
+`observed_model`. The Codex CLI 0.159.0 `exec --json` event schema does not
+attest the effective model: `observed_model` is null and
+`model_verification=UNVERIFIED_CODEX_EXEC_JSONL`. A free-text or extra
+`model` field is not provider evidence. The transport requires a completed,
+non-failed turn and retains the existing requested-model fingerprint for
+compatibility. Existing decisions are not rewritten or retroactively verified.
+
 In this mode, `/library/reconcile-track` reads the certified physical MOOD
 from Maestro before it updates SubWave's mirror. If the file is unavailable
 or differs from its certified revision, it leaves the mirror intact.

@@ -288,12 +288,13 @@ export function openLunaProducer(options: {
           finish.run(error instanceof LunaError ? error.code : 'FAILED', turn);
           throw error;
         }
-      }, (raw: SemanticTrackResult) => {
+      }, (raw: SemanticTrackResult, observation) => {
         const item = fresh.get(raw.id)!;
         const value: Decision = {
           id: item.key, coyoteTrackId: raw.id, sourceSha256: item.input.sourceSha256,
           ...decodeLuna(raw), provenance: {
             ...lunaProvenance(item.input),
+            ...observation,
             ...(override && { manual_override: override }),
             ...(item.input.arrivalClaimId && {
               evidence_kind: 'MAESTRO_ARRIVAL_BASIC', admission_claim_id: item.input.arrivalClaimId,

@@ -18,7 +18,17 @@ export class LunaError extends Error {
 }
 
 export type LunaInput = { id: string; rendered: string };
-export type LunaInvoke = (items: readonly LunaInput[], signal?: AbortSignal) => Promise<unknown[] | null>;
+export type LunaModelObservation = {
+  requested_model: typeof SEMANTIC_MODEL;
+  observed_model: null;
+  model_verification: 'UNVERIFIED_CODEX_EXEC_JSONL' | 'UNVERIFIED_INJECTED_TRANSPORT';
+};
+export type LunaInvoke = (items: readonly LunaInput[], signal?: AbortSignal) =>
+  Promise<unknown[] | { rows: unknown[]; observation: LunaModelObservation } | null>;
+
+function unverifiedModel(source: LunaModelObservation['model_verification']): LunaModelObservation {
+  return { requested_model: SEMANTIC_MODEL, observed_model: null, model_verification: source };
+}
 
 export function lunaProvenance(input: LunaInput) {
   const material = {
@@ -94,8 +104,14 @@ export function makeCodexInvoke(executable: string, stateDirectory: string): Lun
       try {
         const events = stdout.trim().split('\n').map(line => JSON.parse(line) as { type?: string; item?: { type?: string } });
         if (events.some(event => /tool|command/i.test(`${event.type ?? ''} ${event.item?.type ?? ''}`))) return null;
+        if (events.filter(event => event.type === 'turn.completed').length !== 1 ||
+            events.some(event => event.type === 'turn.failed')) return null;
         const message = JSON.parse(await readFile(final, 'utf8')) as { results?: unknown };
-        return Array.isArray(message.results) ? message.results : null;
+        // Codex exec's documented JSONL events do not attest the model that
+        // answered. In particular, never treat agent text or extra fields as
+        // provider attestation. Keep the requested model separate.
+        return Array.isArray(message.results)
+          ? { rows: message.results, observation: unverifiedModel('UNVERIFIED_CODEX_EXEC_JSONL') } : null;
       } catch {
         return null;
       }
@@ -106,7 +122,8 @@ export function makeCodexInvoke(executable: string, stateDirectory: string): Lun
 }
 
 /** Coyote's three ordered full attempts, then one sorted rescue for unresolved IDs. */
-export async function runLunaBatch(items: LunaInput[], invoke: LunaInvoke, accepted?: (row: SemanticTrackResult) => void) {
+export async function runLunaBatch(items: LunaInput[], invoke: LunaInvoke,
+                                   accepted?: (row: SemanticTrackResult, observation: LunaModelObservation) => void) {
   const pending = new Set(items.map(item => item.id));
   if (pending.size !== items.length || items.length > 24) throw new Error('invalid Luna batch');
   const results = new Map<string, SemanticTrackResult>();
@@ -115,13 +132,16 @@ export async function runLunaBatch(items: LunaInput[], invoke: LunaInvoke, accep
   let rescueTurns = 0;
   async function attempt(batch: LunaInput[]) {
     codexTurns += 1;
-    const rows = await invoke(batch);
+    const reply = await invoke(batch);
+    const rows = Array.isArray(reply) ? reply : reply?.rows;
+    const observation = !reply || Array.isArray(reply)
+      ? unverifiedModel('UNVERIFIED_INJECTED_TRANSPORT') : reply.observation;
     if (!rows || rows.length !== batch.length ||
         rows.some((row, index) => (row as { id?: unknown } | null)?.id !== batch[index].id)) return false;
     for (const row of rows) {
       const validation = validateSemanticContract(row);
       if (validation.semanticValid && validation.result && pending.delete(validation.result.id)) {
-        accepted?.(validation.result);
+        accepted?.(validation.result, observation);
         results.set(validation.result.id, validation.result);
       }
     }

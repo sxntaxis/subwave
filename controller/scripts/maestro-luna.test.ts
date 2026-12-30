@@ -139,6 +139,8 @@ assert.ok(offset > 0);
 assert.equal(JSON.parse(prompt.slice(offset + '\\n\\nINPUT TRACKS:\\n'.length))[0].title, 'Café');
 fs.writeFileSync(args[args.indexOf('--output-last-message')+1], JSON.stringify({results: [${JSON.stringify(warm('track-a'))}]}));
 console.log(JSON.stringify({type: 'thread.started'}));
+console.log(JSON.stringify({type: 'turn.completed',usage:{input_tokens:1,output_tokens:1},
+  model:'impostor-model'}));
 `, { mode: 0o700 });
   let revision = SOURCE;
   const resolve = async () => ({ track_id: 'track-a', current_path: '/fixture/track-a.flac',
@@ -165,6 +167,9 @@ console.log(JSON.stringify({type: 'thread.started'}));
       assert.equal(decision.id, durableId);
       assert.deepEqual(decision.moods, ['warm']);
       assert.equal(decision.sourceSha256, SOURCE);
+      assert.equal(decision.provenance.requested_model, 'gpt-5.6-luna');
+      assert.equal(decision.provenance.observed_model, null);
+      assert.equal(decision.provenance.model_verification, 'UNVERIFIED_CODEX_EXEC_JSONL');
       return { patchId: `subwave:${decision.id}`, state: 'MATERIALIZED' };
     },
   });
@@ -216,6 +221,32 @@ test('the production transport distinguishes quota exits from malformed replies'
   const executable = join(directory, 'fixture-codex');
   writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "usage limit reached" >&2\nexit 1\n', { mode: 0o700 });
   await assert.rejects(makeCodexInvoke(executable, directory)([inputs('A')]), { code: 'LUNA_USAGE_LIMIT' });
+});
+
+test('Codex events do not attest a model and failed or incomplete turns are rejected', async t => {
+  const directory = createTempDir(join(tmpdir(), 'luna-events-'));
+  t.after(() => removeTempDir(directory));
+  const executable = join(directory, 'fixture-codex');
+  const makeChild = (events: object[]) => {
+    writeFileSync(executable, `#!/usr/bin/env node
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.writeFileSync(args[args.indexOf('--output-last-message')+1],JSON.stringify({results:[${JSON.stringify(warm('A'))}]}));
+for (const e of ${JSON.stringify(events)}) console.log(JSON.stringify(e));
+`, { mode: 0o700 });
+  };
+  const invoke = makeCodexInvoke(executable, directory);
+  makeChild([{ type: 'thread.started', model: 'fake-model' },
+    { type: 'item.completed', item: { type: 'agent_message', text: '{"model":"fake-model"}' } },
+    { type: 'turn.completed', model: 'fake-model', usage: { input_tokens: 1, output_tokens: 1 } }]);
+  const reply = await invoke([inputs('A')]);
+  assert.ok(reply && !Array.isArray(reply));
+  assert.deepEqual(reply.observation, { requested_model: 'gpt-5.6-luna', observed_model: null,
+    model_verification: 'UNVERIFIED_CODEX_EXEC_JSONL' });
+  makeChild([{ type: 'thread.started' }]);
+  assert.equal(await invoke([inputs('A')]), null);
+  makeChild([{ type: 'turn.failed' }, { type: 'turn.completed' }]);
+  assert.equal(await invoke([inputs('A')]), null);
 });
 
 test('missing or stale renderer evidence never reaches Codex or Maestro writes', async t => {

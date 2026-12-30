@@ -87,7 +87,7 @@ function loadEvidence(path: string, expected: string) {
   return evidence;
 }
 
-function renderArrival(facts: z.infer<typeof MaestroArrivalFacts>): Entry {
+export function renderArrival(facts: z.infer<typeof MaestroArrivalFacts>): Entry {
   const { id, title, artist, album, year } = facts;
   // The frozen renderer's common core, with no historical, provider, or
   // measured evidence asserted for a first admission.

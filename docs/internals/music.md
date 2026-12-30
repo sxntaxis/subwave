@@ -1475,6 +1475,13 @@ retains its operation ID while materialization is pending or the response is
 uncertain; clients should send `Idempotency-Key` on retries. Historical tracks without a committed
 NEW Inbox claim still need a separately certified bundle.
 
+The basic arrival renderer has a byte-for-byte fixture against Coyote's
+`render_input`, with the same synthetic row and no lyrics or analysis; its
+input hash is pinned in `maestro-luna.test.ts`. This does not claim that
+actual Coyote enrichment produces the same row: Maestro intentionally leaves
+historical, provider and measured fields unknown, and parity for enriched
+evidence is not qualified.
+
 The producer writes results, execution reservations and explicit cohort
 budgets to `STATE_DIR/maestro-luna/luna-decisions.sqlite3`. Each accepted
 result is persisted before its Maestro patch; an unavailable socket or a

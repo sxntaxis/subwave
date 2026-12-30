@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { SEMANTIC_MOODS, sha256Text, stableJson } from '../src/music/semantic/contract-v2.js';
 import { LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch } from '../src/music/semantic/luna-codex.js';
-import { openLunaProducer } from '../src/music/semantic/luna-producer.js';
+import { openLunaProducer, renderArrival } from '../src/music/semantic/luna-producer.js';
 import { createTempDir, removeTempDir } from './test-utils/temp-dir.js';
 
 const SOURCE = 'a'.repeat(64);
@@ -18,6 +18,18 @@ const warm = (id: string) => ({
   b: ['N', 'N', 'N'],
 });
 const byId = (id: string) => ({ navidromeId: id });
+
+test('basic arrival matches the canonical Python renderer fixture byte for byte', () => {
+  // Generated from Coyote render_input with absent lyrics and analysis, not
+  // from SubWave. The hash includes Coyote's surrounding one-track array.
+  const input = renderArrival({
+    id: 'fixture-01', sourceSha256: SOURCE, claimId: 'fixture-claim',
+    title: 'Café "🌊"', artist: 'Fixture', album: 'Synthetic', year: '2026',
+  });
+  assert.equal(sha256Text(`[${input.rendered}]`), '2824bf2c7e56ec09f25e59fd41053fc7c1ff7e3c74bc44f038f9d3801a0d4ced');
+  const evidence = JSON.parse(input.rendered).evidence as string;
+  assert.doesNotMatch(evidence, /Measured audio|provider-confirmed text excerpt/);
+});
 
 test('certified revision refresh keeps pending and materialized replay and protects manual edits', async t => {
   const directory = createTempDir(join(tmpdir(), 'luna-revision-'));

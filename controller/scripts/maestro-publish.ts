@@ -57,10 +57,13 @@ src.close();
 report.facets_synced = resyncAllFacets(db);
 
 setHandle({ db, embeddingDim: null });
-let rounds = 0;
-while (refreshSearchKeys({ rows: 2000 }) && rounds++ < 10_000) { /* until nothing is stale */ }
+// rows: Infinity processes every stale row in one pass (the radio's own one-time fill does the same).
+const searchDone = refreshSearchKeys({ rows: Number.POSITIVE_INFINITY });
 setHandle({ db: null });
-report.search_rounds = rounds;
+const searchNull = (db.prepare('SELECT COUNT(*) AS n FROM tracks WHERE search_fresh IS NULL').get() as { n: number }).n;
+report.search_keys_done = searchDone;
+report.search_keys_null = searchNull;
+if (!searchDone || searchNull !== 0) { console.error('search keys not complete'); process.exitCode = 1; }
 
 // Check with the radio's own planner: what is still due, per facet.
 const due: Record<string, number> = {};

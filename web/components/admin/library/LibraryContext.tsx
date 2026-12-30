@@ -438,15 +438,19 @@ export function LibraryProvider({
     }
   }, [adminFetch]);
 
+  const retagRequests = useRef(new Map<string, string>());
   const retagTrack = useCallback(async (track: Track) => {
     setRetagging(track.id);
+    const requestId = retagRequests.current.get(track.id) ??
+      Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    retagRequests.current.set(track.id, requestId);
     try {
       const j = await adminJson<{
         moods?: string[]; energy?: string | null; untaggable?: boolean; pendingMaterialization?: boolean;
       }>(
         adminFetch, '/library/retag', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestId },
           body: JSON.stringify(track),
         },
       );
@@ -454,6 +458,7 @@ export function LibraryProvider({
         notify.info(`decision saved for “${track.title}” · waiting for Maestro to write the tags`);
         return;
       }
+      if (retagRequests.current.get(track.id) === requestId) retagRequests.current.delete(track.id);
       flash(track.id);
       if (j.untaggable) {
         // No usable mood (#2283): the server left the track untagged, so it stays
@@ -473,6 +478,8 @@ export function LibraryProvider({
       }
       reloadCoverage();
     } catch (err) {
+      if (err instanceof AdminResponseError && err.status >= 400 && err.status < 500 &&
+          retagRequests.current.get(track.id) === requestId) retagRequests.current.delete(track.id);
       notify.err(errorMessage(err));
     } finally {
       setRetagging(null);

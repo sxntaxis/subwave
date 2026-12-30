@@ -161,9 +161,9 @@ export async function readMaestroArrivalFacts(socketPath: string, trackId: strin
   return facts;
 }
 
-export async function readMaestroRevisionFacts(socketPath: string, trackId: string, sourceSha256: string) {
+export async function readMaestroRevisionFacts(socketPath: string, trackId: string, sourceSha256: string, manualOverride?: number) {
   const facts = MaestroArrivalFacts.nullable().parse(await request(
-    socketPath, 'revision.evidence', { trackId, sourceSha256 },
+    socketPath, 'revision.evidence', { trackId, sourceSha256, ...(manualOverride !== undefined && { manualOverride }) },
   ));
   if (facts && (facts.id !== trackId || facts.sourceSha256 !== sourceSha256)) {
     throw new Error('Maestro revision evidence does not match the resolved track');
@@ -172,10 +172,17 @@ export async function readMaestroRevisionFacts(socketPath: string, trackId: stri
 }
 
 export async function maestroDecisionStatus(socketPath: string, decision: z.infer<typeof MaestroDecision>) {
+  const override = decision.provenance.manual_override as { epoch?: unknown } | undefined;
   return z.object({
     state: z.enum(['ABSENT', 'PENDING', 'PREPARED', 'MATERIALIZED', 'STALE', 'ROLLED_BACK', 'MANUAL_PROTECTED']),
     current: z.boolean(),
   }).parse(await request(socketPath, 'metadata.status', {
     patchId: `subwave:${decision.id}`, trackId: decision.coyoteTrackId,
+    ...(override && { manualOverride: override.epoch }),
   }));
+}
+
+export async function maestroManualEpoch(socketPath: string, trackId: string) {
+  return z.object({ epoch: z.number().int().nonnegative(), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/) })
+    .parse(await request(socketPath, 'metadata.manual_epoch', { trackId }));
 }

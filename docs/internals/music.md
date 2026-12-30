@@ -1466,9 +1466,13 @@ checks the active ledger hash and file bytes before providing basic facts;
 SubWave stores facts by track and revision. An older pending patch is
 replayed before any new decision. A materialized decision is reused while
 its written revision remains current; a later certified revision can create
-a new decision. Manual MOOD actions in Maestro conservatively protect the
-track against subsequent semantic writes, including Retag, until a separately
-qualified override mechanism exists. Historical tracks without a committed
+a new decision. Manual MOOD actions protect against automatic semantic writes.
+An explicit single-track Retag records an operation ID and the current manual
+revision before inference. Maestro accepts the override only while that manual
+revision remains current; a newer manual decision wins even if it was a
+no-op. Retrying the same operation reuses its durable decision. The web
+retains its operation ID while materialization is pending or the response is
+uncertain; clients should send `Idempotency-Key` on retries. Historical tracks without a committed
 NEW Inbox claim still need a separately certified bundle.
 
 The producer writes results, execution reservations and explicit cohort

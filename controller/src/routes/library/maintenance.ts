@@ -648,7 +648,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     }
 
     const locator = coyote.locatorFromSong(navSong ?? song);
-    const { semantic, maestro } = await retagSemanticTrack(locator);
+    const { semantic, maestro } = await retagSemanticTrack(locator, req.get('Idempotency-Key') ?? randomUUID());
     if (maestro && ['PENDING', 'PREPARED', 'HANDOFF_PENDING'].includes(semantic.writerStatus ?? '')) {
       const current = library.get(id);
       return res.status(202).json({

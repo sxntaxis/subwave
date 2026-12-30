@@ -60,11 +60,11 @@ export function persistCanonicalSemanticResult(id: string, result: CanonicalSema
   return moods.length ? 'labels' : 'none';
 }
 
-export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator) {
+export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator, operation: string) {
   const producer = configuredLunaProducer();
   if (!producer) return { semantic: await coyote.semanticRetag(locator), maestro: false };
   try {
-    const semantic: coyote.CoyoteSemanticRetagResult = (await producer.batch([locator])).tracks[0];
+    const semantic: coyote.CoyoteSemanticRetagResult = (await producer.batch([locator], undefined, undefined, { operation })).tracks[0];
     return { semantic, maestro: true };
   } finally {
     producer.close();

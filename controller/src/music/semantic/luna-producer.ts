@@ -9,7 +9,7 @@ import { envStr } from '../../util/env.js';
 import { SemanticInputTrackSchema, sha256Text, stableJson, type SemanticTrackResult } from './contract-v2.js';
 import { decodeLuna, LunaError, lunaProvenance, makeCodexInvoke, runLunaBatch, type LunaInvoke } from './luna-codex.js';
 import {
-  handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, maestroDecisionStatus, readMaestroRevisionFacts,
+  handOffMaestroDecision, MaestroArrivalFacts, MaestroDecision, maestroDecisionStatus, maestroManualEpoch, readMaestroRevisionFacts,
   resolveMaestroTrack, usesMaestroSemanticBackend,
 } from './maestro-handoff.js';
 
@@ -30,6 +30,7 @@ type Decision = z.infer<typeof MaestroDecision>;
 type Entry = z.infer<typeof Bundle>['tracks'][number] & { arrivalClaimId?: string };
 type Resolved = Awaited<ReturnType<typeof resolveMaestroTrack>>;
 type Prepared = { track: Resolved; input: Entry; key: string; prior?: Decision };
+type Retag = { operation: string };
 
 type Result = {
   applied: boolean;
@@ -64,6 +65,9 @@ function openStore(directory: string) {
     CREATE TABLE IF NOT EXISTS provider_budgets (id TEXT PRIMARY KEY, cap INTEGER NOT NULL, used INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS provider_turns (
       id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, budget_id TEXT, requested_at INTEGER NOT NULL, status TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS retag_requests (
+      operation TEXT PRIMARY KEY, track_id TEXT NOT NULL, source_sha256 TEXT NOT NULL, epoch INTEGER NOT NULL
     );
   `);
   return db;
@@ -140,6 +144,8 @@ export function openLunaProducer(options: {
       .run(owner, budget?.id ?? null, Date.now()).lastInsertRowid;
   });
   const finish = db.prepare('UPDATE provider_turns SET status=? WHERE id=?');
+  const getRetag = db.prepare('SELECT track_id,source_sha256,epoch FROM retag_requests WHERE operation=?');
+  const saveRetag = db.prepare('INSERT OR IGNORE INTO retag_requests VALUES (?,?,?,?)');
 
   function decision(key: string) {
     const row = get.get(key) as { result: string } | undefined;
@@ -158,21 +164,36 @@ export function openLunaProducer(options: {
     return row ? renderArrival(MaestroArrivalFacts.parse(JSON.parse(row.facts))) : undefined;
   }
 
-  async function currentInput(track: Resolved): Promise<Entry | undefined> {
+  async function currentInput(track: Resolved, manualOverride?: number): Promise<Entry | undefined> {
     if (!options.automaticArrivalEvidence) return undefined;
     const row = getRevision.get(track.track_id, track.file_sha256) as { facts: string } | undefined;
     if (row) return renderArrival(MaestroArrivalFacts.parse(JSON.parse(row.facts)));
-    const facts = await readRevision(options.socketPath, track.track_id, track.file_sha256);
+    const facts = await readRevision(options.socketPath, track.track_id, track.file_sha256, manualOverride);
     if (!facts) return undefined;
     saveRevision.run(facts.id, facts.sourceSha256, JSON.stringify(facts));
     const stored = getRevision.get(track.track_id, track.file_sha256) as { facts: string };
     return renderArrival(MaestroArrivalFacts.parse(JSON.parse(stored.facts)));
   }
 
-  async function batch(locators: Locator[], budget?: Budget, signal?: AbortSignal) {
+  async function batch(locators: Locator[], budget?: Budget, signal?: AbortSignal, retag?: Retag) {
     if (!locators.length || locators.length > 24) throw new Error('Luna requires 1–24 locators per batch');
+    if (retag && (locators.length !== 1 || !/^[A-Za-z0-9_.:-]{1,128}$/.test(retag.operation))) {
+      throw new Error('explicit Retag requires a bounded single-track operation ID');
+    }
     const tracks = await Promise.all(locators.map(locator => resolve(options.socketPath, locator)));
     const ids = tracks.map(track => track.track_id);
+    let override: { epoch: number; operation: string } | undefined;
+    if (retag) {
+      let saved = getRetag.get(retag.operation) as { track_id: string; source_sha256: string; epoch: number } | undefined;
+      if (!saved) {
+        const context = await maestroManualEpoch(options.socketPath, tracks[0].track_id);
+        if (context.sourceSha256 !== tracks[0].file_sha256) throw new Error('Retag revision changed during authorization');
+        saveRetag.run(retag.operation, tracks[0].track_id, context.sourceSha256, context.epoch);
+        saved = getRetag.get(retag.operation) as typeof saved;
+      }
+      if (!saved || saved.track_id !== tracks[0].track_id) throw new Error('Retag operation belongs to another track');
+      override = { epoch: saved.epoch, operation: retag.operation };
+    }
     if (new Set(ids).size !== ids.length) throw new Error('IDENTITY_DUPLICATE: Maestro returned duplicate IDs');
     const results = new Map<string, Result>();
     const todo: Prepared[] = [];
@@ -184,7 +205,15 @@ export function openLunaProducer(options: {
     try {
       for (const track of tracks) {
         let input = previousInput(track);
-        if (options.automaticArrivalEvidence && input) {
+        try {
+        if (retag) {
+          const saved = getRetag.get(retag.operation) as { source_sha256: string };
+          const stored = getRevision.get(track.track_id, saved.source_sha256) as { facts: string } | undefined;
+          const pinned = evidence.get(track.track_id);
+          input = stored ? renderArrival(MaestroArrivalFacts.parse(JSON.parse(stored.facts)))
+            : pinned?.sourceSha256 === saved.source_sha256 ? pinned : undefined;
+          if (!input && track.file_sha256 === saved.source_sha256) input = await currentInput(track, override?.epoch);
+        } else if (options.automaticArrivalEvidence && input) {
           const oldKey = sha256Text(`${lunaProvenance(input).semantic_run_fingerprint}:${input.sourceSha256}`);
           const prior = decision(oldKey);
           if (prior) {
@@ -203,19 +232,35 @@ export function openLunaProducer(options: {
         } else if (!input) {
           input = await currentInput(track);
         }
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'MANUAL_PROTECTED') {
+            results.set(track.track_id, { ...base(track), outcome: 'LUNA_MANUAL_PROTECTED' });
+            continue;
+          }
+          throw error;
+        }
         if (!input || input.identity !== 'ACCEPTED') {
           results.set(track.track_id, { ...base(track), outcome: input?.identity ?? 'LUNA_EVIDENCE_UNAVAILABLE' });
           continue;
         }
         const fingerprint = lunaProvenance(input).semantic_run_fingerprint;
-        const key = sha256Text(`${fingerprint}:${input.sourceSha256}`);
+        const key = sha256Text(`${fingerprint}:${input.sourceSha256}${override ? `:retag:${override.operation}:${override.epoch}` : ''}`);
         const prior = decision(key);
         if (!prior && input.sourceSha256 !== track.file_sha256) {
           results.set(track.track_id, { ...base(track), outcome: 'LUNA_EVIDENCE_STALE' });
           continue;
         }
         if (!prior && options.automaticArrivalEvidence && !evidence.has(track.track_id)) {
-          const facts = await readRevision(options.socketPath, track.track_id, track.file_sha256);
+          let facts;
+          try {
+            facts = await readRevision(options.socketPath, track.track_id, track.file_sha256, override?.epoch);
+          } catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'MANUAL_PROTECTED') {
+              results.set(track.track_id, { ...base(track), outcome: 'LUNA_MANUAL_PROTECTED' });
+              continue;
+            }
+            throw error;
+          }
           if (!facts || stableJson(renderArrival(facts)) !== stableJson(input)) {
             results.set(track.track_id, { ...base(track), outcome: 'LUNA_EVIDENCE_STALE' });
             continue;
@@ -249,6 +294,7 @@ export function openLunaProducer(options: {
           id: item.key, coyoteTrackId: raw.id, sourceSha256: item.input.sourceSha256,
           ...decodeLuna(raw), provenance: {
             ...lunaProvenance(item.input),
+            ...(override && { manual_override: override }),
             ...(item.input.arrivalClaimId && {
               evidence_kind: 'MAESTRO_ARRIVAL_BASIC', admission_claim_id: item.input.arrivalClaimId,
             }),

@@ -23,8 +23,7 @@ import { SEMANTIC_MOOD_IDS } from '../../music/semantic/contract-v2.js';
 import { randomUUID } from 'node:crypto';
 import { persistCanonicalSemanticResult, readEditorialMoods, retagSemanticTrack, writeEditorialMoods } from '../../music/tag-library/semantic.js';
 import { LunaError } from '../../music/semantic/luna-codex.js';
-import { MaestroRequestError } from '../../music/semantic/maestro-handoff.js';
-import * as coyote from '../../coyote/client.js';
+import { editorialLocatorFromSong, MaestroRequestError } from '../../music/semantic/maestro-handoff.js';
 import { queue } from '../../broadcast/queue.js';
 import {
   tagger, taggerView, startAnalyzer, startReconcile, taggerLogSince, taggerLogFiles, taggerLogFile,
@@ -66,13 +65,20 @@ interface LibrarySong {
 }
 
 function editorialHttpStatus(err: unknown): number {
-  if (!(err instanceof coyote.CoyoteError || err instanceof MaestroRequestError)) return 500;
-  if (err.code === 'INVALID_REQUEST' || err.code === 'INVALID_MOOD' || err.code === 'INVALID_LOCATOR') return 400;
-  if (err.code === 'IDENTITY_NOT_FOUND' || err.code === 'IDENTITY_AMBIGUOUS' || err.code === 'IDENTITY_DUPLICATE' || err.code === 'FORMAT_LIMITED') return 422;
-  if (['MEDIA_UNVERIFIED', 'EDITORIAL_ROLLED_BACK', 'EDITORIAL_STALE', 'EDITORIAL_BUSY'].includes(err.code)) return 409;
-  if (['EDITORIAL_UNAVAILABLE', 'EDITORIAL_RECOVERY_REQUIRED'].includes(err.code)) return 503;
-  if (err.code === 'COYOTE_UNAVAILABLE' || err.code === 'COYOTE_TIMEOUT' || err.code === 'MAESTRO_UNAVAILABLE') return 503;
+  const code = editorialErrorCode(err);
+  if (!code) return 500;
+  if (['INVALID_REQUEST', 'INVALID_MOOD', 'INVALID_LOCATOR'].includes(code)) return 400;
+  if (['IDENTITY_NOT_FOUND', 'IDENTITY_AMBIGUOUS', 'IDENTITY_DUPLICATE', 'FORMAT_LIMITED'].includes(code)) return 422;
+  if (['MEDIA_UNVERIFIED', 'EDITORIAL_ROLLED_BACK', 'EDITORIAL_STALE', 'EDITORIAL_BUSY'].includes(code)) return 409;
+  if (['EDITORIAL_UNAVAILABLE', 'EDITORIAL_RECOVERY_REQUIRED', 'MAESTRO_UNAVAILABLE'].includes(code)) return 503;
   return 500;
+}
+
+function editorialErrorCode(err: unknown): string | undefined {
+  if (err instanceof MaestroRequestError) return err.code;
+  if (!err || typeof err !== 'object' || !('code' in err)) return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 export const router = express.Router();
@@ -466,7 +472,7 @@ router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
     await library.load();
     const song = await subsonic.getSong(id);
     if (!song) return res.status(404).json({ error: `Navidrome track not found: ${id}` });
-    const durable = await readEditorialMoods(coyote.locatorFromSong(song));
+    const durable = await readEditorialMoods(editorialLocatorFromSong(song));
     const before = db.getTrack(id);
     db.upsertTrackMeta(id, {
       title: song.title,
@@ -488,7 +494,7 @@ router.post('/library/reconcile-track', requireAdmin, async (req, res) => {
     queue.log('error', `/library/reconcile-track failed: ${(err as Error).message}`);
     res.status(editorialHttpStatus(err)).json({
       error: (err as Error).message,
-      code: err instanceof coyote.CoyoteError || err instanceof MaestroRequestError ? err.code : undefined,
+      code: editorialErrorCode(err),
     });
   }
 });
@@ -647,7 +653,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       }
     }
 
-    const locator = coyote.locatorFromSong(navSong ?? song);
+    const locator = editorialLocatorFromSong(navSong ?? song);
     const { semantic, maestro } = await retagSemanticTrack(locator, req.get('Idempotency-Key') ?? randomUUID());
     if (maestro && ['PENDING', 'PREPARED', 'HANDOFF_PENDING'].includes(semantic.writerStatus ?? '')) {
       const current = library.get(id);
@@ -687,7 +693,7 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     if (err instanceof LunaError) {
       return res.status(err.code === 'LUNA_USAGE_LIMIT' ? 429 : 503).json({ error: err.message, code: err.code });
     }
-    res.status(editorialHttpStatus(err)).json({ error: (err as Error).message, code: err instanceof coyote.CoyoteError ? err.code : undefined });
+    res.status(editorialHttpStatus(err)).json({ error: (err as Error).message, code: editorialErrorCode(err) });
   }
 });
 
@@ -727,7 +733,7 @@ router.post(
 
       const batchId = req.get('Idempotency-Key') ?? randomUUID();
       // Update the SubWave mirror only after the entire durable batch commits.
-      const durable = await writeEditorialMoods(batchId, targets.map(t => coyote.locatorFromSong(t)), moods);
+      const durable = await writeEditorialMoods(batchId, targets.map((target) => editorialLocatorFromSong(target)), moods);
 
       for (const t of targets) {
         // An album sibling may be new to library-db; the row has to exist first.
@@ -775,7 +781,7 @@ router.post(
       queue.log('error', `/library/manual-tag failed: ${(err as Error).message}`);
       res.status(editorialHttpStatus(err)).json({
         error: (err as Error).message,
-        code: err instanceof coyote.CoyoteError || err instanceof MaestroRequestError ? err.code : undefined,
+        code: editorialErrorCode(err),
       });
     }
   },

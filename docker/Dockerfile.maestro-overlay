@@ -1,0 +1,15 @@
+# Build a pinned, local candidate by layering only the qualified Maestro
+# integration files over the currently deployed controller image. This keeps
+# the exact live dependency/runtime base and does not pull or rebuild services.
+FROM local/subwave-controller:sxntax-unified-25a49755
+
+LABEL org.opencontainers.image.title="SubWave controller with Maestro IPC integration"
+LABEL org.opencontainers.image.version="maestro-luna-candidate-20261230"
+
+COPY controller/src/music/discogs-finalist.ts /app/src/music/discogs-finalist.ts
+COPY controller/src/music/library-db/search-keys.ts /app/src/music/library-db/search-keys.ts
+COPY controller/src/music/semantic/maestro-handoff.ts /app/src/music/semantic/maestro-handoff.ts
+COPY controller/src/music/semantic/luna-codex.ts /app/src/music/semantic/luna-codex.ts
+COPY controller/src/music/semantic/luna-producer.ts /app/src/music/semantic/luna-producer.ts
+COPY controller/src/music/tag-library/semantic.ts /app/src/music/tag-library/semantic.ts
+COPY controller/src/routes/library/maintenance.ts /app/src/routes/library/maintenance.ts

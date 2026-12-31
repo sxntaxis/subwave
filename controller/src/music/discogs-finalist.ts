@@ -1,6 +1,5 @@
-import { readDiscogs400 } from '../coyote/client.js';
 import { compare, describe, validate, type Profile } from './discogs-context.js';
-import { configuredMaestroSocket, readMaestroDiscogs400, usesMaestroSemanticBackend } from './semantic/maestro-handoff.js';
+import { configuredMaestroSocket, readMaestroDiscogs400 } from './semantic/maestro-handoff.js';
 
 type Row = { status: string; generation?: string; nav?: unknown[]; receipt?: string;
   bounds?: Profile['bounds']; scores?: Profile['scores'] };
@@ -9,9 +8,7 @@ type Response = { generation: string; classes: string[]; tracks: Record<string, 
 export async function discogsFinalistContext(ids: string[], predecessorId?: string | null) {
   const unique = [...new Set([...ids, ...(predecessorId ? [predecessorId] : [])])];
   if (!ids.length || ids.length > 4 || unique.length > 5) return null;
-  const raw = await (usesMaestroSemanticBackend()
-    ? readMaestroDiscogs400(configuredMaestroSocket(), unique, 1500)
-    : readDiscogs400(unique, 1500)) as Response;
+  const raw = await readMaestroDiscogs400(configuredMaestroSocket(), unique, 1500) as Response;
   if (!raw || !Array.isArray(raw.classes) || !raw.tracks ||
       Object.keys(raw.tracks).length !== unique.length || unique.some(id => !Object.hasOwn(raw.tracks,id))) return null;
   const profiles = new Map<string, Profile>();

@@ -6,6 +6,38 @@ import { z } from 'zod';
 import { envStr } from '../../util/env.js';
 import { SEMANTIC_MOOD_IDS } from './contract-v2.js';
 
+export interface EditorialTrackLocator {
+  navidromeId: string;
+  pathHint?: string | null;
+  recordingMbid?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  duration?: number | null;
+  providerCallBudget?: { id: string; limit: number };
+}
+
+export function editorialLocatorFromSong(song: {
+  id: string;
+  path?: string | null;
+  musicBrainzId?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  duration?: number | null;
+}, extras: Pick<EditorialTrackLocator, 'providerCallBudget'> = {}): EditorialTrackLocator {
+  return {
+    navidromeId: song.id,
+    pathHint: song.path ?? null,
+    recordingMbid: song.musicBrainzId ?? null,
+    title: song.title ?? null,
+    artist: song.artist ?? null,
+    album: song.album ?? null,
+    duration: song.duration ?? null,
+    ...extras,
+  };
+}
+
 export const MaestroDecision = z.object({
   id: z.string().min(1).max(248),
   coyoteTrackId: z.string().min(1),
@@ -50,8 +82,8 @@ export class MaestroRequestError extends Error {
 }
 
 export function usesMaestroSemanticBackend(): boolean {
-  const backend = envStr('SUBWAVE_SEMANTIC_BACKEND', 'coyote');
-  if (backend === 'coyote') return false;
+  const backend = envStr('SUBWAVE_SEMANTIC_BACKEND', 'maestro-luna');
+  if (backend === 'coyote') throw new Error('Coyote semantic backend was removed; configure Maestro');
   if (backend !== 'maestro-luna') throw new Error(`unknown semantic backend: ${backend}`);
   return true;
 }
@@ -127,7 +159,7 @@ export function readMaestroDiscogs400(socketPath: string, ids: string[], timeout
   return request(socketPath, 'discogs400.read', { ids }, timeoutMs);
 }
 
-export async function readMaestroMood(socketPath: string, locator: Record<string, unknown>) {
+export async function readMaestroMood(socketPath: string, locator: EditorialTrackLocator) {
   return z.object({
     coyoteTrackId: z.string().min(1), path: z.string(), resolutionAuthority: z.string(),
     moods: z.array(z.enum(SEMANTIC_MOOD_IDS)),
@@ -135,7 +167,7 @@ export async function readMaestroMood(socketPath: string, locator: Record<string
 }
 
 export async function setMaestroManualMoods(socketPath: string, batchId: string,
-                                            tracks: Record<string, unknown>[], moods: string[]) {
+                                            tracks: EditorialTrackLocator[], moods: string[]) {
   return z.object({
     jobId: z.string().min(1), updated: z.number().int().nonnegative(),
   }).parse(await request(socketPath, 'mood.manual_set', { batchId, tracks, moods }, 300_000));

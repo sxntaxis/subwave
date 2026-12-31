@@ -177,6 +177,17 @@ function keysOf(r: SourceRow): string[] {
 // Rows re-keyed per write transaction, and by a search before it answers: about
 // 12 ms of work, measured over 50k synthetic tracks on a desktop SSD.
 const CHUNK_ROWS = 1000;
+
+/** Refresh only one explicit track. The source read and write share a lock. */
+export function refreshSearchKeyForTrack(d: Database.Database, id: string): boolean {
+  return d.transaction(() => {
+    const row = d.prepare(`SELECT id, ${SOURCE_COLUMNS.join(', ')} FROM tracks WHERE id = ?`).get(id) as SourceRow | undefined;
+    if (!row) return false;
+    d.prepare(`UPDATE tracks SET ${SEARCH_KEY_COLUMNS.map(c => `${c} = ?`).join(', ')}, search_fresh = 1 WHERE id = ?`)
+      .run(...keysOf(row), id);
+    return true;
+  }).immediate();
+}
 // How long a re-key waits for another process's write lock before leaving the
 // rows for a later search. The connection's own busy timeout (5 s) would stall
 // the request, and the event loop with it.

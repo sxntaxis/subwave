@@ -1,5 +1,4 @@
 import * as db from '../library-db.js';
-import * as coyote from '../../coyote/client.js';
 import { SEMANTIC_MODEL, SEMANTIC_PROMPT_HASH, SEMANTIC_MOOD_IDS, SEMANTIC_SOURCE } from '../semantic/contract-v2.js';
 import type { WalkedSongLocator } from './flags.js';
 import { reportProgress } from '../tagger-progress.js';
@@ -9,7 +8,8 @@ import { configuredLunaProducer } from '../semantic/luna-producer.js';
 import { assertMoodAi, moodAiEnabled } from '../semantic/luna-codex.js';
 import { LunaError } from '../semantic/luna-codex.js';
 import {
-  configuredMaestroSocket, readMaestroMood, setMaestroManualMoods, usesMaestroSemanticBackend,
+  configuredMaestroSocket, editorialLocatorFromSong, readMaestroMood, setMaestroManualMoods, usesMaestroSemanticBackend,
+  EditorialTrackLocator, MaestroRequestError,
 } from '../semantic/maestro-handoff.js';
 
 export const SEMANTIC_PROVIDER_CALL_CAP = 110;
@@ -61,26 +61,36 @@ export function persistCanonicalSemanticResult(id: string, result: CanonicalSema
   return moods.length ? 'labels' : 'none';
 }
 
-export async function retagSemanticTrack(locator: coyote.CoyoteTrackLocator, operation: string) {
+export async function retagSemanticTrack(locator: EditorialTrackLocator, operation: string) {
   assertMoodAi(); // postponed: no Retag reaches Coyote or Codex while off
   const producer = configuredLunaProducer();
-  if (!producer) return { semantic: await coyote.semanticRetag(locator), maestro: false };
+  if (!producer) throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro semantic producer is unavailable');
   try {
-    const semantic: coyote.CoyoteSemanticRetagResult = (await producer.batch([locator], undefined, undefined, { operation })).tracks[0];
-    return { semantic, maestro: true };
+    const semantic = (await producer.batch([locator], undefined, undefined, { operation })).tracks[0];
+    return { semantic, maestro: true as const };
   } finally {
     producer.close();
   }
 }
 
-export async function readEditorialMoods(locator: coyote.CoyoteTrackLocator) {
-  if (!usesMaestroSemanticBackend()) return coyote.readMood(locator);
-  return readMaestroMood(configuredMaestroSocket(), { ...locator });
+export async function readEditorialMoods(locator: EditorialTrackLocator) {
+  usesMaestroSemanticBackend();
+  return readMaestroMood(configuredMaestroSocket(), {
+    navidromeId: locator.navidromeId,
+    pathHint: locator.pathHint,
+    recordingMbid: locator.recordingMbid,
+    title: locator.title,
+    artist: locator.artist,
+    album: locator.album,
+    duration: locator.duration,
+  });
 }
 
-export async function writeEditorialMoods(batchId: string, locators: coyote.CoyoteTrackLocator[], moods: string[]) {
-  if (!usesMaestroSemanticBackend()) return coyote.manualSetMoods(locators, moods);
-  const stable = locators.map(({ navidromeId, pathHint, recordingMbid }) => ({ navidromeId, pathHint, recordingMbid }));
+export async function writeEditorialMoods(batchId: string, locators: EditorialTrackLocator[], moods: string[]) {
+  usesMaestroSemanticBackend();
+  const stable = locators.map(({ navidromeId, pathHint, recordingMbid, title, artist, album, duration }) => ({
+    navidromeId, pathHint, recordingMbid, title, artist, album, duration,
+  }));
   return setMaestroManualMoods(configuredMaestroSocket(), batchId, stable, moods);
 }
 
@@ -133,6 +143,7 @@ export async function semanticTagIds(
   let budgetExhausted = false;
   const batches = Array.from({ length: Math.ceil(ids.length / 24) }, (_, index) => ids.slice(index * 24, index * 24 + 24));
   const producer = configuredLunaProducer();
+  if (!producer) throw new MaestroRequestError('MAESTRO_UNAVAILABLE', 'Maestro semantic producer is unavailable');
   await runBoundedWorkers(batches, config.semantic.concurrency, async (cohort) => {
     if (systemicTimeout) return;
     // A track missing from the walk costs only itself, never its batch.
@@ -141,10 +152,10 @@ export async function semanticTagIds(
     if (!batch.length) return;
     const locators = batch.map((id) => ({ id, song: songs.get(id) }));
     try {
-      const batchLocators = locators.map(({ song }) => coyote.locatorFromSong(song!, { providerCallBudget: options.providerCallBudget }));
-      const response = producer
-        ? await producer.batch(batchLocators, options.providerCallBudget, options.signal)
-        : await coyote.semanticRetagBatch(batchLocators);
+      const batchLocators = locators.map(({ song }) => editorialLocatorFromSong(
+        song!, { providerCallBudget: options.providerCallBudget },
+      ));
+      const response = await producer.batch(batchLocators, options.providerCallBudget, options.signal);
       if (response.tracks.length !== batch.length || JSON.stringify(response.expectedIds) !== JSON.stringify(response.returnedIds) || response.tracks.some((result, index) => result.coyoteTrackId !== response.expectedIds[index])) {
         throw new Error('BATCH_INTEGRITY_FAILURE: Coyote returned incomplete or reordered Luna results');
       }
@@ -177,11 +188,11 @@ export async function semanticTagIds(
     } catch (err: unknown) {
         stats.failures += batch.length;
         const message = err instanceof Error ? err.message : String(err);
-        if (err instanceof coyote.CoyoteError && err.code === 'COYOTE_TIMEOUT') {
+        if (err instanceof MaestroRequestError && err.code === 'MAESTRO_UNAVAILABLE') {
           systemicTimeout = true;
-          logEvent('error', `Semantic IPC timeout is systemic; stopping new dispatch after ${batch[0]}`);
+          logEvent('error', `Maestro IPC is unavailable; stopping new semantic dispatch after ${batch[0]}`);
         }
-        if ((err instanceof coyote.CoyoteError || err instanceof LunaError) && err.code === 'LUNA_USAGE_LIMIT') {
+        if (err instanceof LunaError && err.code === 'LUNA_USAGE_LIMIT') {
           usageLimitPaused = true;
           logEvent('warning', 'PAUSED_LUNA_USAGE_LIMIT_RESUME_SAFE: stopping new semantic dispatch');
         }
